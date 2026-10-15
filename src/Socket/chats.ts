@@ -84,6 +84,7 @@ import {
 } from '../Utils/app-state-sync-key-devices'
 import { AppStateSyncKeyLifecycle } from '../Utils/app-state-sync-key-lifecycle'
 import { buildAppStateSyncKeyPeerNode } from '../Utils/app-state-sync-key-peer'
+import { makeBlocklistStore } from '../Utils/blocklist-dhash'
 import { type ContactAutoHealScheduler, makeCompanionContactAutoHealer } from '../Utils/companion-contact-auto-healer'
 import {
 	AdaptiveHistoryBatchController,
@@ -1253,19 +1254,20 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		return result?.list?.[0] ?? null
 	}
 
-	const fetchBlocklist = async () => {
-		const result = await query({
-			tag: 'iq',
-			attrs: {
-				xmlns: 'blocklist',
-				to: S_WHATSAPP_NET,
-				type: 'get'
-			}
-		})
+	// Local blocklist + dhash, persisted in the creds (see `Utils/blocklist-dhash.ts`).
+	const blocklistStore = makeBlocklistStore({
+		query,
+		getStored: () => authState.creds.blocklist,
+		setStored: blocklist => ev.emit('creds.update', { blocklist }),
+		emitUpdate: (blocklist, type) => {
+			ev.emit('blocklist.update', { blocklist, type })
+		},
+		canonicalize: async jid => (await resolveLidToPn(jid, signalRepository.lidMapping, logger)) || jid,
+		logger
+	})
 
-		const listNode = getBinaryNodeChild(result, 'list')
-		return getBinaryNodeChildren(listNode, 'item').map(n => n.attrs.jid)
-	}
+	/** Full list of blocked JIDs; asks only for changes when a dhash is stored. */
+	const fetchBlocklist = () => blocklistStore.fetchBlocklist()
 
 	const updateBlockStatus = async (jid: string, action: 'block' | 'unblock') => {
 		const normalizedJid = jidNormalizedUser(jid)
@@ -1305,20 +1307,17 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			itemAttrs.pn_jid = pn_jid
 		}
 
-		await query({
-			tag: 'iq',
-			attrs: {
-				xmlns: 'blocklist',
-				to: S_WHATSAPP_NET,
-				type: 'set'
-			},
-			content: [
-				{
-					tag: 'item',
-					attrs: itemAttrs
-				}
-			]
-		})
+		// Every known form of the account, so a local list still holding the
+		// PN form is updated too (lookup is local only, no USync).
+		const aliases = [normalizedJid]
+		if (action === 'unblock' && isAnyLidUser(normalizedJid)) {
+			const pn = await signalRepository.lidMapping.getPNForLID(normalizedJid).catch(() => null)
+			if (pn) {
+				aliases.push(jidNormalizedUser(pn))
+			}
+		}
+
+		await blocklistStore.updateBlockStatus(itemAttrs, aliases)
 	}
 
 	const getBusinessProfile = async (jid: string): Promise<WABusinessProfile | void> => {

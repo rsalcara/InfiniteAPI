@@ -88,6 +88,7 @@ import {
 	xmppSignedPreKey
 } from '../Utils'
 import { logMessageReceived, logTcToken } from '../Utils/baileys-logger'
+import { makeBlocklistStore } from '../Utils/blocklist-dhash'
 import { isRecoverableLidSelfSyncStanza } from '../Utils/decode-wa-message'
 import { applyDeviceListDelta } from '../Utils/device-list-delta'
 import { makeLockManager } from '../Utils/lock-manager'
@@ -283,8 +284,18 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		isSocketClosed,
 		// Port de upstream `4dbbba2891` (PR #2442)
 		fetchAccountReachoutTimelock,
-		fetchNewChatMessageCap
+		fetchNewChatMessageCap,
+		fetchBlocklist
 	} = sock
+	// Same creds-backed state as the chats socket's store; only the
+	// notification path is used here (it never emits diffs itself).
+	const blocklistNotificationStore = makeBlocklistStore({
+		query,
+		getStored: () => authState.creds.blocklist,
+		setStored: blocklist => ev.emit('creds.update', { blocklist }),
+		emitUpdate: () => {},
+		logger
+	})
 	const assertNativeAndroidIntegrityReady = (
 		sock as typeof sock & { assertNativeAndroidIntegrityReady?: (egress?: 'message' | 'call') => void }
 	).assertNativeAndroidIntegrityReady
@@ -3053,6 +3064,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						}
 					})
 				} else if (child!.tag === 'blocklist') {
+					// Keep the stored list + dhash in step first (`X/C1FH.java:539-590`);
+					// a delta that does not follow the stored dhash re-syncs the full list.
+					const { needsFullFetch } = blocklistNotificationStore.applyNotification(child!)
 					const blocklists = getBinaryNodeChildren(child, 'item')
 
 					for (const { attrs } of blocklists) {
@@ -3061,6 +3075,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						const blocklist = [resolvedBlockJid]
 						const type = attrs.action === 'block' ? 'add' : 'remove'
 						ev.emit('blocklist.update', { blocklist, type })
+					}
+
+					if (needsFullFetch) {
+						fetchBlocklist().catch(error => logger.warn({ err: error }, 'blocklist re-sync after notification failed'))
 					}
 				}
 

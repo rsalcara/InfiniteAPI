@@ -97,6 +97,13 @@ export type AuthenticationCreds = SignalCreds & {
 	 * does. Absent for regular accounts without a vname certificate.
 	 */
 	verifiedNameSerial?: string
+	/**
+	 * Local blocklist v2 and the server digest it matches, like the app's
+	 * `BlockListManager` set plus `block_list_v2_dhash` (`X/C1TA.java:203`).
+	 * `dhash` is dropped whenever the list may have drifted, so the next
+	 * blocklist GET asks for the full list (see `Utils/blocklist-dhash.ts`).
+	 */
+	blocklist?: { jids: string[]; dhash?: string }
 	routingInfo: Buffer | undefined
 	additionalData?: unknown
 	/**
