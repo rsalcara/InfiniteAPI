@@ -203,7 +203,7 @@ describe('resolvePollCryptoAuthor', () => {
 	const mePn = '5511888888888@s.whatsapp.net'
 	const meLid = '987654321012345@lid'
 	const lidMapping = {
-		getLIDForPN: jest.fn(async (jid: string) => (jid === pn ? lid : jid === mePn ? meLid : null)),
+		getKnownLIDForPN: jest.fn(async (jid: string) => (jid === pn ? lid : jid === mePn ? meLid : null)),
 		getPNForLID: jest.fn(async (jid: string) => (jid === lid ? pn : jid === meLid ? mePn : null))
 	} as unknown as SignalRepositoryWithLIDStore['lidMapping']
 

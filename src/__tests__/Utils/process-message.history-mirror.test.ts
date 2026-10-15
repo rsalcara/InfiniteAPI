@@ -148,7 +148,7 @@ describe('history-sync message mirror', () => {
 					mappingStored = true
 					return { stored: 1, skipped: 0, errors: 0 }
 				}),
-				getLIDForPN: jest.fn(async () => (mappingStored ? lid : null)),
+				getKnownLIDForPN: jest.fn(async () => (mappingStored ? lid : null)),
 				getPNForLID: jest.fn(async () => pn)
 			}
 		} as unknown as SignalRepositoryWithLIDStore
@@ -215,7 +215,7 @@ describe('history-sync message mirror', () => {
 		const signalRepository = {
 			lidMapping: {
 				storeLIDPNMappings: jest.fn(async () => ({ stored: 0, skipped: 0, errors: 0 })),
-				getLIDForPN: jest.fn(async () => null),
+				getKnownLIDForPN: jest.fn(async () => null),
 				getPNForLID: jest.fn(async () => null)
 			}
 		} as unknown as SignalRepositoryWithLIDStore
@@ -261,7 +261,7 @@ describe('history-sync message mirror', () => {
 		const signalRepository = {
 			lidMapping: {
 				storeLIDPNMappings: jest.fn(async () => ({ stored: 0, skipped: 0, errors: 0 })),
-				getLIDForPN: jest.fn(async () => null),
+				getKnownLIDForPN: jest.fn(async () => null),
 				getPNForLID: jest.fn(async () => null)
 			}
 		} as unknown as SignalRepositoryWithLIDStore

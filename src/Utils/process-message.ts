@@ -473,7 +473,10 @@ export const applyProcessedHistorySync = async (
 				entries: data.tcTokens,
 				keys: keyStore,
 				resolvers: {
-					getLIDForPN: signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping),
+					// Local lookup only (audit R8): the history's own LID-PN mappings
+					// were committed just above. An unknown pair keeps the token under
+					// its PN, which readers still find via the (LID, PN) alias set.
+					getLIDForPN: signalRepository.lidMapping.getKnownLIDForPN.bind(signalRepository.lidMapping),
 					getPNForLID: signalRepository.lidMapping.getPNForLID.bind(signalRepository.lidMapping)
 				}
 			})
@@ -774,6 +777,9 @@ const getKeyAddressingCandidates = (key: WAMessageKey): string[] =>
  * vote encryption keys. Storage normalisation may turn the primary LID into a
  * PN, but the cryptographic transcript must continue to follow
  * `addressing_mode`; PN and LID strings are not interchangeable in its HMAC/AAD.
+ *
+ * Runs while processing a received vote, so the PN->LID fallback is a local
+ * lookup only (audit R8): no USync IQ is fired from the receive path.
  */
 export const resolvePollCryptoAuthor = async (
 	key: WAMessageKey,
@@ -789,7 +795,7 @@ export const resolvePollCryptoAuthor = async (
 		if (mode === 'lid') {
 			return (
 				(meLid && jidNormalizedUser(meLid)) ||
-				(await lidMapping.getLIDForPN(jidNormalizedUser(meId))) ||
+				(await lidMapping.getKnownLIDForPN(jidNormalizedUser(meId))) ||
 				jidNormalizedUser(meId)
 			)
 		}
@@ -803,7 +809,7 @@ export const resolvePollCryptoAuthor = async (
 
 		const pn = candidates.find(isAnyPnUser)
 		if (pn) {
-			const mapped = await lidMapping.getLIDForPN(jidNormalizedUser(pn))
+			const mapped = await lidMapping.getKnownLIDForPN(jidNormalizedUser(pn))
 			if (mapped) return jidNormalizedUser(mapped)
 		}
 	} else {
@@ -2061,7 +2067,9 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 									}
 
 									if (isAnyPnUser(normalized)) {
-										const lid = await signalRepository.lidMapping.getLIDForPN(normalized)
+										// Local lookup only (audit R8): an unknown pair makes the
+										// match fail closed (response identity kept as-is).
+										const lid = await signalRepository.lidMapping.getKnownLIDForPN(normalized)
 										return [normalized, lid ? jidNormalizedUser(lid) : '']
 									}
 

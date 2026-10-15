@@ -2744,7 +2744,11 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					: (await signalRepository.lidMapping.getPNForLID(id)) || undefined
 			} else {
 				pn = id
-				lid = c.lid ? jidNormalizedUser(c.lid) : (await signalRepository.lidMapping.getLIDForPN(id)) || undefined
+				// Local lookup only (audit R8): contact events are driven by received
+				// stanzas (push names, picture notifications). On a local miss only the
+				// PN row is written; the LID row follows from the `lid-mapping.update`
+				// backfill or the next contact event once the mapping is known.
+				lid = c.lid ? jidNormalizedUser(c.lid) : (await signalRepository.lidMapping.getKnownLIDForPN(id)) || undefined
 			}
 
 			const fields = { waName: c.notify, displayName: c.name, status: c.status, username: c.username }

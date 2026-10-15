@@ -3035,9 +3035,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						participant: setPicture?.attrs.author
 					}
 				} else if (pictureFrom) {
+					// Local lookup only (audit R8): `lid` is best-effort enrichment and
+					// a received notification must not fire a USync IQ.
 					const identity = await resolveContactPictureIdentity(pictureFrom, {
 						getPNForLID,
-						getLIDForPN,
+						getLIDForPN: getKnownLIDForPN,
 						meId: authState.creds.me?.id,
 						meLid: authState.creds.me?.lid
 					})
@@ -3172,7 +3174,13 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		if (!isRegularUser(from)) return
 
 		for (const { senderLid, timestamp, timestampSource, token } of parsedTokens) {
-			const aliases = await resolveIncomingTcTokenAliases(from, senderLid, { getLIDForPN, getPNForLID })
+			// Local lookup only (audit R8), as WA Web's `senderLid ?? toLid(from)`:
+			// the alias set always carries `from`, so a token kept under the PN on
+			// a local miss is still found by every (LID, PN) reader.
+			const aliases = await resolveIncomingTcTokenAliases(from, senderLid, {
+				getLIDForPN: getKnownLIDForPN,
+				getPNForLID
+			})
 			const storageJid = aliases[0]!
 			const incomingTs = timestamp ? Number(timestamp) : 0
 			let stored = false

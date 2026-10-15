@@ -33,7 +33,7 @@ describe('live-location transport metadata', () => {
 		}
 		const repository = {
 			lidMapping: {
-				getLIDForPN: async () => undefined,
+				getKnownLIDForPN: async () => null,
 				storeLIDPNMappings: async () => undefined
 			},
 			decryptMessage: async () => plaintext,
@@ -76,7 +76,7 @@ describe('live-location transport metadata', () => {
 			'5511888888888@s.whatsapp.net',
 			'123456789@lid',
 			{
-				lidMapping: { getLIDForPN: async () => undefined },
+				lidMapping: { getKnownLIDForPN: async () => null },
 				decryptMessage: async () => plaintext
 			} as unknown as SignalRepositoryWithLIDStore,
 			P({ level: 'silent' })
@@ -101,7 +101,7 @@ describe('unavailable view-once placeholder', () => {
 			stanza,
 			'5511888888888@s.whatsapp.net',
 			'123456789@lid',
-			{ lidMapping: { getLIDForPN: async () => undefined } } as unknown as SignalRepositoryWithLIDStore,
+			{ lidMapping: { getKnownLIDForPN: async () => null } } as unknown as SignalRepositoryWithLIDStore,
 			P({ level: 'silent' })
 		)
 
@@ -135,7 +135,7 @@ describe('unrecoverable unavailable fanout classification', () => {
 			stanza,
 			'5511888888888@s.whatsapp.net',
 			'123456789@lid',
-			{ lidMapping: { getLIDForPN: async () => undefined } } as unknown as SignalRepositoryWithLIDStore,
+			{ lidMapping: { getKnownLIDForPN: async () => null } } as unknown as SignalRepositoryWithLIDStore,
 			P({ level: 'silent' })
 		)
 

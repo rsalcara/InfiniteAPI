@@ -43,7 +43,11 @@ import { LIDMappingStore } from './lid-mapping'
  * input — the divergence only matters for malformed input, where this helper
  * degrades gracefully rather than failing the surrounding `transactWith`.
  */
-async function resolveSignalAddressId(id: string, lidMapping: LIDMappingStore): Promise<string> {
+async function resolveSignalAddressId(
+	id: string,
+	lidMapping: LIDMappingStore,
+	{ localOnly = false }: { localOnly?: boolean } = {}
+): Promise<string> {
 	id = resolveMetaAiBotSignalAddressId(id)
 	if (!id.includes('.')) return id
 
@@ -56,7 +60,10 @@ async function resolveSignalAddressId(id: string, lidMapping: LIDMappingStore): 
 	if (domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID) return id
 
 	const pnJid = `${user!}${device !== '0' ? `:${device}` : ''}@${domainType === WAJIDDomains.HOSTED ? 'hosted' : 's.whatsapp.net'}`
-	const lidForPN = await lidMapping.getLIDForPN(pnJid)
+	// `localOnly` (decrypt/receive path, audit R8): never fire a USync on a
+	// miss. Without a locally known mapping no session can have been migrated
+	// to the LID, so the PN address is the one that holds the session.
+	const lidForPN = localOnly ? await lidMapping.getKnownLIDForPN(pnJid) : await lidMapping.getLIDForPN(pnJid)
 	if (lidForPN) {
 		const lidAddr = jidToSignalProtocolAddress(lidForPN)
 		return lidAddr.toString()
@@ -447,12 +454,17 @@ export function makeLibSignalRepository(
 		// chain to the shared `storage` instance — safe because none of
 		// storage's methods rely on `this` (they all close over captured
 		// variables from `signalStorage()`'s closure).
+		//
+		// `wireJid` is passed as PRE-RESOLVED (audit R8): re-resolving it inside
+		// storage would let a PN `wireJid` (local miss) fire a USync from the
+		// decrypt path, and would also let a mapping stored mid-flight move the
+		// write off the locked row — the drift this pin exists to prevent.
 		const pinned = Object.create(storage) as ExtendedSignalStorage
-		pinned.loadSession = (id: string) => storage.loadSession(id === rawAddr ? wireJid : id)
+		pinned.loadSession = (id: string) => (id === rawAddr ? storage.loadSession(wireJid, true) : storage.loadSession(id))
 		pinned.storeSession = (id: string, sess: libsignal.SessionRecord) =>
-			storage.storeSession(id === rawAddr ? wireJid : id, sess)
+			id === rawAddr ? storage.storeSession(wireJid, sess, true) : storage.storeSession(id, sess)
 		pinned.saveIdentity = (id: string, identityKey: Uint8Array) =>
-			storage.saveIdentity(id === rawAddr ? wireJid : id, identityKey)
+			id === rawAddr ? storage.saveIdentity(wireJid, identityKey, true) : storage.saveIdentity(id, identityKey)
 		return pinned
 	}
 
@@ -582,7 +594,12 @@ export function makeLibSignalRepository(
 			// and as our older `resolveCanonicalJid(jid)` + `jidToSignalProtocolAddress`
 			// pipeline, but expressed as a single signal-level call so the same
 			// helper is reused inside `pinResolutionForStorage` below.
-			const wireJid = await resolveSignalAddressId(addrStr, lidMapping)
+			//
+			// Receive path: local mapping lookup only (audit R8). Decrypt must not
+			// emit a USync IQ; the pinned storage below makes this the ONLY PN->LID
+			// resolution during the decrypt (loadSession/storeSession/saveIdentity
+			// all reuse `wireJid`).
+			const wireJid = await resolveSignalAddressId(addrStr, lidMapping, { localOnly: true })
 
 			// Pin the resolver for every internal storage call so they all hit `wireJid`.
 			const pinnedStorage = pinResolutionForStorage(addrStr, wireJid)
@@ -1173,7 +1190,15 @@ type ExtendedSignalStorage = SenderKeyStore &
 		 * @param identityKey - The identity key bytes (33 bytes with type prefix)
 		 * @returns Result indicating if key changed, is new, and fingerprints
 		 */
-		saveIdentity(id: string, identityKey: Uint8Array): Promise<IdentitySaveResult>
+		saveIdentity(id: string, identityKey: Uint8Array, preResolved?: boolean): Promise<IdentitySaveResult>
+
+		/**
+		 * Session I/O with an optional `preResolved` flag: when true, `id` is
+		 * already the wire address (pinned by `decryptMessage`) and is used
+		 * as-is, without a second PN->LID lookup. libsignal never passes it.
+		 */
+		loadSession(id: string, preResolved?: boolean): Promise<libsignal.SessionRecord | null | undefined>
+		storeSession(id: string, session: libsignal.SessionRecord, preResolved?: boolean): Promise<void>
 
 		/** Cancel pending PreKey deletion timers (5-min grace window) — called on socket close so the
 		 * Map entries stop pinning the storage closure across reconnects. */
@@ -1258,9 +1283,9 @@ function signalStorage(
 
 			pendingPreKeyDeletions.clear()
 		},
-		loadSession: async (id: string) => {
+		loadSession: async (id: string, preResolved = false) => {
 			try {
-				const wireJid = await resolveLIDSignalAddress(id)
+				const wireJid = preResolved ? id : await resolveLIDSignalAddress(id)
 				const { [wireJid]: sess } = await keys.get('session', [wireJid])
 
 				if (sess) {
@@ -1279,8 +1304,8 @@ function signalStorage(
 
 			return null
 		},
-		storeSession: async (id: string, session: libsignal.SessionRecord) => {
-			const wireJid = await resolveLIDSignalAddress(id)
+		storeSession: async (id: string, session: libsignal.SessionRecord, preResolved = false) => {
+			const wireJid = preResolved ? id : await resolveLIDSignalAddress(id)
 			await keys.set({ session: { [wireJid]: session.serialize() } })
 		},
 		/**
@@ -1482,7 +1507,7 @@ function signalStorage(
 		 * already holds these same record locks), `transactWith` detects the
 		 * locks in `existing.heldLocks` and bypasses re-acquisition.
 		 */
-		saveIdentity: async (id: string, identityKey: Uint8Array): Promise<IdentitySaveResult> => {
+		saveIdentity: async (id: string, identityKey: Uint8Array, preResolved = false): Promise<IdentitySaveResult> => {
 			const timer = metrics.signalIdentityKeyOperations?.startTimer({ operation: 'save' })
 
 			try {
@@ -1491,7 +1516,7 @@ function signalStorage(
 				// `finally`. Previously `resolveLIDSignalAddress` and its inner
 				// `lidMapping.getLIDForPN` ran before the try — a throw there
 				// would leak the timer.
-				const wireJid = await resolveLIDSignalAddress(id)
+				const wireJid = preResolved ? id : await resolveLIDSignalAddress(id)
 				const parsedKeys = keys as SignalKeyStoreWithRecordTransaction
 
 				const records: RecordRef[] = [

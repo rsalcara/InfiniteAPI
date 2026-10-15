@@ -59,7 +59,8 @@ const makeContext = (getMessage: GetMessage) => {
 		signalRepository: {
 			lidMapping: {
 				getPNForLID: async (jid: string) => jid,
-				getLIDForPN: async (jid: string) => jid
+				getLIDForPN: async (jid: string) => jid,
+				getKnownLIDForPN: async (jid: string) => jid
 			}
 		} as unknown as SignalRepositoryWithLIDStore,
 		logger: silent,

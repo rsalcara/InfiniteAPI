@@ -223,12 +223,22 @@ const decodeIncomingMsmsg = (args: {
 	})
 }
 
+/**
+ * Resolves the Signal address a received stanza must be decrypted with.
+ *
+ * Receive path: local lookup only (audit R8, same rule as R-02 in the
+ * messages-recv hybrid guard). The app learns LID<->PN from the stanza itself
+ * and never issues a USync IQ while receiving. A local miss is safe: every
+ * `migrateSession` caller persists the mapping before moving the sessions to
+ * the LID, so without a known mapping no session for this sender can live
+ * under the LID and the PN is the correct address.
+ */
 export const getDecryptionJid = async (sender: string, repository: SignalRepositoryWithLIDStore): Promise<string> => {
 	if (isLidUser(sender) || isHostedLidUser(sender)) {
 		return sender
 	}
 
-	const mapped = await repository.lidMapping.getLIDForPN(sender)
+	const mapped = await repository.lidMapping.getKnownLIDForPN(sender)
 	return mapped || sender
 }
 
