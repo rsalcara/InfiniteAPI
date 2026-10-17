@@ -201,16 +201,22 @@ describe('hybrid RSA box (trade + REST responses)', () => {
 })
 
 describe('trade + REST request builders', () => {
-	it('omits nonce in server_cache mode and encodes the PEM as base64', () => {
+	it('nests everything under the GraphQL `input` key and omits nonce in server_cache mode', () => {
 		const { publicKeyPem } = generateEphemeralRsaKeyPair()
 		const withNonce = buildMexTradeVariables({ nonce: 'n', publicKeyPem, requestId: 'req', registrationTraceId: 'tr' })
-		expect(withNonce.nonce).toBe('n')
-		expect(withNonce.request_id).toBe('req')
-		expect(withNonce.registration_trace_id).toBe('tr')
-		expect(Buffer.from(withNonce.client_pub_key as string, 'base64').toString('utf-8')).toBe(publicKeyPem)
+		// AbstractC202548t5.A0v → A0B(callInput, "input"): the wire is
+		// {"variables": {"input": {...}}}, never flat fields.
+		expect(Object.keys(withNonce)).toEqual(['input'])
+		const callInput = withNonce.input as Record<string, unknown>
+		expect(callInput.nonce).toBe('n')
+		expect(callInput.request_id).toBe('req')
+		expect(callInput.registration_trace_id).toBe('tr')
+		expect(Buffer.from(callInput.client_pub_key as string, 'base64').toString('utf-8')).toBe(publicKeyPem)
 
 		const withoutNonce = buildMexTradeVariables({ publicKeyPem, requestId: 'req' })
-		expect('nonce' in withoutNonce).toBe(false)
+		const cacheInput = withoutNonce.input as Record<string, unknown>
+		expect('nonce' in cacheInput).toBe(false)
+		expect(Object.keys(cacheInput).sort()).toEqual(['client_pub_key', 'registration_trace_id', 'request_id'])
 	})
 
 	it('builds the public key PEM in the official single-line Pmt.A01 form', () => {
@@ -228,11 +234,12 @@ describe('trade + REST request builders', () => {
 	it('always sends registration_trace_id (the official job sends it unconditionally)', () => {
 		const { publicKeyPem } = generateEphemeralRsaKeyPair()
 		const vars = buildMexTradeVariables({ publicKeyPem, requestId: 'req' })
-		expect(typeof vars.registration_trace_id).toBe('string')
-		expect((vars.registration_trace_id as string).length).toBeGreaterThan(0)
+		const callInput = vars.input as Record<string, unknown>
+		expect(typeof callInput.registration_trace_id).toBe('string')
+		expect((callInput.registration_trace_id as string).length).toBeGreaterThan(0)
 
 		const explicit = buildMexTradeVariables({ publicKeyPem, requestId: 'req', registrationTraceId: 'stable-trace' })
-		expect(explicit.registration_trace_id).toBe('stable-trace')
+		expect((explicit.input as Record<string, unknown>).registration_trace_id).toBe('stable-trace')
 	})
 
 	it('builds the form-urlencoded REST body', () => {
@@ -279,7 +286,9 @@ describe('network exchanges (injected transports)', () => {
 		const executeMexQuery = async (variables: Record<string, unknown>, queryId: string, dataPath: string) => {
 			expect(queryId).toBe(TRADE_NONCE_QUERY_ID)
 			expect(dataPath).toBe(TRADE_NONCE_DATA_PATH)
-			const publicKey = createPublicKey(Buffer.from(variables.client_pub_key as string, 'base64').toString('utf-8'))
+			const publicKey = createPublicKey(
+				Buffer.from((variables.input as Record<string, unknown>).client_pub_key as string, 'base64').toString('utf-8')
+			)
 			return {
 				encrypted_access_tokens: encryptHybridBox(
 					'{"data":"{\\"access_token\\":\\"mex-tok\\",\\"fbid\\":9}"}',
@@ -339,7 +348,9 @@ describe('resolveCanonicalCredential — zero-touch ladder', () => {
 		// receives a real `EAA…` token instead of the handle Graph rejects.
 		const sessionHandle = randomBytes(107).toString('base64url')
 		const executeMexQuery = async (variables: Record<string, unknown>) => {
-			const publicKey = createPublicKey(Buffer.from(variables.client_pub_key as string, 'base64').toString('utf-8'))
+			const publicKey = createPublicKey(
+				Buffer.from((variables.input as Record<string, unknown>).client_pub_key as string, 'base64').toString('utf-8')
+			)
 			return { encrypted_access_tokens: encryptHybridBox('{"access_token":"EAAGrealusertoken","fbid":1}', publicKey) }
 		}
 
@@ -380,11 +391,13 @@ describe('resolveCanonicalCredential — zero-touch ladder', () => {
 		let tradeCalls = 0
 		const executeMexQuery = async (variables: Record<string, unknown>) => {
 			tradeCalls++
-			if ('nonce' in variables) {
+			if ('nonce' in (variables.input as Record<string, unknown>)) {
 				throw new Error('482 invalid nonce')
 			}
 
-			const publicKey = createPublicKey(Buffer.from(variables.client_pub_key as string, 'base64').toString('utf-8'))
+			const publicKey = createPublicKey(
+				Buffer.from((variables.input as Record<string, unknown>).client_pub_key as string, 'base64').toString('utf-8')
+			)
 			return {
 				encrypted_access_tokens: encryptHybridBox('{"access_token":"cache-tok","fbid":1}', publicKey)
 			}
@@ -552,11 +565,13 @@ describe('resolveCanonicalCredential — peer-nonce fallback (482/484 XMPP flow)
 		let tradeCalls = 0
 		const executeMexQuery = async (variables: Record<string, unknown>) => {
 			tradeCalls++
-			if (!('nonce' in variables)) {
+			if (!('nonce' in (variables.input as Record<string, unknown>))) {
 				throw new Error('484 no cached nonce')
 			}
 
-			const publicKey = createPublicKey(Buffer.from(variables.client_pub_key as string, 'base64').toString('utf-8'))
+			const publicKey = createPublicKey(
+				Buffer.from((variables.input as Record<string, unknown>).client_pub_key as string, 'base64').toString('utf-8')
+			)
 			return { encrypted_access_tokens: encryptHybridBox('{"access_token":"peer-tok"}', publicKey) }
 		}
 
@@ -591,7 +606,11 @@ describe('resolveCanonicalCredential — peer-nonce fallback (482/484 XMPP flow)
 			{},
 			{
 				executeMexQuery: (async (variables: Record<string, unknown>) => {
-					const publicKey = createPublicKey(Buffer.from(variables.client_pub_key as string, 'base64').toString('utf-8'))
+					const publicKey = createPublicKey(
+						Buffer.from((variables.input as Record<string, unknown>).client_pub_key as string, 'base64').toString(
+							'utf-8'
+						)
+					)
 					return {
 						encrypted_access_tokens: encryptHybridBox('{"access_token":"cache-tok","fbid":1}', publicKey)
 					}

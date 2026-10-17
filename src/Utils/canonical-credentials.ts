@@ -33,9 +33,11 @@
  * │       AES-GCM decrypt of data||tag with IV=nonce (C40517HqT.A07).   │
  * │    b. MEX trade (CompanionCanonicalUserAccessTokenJob):             │
  * │       WWWTradeNonceForAccessTokens, docId 24184092467936760,        │
- * │       schema "whatsapp-android-mex"; vars {nonce? (OMITTED in       │
- * │       server_cache mode), client_pub_key: base64(PEM), request_id:  │
- * │       UUID, registration_trace_id}; response                        │
+ * │       schema "whatsapp-android-mex"; vars {input: {nonce?          │
+ * │       (OMITTED in server_cache mode), client_pub_key: base64(PEM), │
+ * │       request_id: UUID, registration_trace_id}} — everything is    │
+ * │       nested under the GraphQL `$input` key (AbstractC202548t5.A0v │
+ * │       → A0B(callInput, "input")); response                        │
  * │       xwa2_ent_trade_canonical_nonce_for_access_tokens.             │
  * │       encrypted_access_tokens = same hybrid box. Error codes:       │
  * │       482 invalid nonce (ask primary again), 484 no cached nonce    │
@@ -222,10 +224,16 @@ export const generateEphemeralRsaKeyPair = (): {
 }
 
 /**
- * MEX trade variables (CompanionCanonicalUserAccessTokenJob): `nonce` is
- * OMITTED when empty — that is the "server_cache" mode where the server
- * resolves the nonce cached from the primary device. `client_pub_key` is
- * the PEM string's bytes, base64-encoded (`Base64.encodeToString(A1a(pem), 0)`).
+ * MEX trade variables (CompanionCanonicalUserAccessTokenJob): EVERYTHING is
+ * nested under the GraphQL `$input` key — `AbstractC202548t5.A0v(callInput,
+ * call)` does `call.A00.A02().A0B(callInput, "input")`, so the wire is
+ * `{"variables": {"input": {...}}}`. Sending the fields flat makes the MEX
+ * resolver coerce `$input` to null and reject with GraphQL "Bad Request"
+ * (error_code 400) even though the query id is recognized. Inside `input`,
+ * `nonce` is OMITTED when empty — that is the "server_cache" mode where the
+ * server resolves the nonce cached from the primary device. `client_pub_key`
+ * is the PEM string's bytes, base64-encoded (`Base64.encodeToString(A1a(pem),
+ * 0)`).
  */
 export const buildMexTradeVariables = (input: {
 	nonce?: string
@@ -233,20 +241,20 @@ export const buildMexTradeVariables = (input: {
 	requestId?: string
 	registrationTraceId?: string
 }): Record<string, unknown> => {
-	const variables: Record<string, unknown> = {
+	const callInput: Record<string, unknown> = {
 		client_pub_key: Buffer.from(input.publicKeyPem, 'utf-8').toString('base64'),
 		request_id: input.requestId ?? randomUUID(),
 		// The official job sends `registration_trace_id` UNCONDITIONALLY
-		// (`C35351hR.A01(vars, strA01, "registration_trace_id")`), so omitting
-		// it is a schema divergence. Always present; fall back to a fresh UUID
-		// only when the caller has no stable per-registration id to reuse.
+		// (`C35351hR.A01(callInput, strA01, "registration_trace_id")`), so
+		// omitting it is a schema divergence. Always present; fall back to a
+		// fresh UUID only when the caller has no stable per-registration id.
 		registration_trace_id: input.registrationTraceId?.length ? input.registrationTraceId : randomUUID()
 	}
 	if (input.nonce?.length) {
-		variables.nonce = input.nonce
+		callInput.nonce = input.nonce
 	}
 
-	return variables
+	return { input: callInput }
 }
 
 /** Decodes the base64 `{key,data,tag,nonce}` fields of a hybrid box. */
