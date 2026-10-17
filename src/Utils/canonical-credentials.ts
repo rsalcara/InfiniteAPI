@@ -210,7 +210,14 @@ export const generateEphemeralRsaKeyPair = (): {
 	publicKeyPem: string
 } => {
 	const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
-	const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString()
+	// The PEM body must be a single line — the official `Pmt.A01` builds it as
+	// `Base64.encodeToString(getEncoded(), 2)` (NO_WRAP), and the MEX resolver
+	// that parses `client_pub_key` rejects the multi-line body Node's
+	// `export({ format: 'pem' })` produces (a strict base64 decode of the body
+	// fails on the embedded newlines → GraphQL "Bad Request"). Match `Pmt.A01`
+	// byte-for-byte so `base64(PEM)` is identical to the app's.
+	const der = publicKey.export({ type: 'spki', format: 'der' })
+	const publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${der.toString('base64')}\n-----END PUBLIC KEY-----\n`
 	return { privateKey, publicKey, publicKeyPem }
 }
 
@@ -228,14 +235,15 @@ export const buildMexTradeVariables = (input: {
 }): Record<string, unknown> => {
 	const variables: Record<string, unknown> = {
 		client_pub_key: Buffer.from(input.publicKeyPem, 'utf-8').toString('base64'),
-		request_id: input.requestId ?? randomUUID()
+		request_id: input.requestId ?? randomUUID(),
+		// The official job sends `registration_trace_id` UNCONDITIONALLY
+		// (`C35351hR.A01(vars, strA01, "registration_trace_id")`), so omitting
+		// it is a schema divergence. Always present; fall back to a fresh UUID
+		// only when the caller has no stable per-registration id to reuse.
+		registration_trace_id: input.registrationTraceId?.length ? input.registrationTraceId : randomUUID()
 	}
 	if (input.nonce?.length) {
 		variables.nonce = input.nonce
-	}
-
-	if (input.registrationTraceId?.length) {
-		variables.registration_trace_id = input.registrationTraceId
 	}
 
 	return variables
@@ -344,11 +352,15 @@ export const tradeNonceForAccessToken = async (input: {
 	) => Promise<T>
 }): Promise<CanonicalCredential> => {
 	const { privateKey, publicKeyPem } = generateEphemeralRsaKeyPair()
+	// Resolve the trace id once so the value sent on the wire is the one carried
+	// onto the resolved credential (stable per registration — official
+	// `canonical_ent_registration_trace_id`), instead of being dropped.
+	const registrationTraceId = input.registrationTraceId?.length ? input.registrationTraceId : randomUUID()
 	const variables = buildMexTradeVariables({
 		nonce: input.nonce,
 		publicKeyPem,
 		requestId: input.requestId,
-		registrationTraceId: input.registrationTraceId
+		registrationTraceId
 	})
 
 	const result = await input.executeMexQuery<{ encrypted_access_tokens?: Record<string, string> }>(
@@ -362,7 +374,7 @@ export const tradeNonceForAccessToken = async (input: {
 	}
 
 	const plaintext = decryptHybridTokenBox(parseHybridTokenBox(raw), privateKey)
-	return parseCanonicalTokenPayload(plaintext)
+	return { ...parseCanonicalTokenPayload(plaintext), registrationTraceId }
 }
 
 // ─── XMPP peer-data nonce fallback (the official 482/484 path) ───────────────

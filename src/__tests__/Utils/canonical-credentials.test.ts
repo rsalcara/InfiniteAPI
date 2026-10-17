@@ -213,6 +213,28 @@ describe('trade + REST request builders', () => {
 		expect('nonce' in withoutNonce).toBe(false)
 	})
 
+	it('builds the public key PEM in the official single-line Pmt.A01 form', () => {
+		const { publicKeyPem } = generateEphemeralRsaKeyPair()
+		// Pmt.A01: header + Base64.encodeToString(getEncoded(), 2) [NO_WRAP] + footer.
+		expect(publicKeyPem.startsWith('-----BEGIN PUBLIC KEY-----\n')).toBe(true)
+		expect(publicKeyPem.endsWith('\n-----END PUBLIC KEY-----\n')).toBe(true)
+		const body = publicKeyPem.slice('-----BEGIN PUBLIC KEY-----\n'.length, -'\n-----END PUBLIC KEY-----\n'.length)
+		// Single line — Node's multi-line PEM body trips the MEX resolver's strict
+		// base64 decode of client_pub_key (GraphQL "Bad Request").
+		expect(body).not.toContain('\n')
+		expect(body).toMatch(/^[A-Za-z0-9+/]+={0,2}$/)
+	})
+
+	it('always sends registration_trace_id (the official job sends it unconditionally)', () => {
+		const { publicKeyPem } = generateEphemeralRsaKeyPair()
+		const vars = buildMexTradeVariables({ publicKeyPem, requestId: 'req' })
+		expect(typeof vars.registration_trace_id).toBe('string')
+		expect((vars.registration_trace_id as string).length).toBeGreaterThan(0)
+
+		const explicit = buildMexTradeVariables({ publicKeyPem, requestId: 'req', registrationTraceId: 'stable-trace' })
+		expect(explicit.registration_trace_id).toBe('stable-trace')
+	})
+
 	it('builds the form-urlencoded REST body', () => {
 		const body = buildRestExchangeBody({ nonce: 'n==', userId: 123, deviceId: 7, publicKeyPem: 'PEM DATA' })
 		expect(body).toBe('nonce=n%3D%3D&user_id=123&device_id=7&client_pub_key=PEM%20DATA')

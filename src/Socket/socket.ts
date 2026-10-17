@@ -648,7 +648,12 @@ export const makeSocket = (config: SocketConfig) => {
 	) => executeWMexQuery<T>(variables, queryId, dataPath, query, generateMessageTag)
 	registerCanonicalCredentialTransport({ executeMexQuery: canonicalMexQuery })
 	setPeerNonceLateHandler(payload => {
-		void tradeNonceForAccessToken({ nonce: payload.nonce, executeMexQuery: canonicalMexQuery })
+		// Reuse the stable per-registration trace id (official
+		// `canonical_ent_registration_trace_id`) so the trade matches the app's;
+		// `tradeNonceForAccessToken` carries it onto the resolved credential, so
+		// the creds.update below persists it instead of dropping it.
+		const registrationTraceId = authState.creds.canonicalCredential?.registrationTraceId
+		void tradeNonceForAccessToken({ nonce: payload.nonce, registrationTraceId, executeMexQuery: canonicalMexQuery })
 			.then(credential => {
 				if (credential.accessToken?.length) {
 					ev.emit('creds.update', { canonicalCredential: credential })
