@@ -270,7 +270,7 @@ describe('audit 1:1 regressions', () => {
 	// (MessageStoreBackend.recordMessage runs its own SQLite transaction), so
 	// the probe orders that commit against the receipt frame on one clock.
 	// Fixed by PR-14.
-	it.failing('commits an inbound message to msgstore.db before its delivery receipt leaves', async () => {
+	it('commits an inbound message to msgstore.db before its delivery receipt leaves', async () => {
 		const sessionDir = mkdtempSync(join(tmpdir(), 'audit-1a1-r01-'))
 		const store = new MultiDbSqliteStore({ sessionDir })
 		await store.open()

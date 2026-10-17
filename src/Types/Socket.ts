@@ -277,6 +277,11 @@ export type SocketConfig = {
 	transactionOpts: TransactionCapabilityOptions
 	/** marks the client as online whenever the socket successfully connects */
 	markOnlineOnConnect: boolean
+	/**
+	 * send the inbound delivery receipt only AFTER the message has been persisted
+	 * (W4B parity: the app writes the message to msgstore, then confirms delivery).
+	 * Defaults to true. Set false to restore the legacy confirm-then-persist order. */
+	receiptAfterPersist?: boolean
 	/** alphanumeric country code (USA -> US) for the number used */
 	countryCode: string
 	/** provide a cache to store media, so does not have to be re-uploaded */

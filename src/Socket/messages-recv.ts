@@ -4302,6 +4302,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				releaseLiveChatOrder?.()
 				releaseLiveChatOrder = undefined
 				await decrypt()
+				// 3a: holds the non-newsletter delivery receipt so it is sent AFTER the
+				// message is persisted (receiptAfterPersist). Stays undefined on the
+				// decrypt-failure and newsletter paths, which keep their original acks.
+				let deferredDeliveryReceipt: (() => Promise<void>) | undefined
 				// message failed to decrypt
 				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT && msg.category !== 'peer') {
 					// Handle "Missing keys" - standard decryption failure
@@ -4590,57 +4594,78 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							type = 'inactive'
 						}
 
-						try {
-							await sendReceipt(msg.key.remoteJid!, participant!, [msg.key.id!], type)
-							acked = true
-						} catch (err) {
-							if (
-								!isSelfSyncReceiptFailureNonFatal(
-									type,
-									msg.key,
-									author,
-									node,
-									authState.creds.me!.id,
-									authState.creds.me!.lid!
+						// 3a (W4B parity): snapshot the receipt targets now, before cleanMessage()
+						// normalizes msg.key, so the receipt is addressed exactly as it is today. The
+						// send itself is wrapped so it can run AFTER the message has been persisted.
+						const receiptKey = { ...msg.key }
+						const receiptRemoteJid = receiptKey.remoteJid!
+						const receiptId = receiptKey.id!
+						const receiptParticipant = participant
+						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
+						const histJid = jidNormalizedUser(receiptRemoteJid)
+						const sendDeliveryReceipt = async () => {
+							try {
+								await sendReceipt(receiptRemoteJid, receiptParticipant!, [receiptId], type)
+								acked = true
+							} catch (err) {
+								if (
+									!isSelfSyncReceiptFailureNonFatal(
+										type,
+										receiptKey,
+										author,
+										node,
+										authState.creds.me!.id,
+										authState.creds.me!.lid!
+									)
+								) {
+									throw err
+								}
+
+								// The receipt failed but the message IS persisted. Send an explicit ack so
+								// the server stops re-delivering. Without this, the server sees no receipt
+								// and re-delivers, causing duplicate upserts.
+								const fallbackAcked = await sendMessageAck(node).catch(ackErr => {
+									logger.error(
+										{ ackErr, id: receiptId },
+										`${SELF_SYNC_FIX_LOG_PREFIX} failed to ack self-sync after receipt failure`
+									)
+									return false
+								})
+								if (!fallbackAcked) throw err
+								acked = true
+
+								logger.warn(
+									{
+										err: compactError(err),
+										id: receiptId,
+										remoteJid: receiptRemoteJid,
+										remoteJidAlt: receiptKey.remoteJidAlt,
+										fromMe: receiptKey.fromMe,
+										participant: receiptParticipant,
+										author,
+										type
+									},
+									`${SELF_SYNC_FIX_LOG_PREFIX} send_receipt_failed_non_fatal`
 								)
-							) {
-								throw err
 							}
 
-							// The receipt failed but the message IS processed below
-							// (upsertMessage). Send an explicit ack so the server stops
-							// re-delivering. Without this, the server sees no receipt
-							// and re-delivers, causing duplicate upserts.
-							const fallbackAcked = await sendMessageAck(node).catch(ackErr => {
-								logger.error(
-									{ ackErr, id: msg.key.id },
-									`${SELF_SYNC_FIX_LOG_PREFIX} failed to ack self-sync after receipt failure`
-								)
-								return false
-							})
-							if (!fallbackAcked) throw err
-							acked = true
-
-							logger.warn(
-								{
-									err: compactError(err),
-									id: msg.key.id,
-									remoteJid: msg.key.remoteJid,
-									remoteJidAlt: msg.key.remoteJidAlt,
-									fromMe: msg.key.fromMe,
-									participant,
-									author,
-									type
-								},
-								`${SELF_SYNC_FIX_LOG_PREFIX} send_receipt_failed_non_fatal`
-							)
+							// send ack for history message
+							if (isAnyHistoryMsg) {
+								await sendReceipt(histJid, undefined, [receiptId], 'hist_sync') // TODO: investigate
+							}
 						}
 
-						// send ack for history message
-						const isAnyHistoryMsg = getHistoryMsg(msg.message!)
-						if (isAnyHistoryMsg) {
-							const jid = jidNormalizedUser(msg.key.remoteJid!)
-							await sendReceipt(jid, undefined, [msg.key.id!], 'hist_sync') // TODO: investigate
+						// W4B writes the message to msgstore, then confirms delivery. With
+						// receiptAfterPersist on (default) defer the receipt until after upsertMessage()
+						// has persisted; otherwise keep the legacy confirm-then-persist order.
+						// Only normal inbound delivered receipts are deferred; self-sync ('sender')
+						// and peer ('peer_msg') keep the legacy confirm-then-persist order so the
+						// self-sync fallback-ACK semantics (total transport failure => NACK, no
+						// surfaced echo) are preserved.
+						if (config.receiptAfterPersist !== false && type !== 'sender' && type !== 'peer_msg') {
+							deferredDeliveryReceipt = sendDeliveryReceipt
+						} else {
+							await sendDeliveryReceipt()
 						}
 					} else {
 						if (!(acked = await sendMessageAck(node))) return
@@ -4653,6 +4678,14 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
 
 				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
+
+				// 3a: the message is persisted — now send the deferred delivery receipt (W4B
+				// order: persist, then confirm). A throw here reaches the handler catch, which
+				// NACKs only when nothing has acked yet, leaving the stanza eligible for redelivery.
+				if (deferredDeliveryReceipt) {
+					await deferredDeliveryReceipt()
+					deferredDeliveryReceipt = undefined
+				}
 
 				if (msg.key.fromMe && msg.key.id && node.attrs.peer_recipient_pn) {
 					logger.info(
