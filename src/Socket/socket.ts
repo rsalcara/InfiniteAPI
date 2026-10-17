@@ -78,6 +78,12 @@ import {
 	xmppSignedPreKey
 } from '../Utils'
 import { isAndroidBrowser } from '../Utils/browser-utils'
+import {
+	registerCanonicalCredentialTransport,
+	resolveCanonicalCredential,
+	setPeerNonceLateHandler,
+	tradeNonceForAccessToken
+} from '../Utils/canonical-credentials'
 import { makeMutex } from '../Utils/make-mutex'
 import { type MultiDbSqliteStore, SignalTypedBackend } from '../Utils/multi-db-sqlite'
 import { initOptionalMirror } from '../Utils/multi-db-sqlite/optional-mirror'
@@ -629,6 +635,28 @@ export const makeSocket = (config: SocketConfig) => {
 
 		return result
 	}
+
+	// XMPP peer-data nonce fallback (482/484 — see Utils/canonical-credentials.ts):
+	// register the MEX executor so any caller (pairing ladder, createFlowForm's
+	// lazy retry) can resolve the canonical access token without holding a
+	// socket reference, and trade late nonce responses in the background when
+	// the waiter already timed out.
+	const canonicalMexQuery = <T = Record<string, unknown>>(
+		variables: Record<string, unknown>,
+		queryId: string,
+		dataPath: string
+	) => executeWMexQuery<T>(variables, queryId, dataPath, query, generateMessageTag)
+	registerCanonicalCredentialTransport({ executeMexQuery: canonicalMexQuery })
+	setPeerNonceLateHandler(payload => {
+		void tradeNonceForAccessToken({ nonce: payload.nonce, executeMexQuery: canonicalMexQuery })
+			.then(credential => {
+				if (credential.accessToken?.length) {
+					ev.emit('creds.update', { canonicalCredential: credential })
+					logger.info('late peer-data nonce traded — canonical access token resolved')
+				}
+			})
+			.catch(err => logger.warn({ err }, 'late peer-data nonce trade failed'))
+	})
 
 	// Validate current key-bundle on server; on failure, trigger pre-key upload and rethrow.
 	// Registration-seeded primaries run the official content compare
@@ -2697,6 +2725,30 @@ export const makeSocket = (config: SocketConfig) => {
 
 			ev.emit('creds.update', updatedCreds)
 			ev.emit('connection.update', { isNewLogin: true, qr: undefined })
+
+			// Zero-touch canonical credential: resolve the access token that
+			// create_flow needs (nonce → REST/MEX exchange, or server_cache
+			// trade) in the background — pairing must never wait on it or fail
+			// because of it. When the pair-success box already carried the
+			// token this is a no-op.
+			if (!updatedCreds.canonicalCredential?.accessToken) {
+				void resolveCanonicalCredential(updatedCreds.canonicalCredential ?? {}, {
+					executeMexQuery: (variables, queryId, dataPath) =>
+						executeWMexQuery(variables, queryId, dataPath, query, generateMessageTag)
+				})
+					.then(({ credential, source, error }) => {
+						if (credential.accessToken?.length) {
+							ev.emit('creds.update', { canonicalCredential: credential })
+							logger.info({ source }, 'canonical access token resolved — create_flow ready')
+						} else {
+							logger.warn(
+								{ source, err: error },
+								'canonical access token unresolved — create_flow will use the static fallback token'
+							)
+						}
+					})
+					.catch(err => logger.warn({ err }, 'canonical credential resolution failed'))
+			}
 
 			await sendNode(reply)
 

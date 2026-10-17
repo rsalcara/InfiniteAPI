@@ -28,6 +28,27 @@ export type LIDMapping = {
 	lid: string
 }
 
+/**
+ * Canonical (Meta) user credential minted by the pairing server and delivered
+ * in the pair-success `encryption-metadata` box (or resolved from its nonce
+ * via the REST/MEX exchange — see `Utils/canonical-credentials.ts`).
+ * `accessToken` authenticates the `create_flow` GraphQL mint that produces
+ * the account-scoped flow ids used by `galaxy_message` forms; `fbid`/`deviceId`
+ * fill the nonce→token exchange; `nonce` is kept for refreshes.
+ */
+export type CanonicalCredential = {
+	/** Graph/FB user access token — the `access_token` of create_flow. */
+	accessToken?: string
+	/** Canonical ent nonce (server_cache trades can refresh without it). */
+	nonce?: string
+	/** Facebook user id — exact decimal digits (kept as string past 2^53). */
+	fbid?: string
+	/** Companion device id from the pair-success box. */
+	deviceId?: number
+	/** Stable per-registration trace id (official `canonical_ent_registration_trace_id`). */
+	registrationTraceId?: string
+}
+
 export type LTHashState = {
 	version: number
 	hash: Buffer
@@ -71,6 +92,23 @@ export type AuthenticationCreds = SignalCreds & {
 	registered: boolean
 	pairingCode: string | undefined
 	lastPropHash: string | undefined
+	/**
+	 * Native-flow (`galaxy_message`) form ids this account is known to own,
+	 * most-recent-first. Populated by `sock.createFlowForm()`/`ensureFlowForm()`
+	 * (zero-touch minting via `create_flow`) and by automatic capture of the
+	 * account's OWN form sends (live + history sync). This is the per-instance
+	 * resolution for a send that does not carry an explicit id. See
+	 * `Utils/flow-message.ts` and `Utils/flow-create.ts`.
+	 */
+	flowFormIds?: string[]
+	/**
+	 * Canonical (Meta) credential used to mint flow ids — captured from the
+	 * pair-success box and/or resolved in the background (nonce → token).
+	 * Absent on legacy sessions or when every resolution path failed; minting
+	 * then falls back to the official app's static token. See
+	 * `Utils/canonical-credentials.ts`.
+	 */
+	canonicalCredential?: CanonicalCredential
 	/**
 	 * Tracked server AB props from the `abt` fetches, kept with `lastPropHash`
 	 * like the app's ab_props store (see `Utils/ab-props.ts`).

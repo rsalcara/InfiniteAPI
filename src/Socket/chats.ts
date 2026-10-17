@@ -68,10 +68,12 @@ import {
 	MAX_SYNC_ATTEMPTS,
 	messageSenderSourceLogFields,
 	newLTHashState,
+	normalizeMessageContent,
 	OrphanQueue,
 	parseAndInjectE2ESessions,
 	processSyncAction,
 	type RawSyncdMutation,
+	readFlowIdFromNativeFlowMessage,
 	resolveLidToPn,
 	resolvePresenceUpdateIdentifiers
 } from '../Utils'
@@ -85,7 +87,10 @@ import {
 import { AppStateSyncKeyLifecycle } from '../Utils/app-state-sync-key-lifecycle'
 import { buildAppStateSyncKeyPeerNode } from '../Utils/app-state-sync-key-peer'
 import { makeBlocklistStore } from '../Utils/blocklist-dhash'
+import { isGraphParseableToken, resolveCanonicalCredential } from '../Utils/canonical-credentials'
 import { type ContactAutoHealScheduler, makeCompanionContactAutoHealer } from '../Utils/companion-contact-auto-healer'
+import { createFlowGraph, type CreateFlowInput } from '../Utils/flow-create'
+import type { KnownFlow } from '../Utils/flow-message'
 import {
 	AdaptiveHistoryBatchController,
 	DurableHistorySyncCoordinator,
@@ -132,6 +137,7 @@ import processMessage, {
 	emitProcessedHistorySync,
 	hydrateMessageSecretEnvelope
 } from '../Utils/process-message'
+import { applyFetchAgentToRequestOptions } from '../Utils/proxy-route'
 import { mapParticipantFanout } from '../Utils/relay-stanza'
 import {
 	buildTcTokenFromJid,
@@ -2265,6 +2271,130 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		await Promise.all([fetchProps(), fetchBlocklist(), fetchPrivacySettings()])
 	}
 
+	// Learn this account's own native-flow (`galaxy_message`) ids from its OWN
+	// form sends — the only ownership PROOF the protocol gives us (the server
+	// scopes a `flow_id` to the account that created it, and flow ids seen in
+	// other contexts — e.g. forms received from other businesses — are NOT
+	// owned by this account and must never be captured). Used by both the live
+	// own-send path and the history-sync replay below. Best-effort: never
+	// throws into the caller.
+	const learnFlowFormIdsFromOwnMessages = (messages: readonly WAMessage[]) => {
+		try {
+			const learned: string[] = []
+			for (const msg of messages) {
+				if (!msg.key.fromMe) continue
+
+				const nativeFlow = normalizeMessageContent(msg.message)?.interactiveMessage?.nativeFlowMessage
+				const flowId = nativeFlow ? readFlowIdFromNativeFlowMessage(nativeFlow) : null
+				if (flowId) learned.push(flowId)
+			}
+
+			if (!learned.length) return
+
+			// history chunks arrive oldest-first; prefer the newest send's id
+			const preferred = [...learned].reverse()
+			const known = authState.creds.flowFormIds ?? []
+			const seen = new Set<string>()
+			const next: string[] = []
+			for (const id of [...preferred, ...known]) {
+				if (id && !seen.has(id)) {
+					seen.add(id)
+					next.push(id)
+				}
+			}
+
+			const capped = next.slice(0, 20)
+			if (capped.join(',') !== known.join(',')) {
+				ev.emit('creds.update', { flowFormIds: capped })
+			}
+		} catch (err) {
+			logger.warn({ err }, 'failed to learn native-flow ids from own messages')
+		}
+	}
+
+	// ─── Zero-touch flow minting (create_flow) ──────────────────────────────
+	// The account's canonical credential (pair-success box — see
+	// Utils/canonical-credentials.ts) lets the engine mint an account-scoped
+	// flow_id on demand: no user click in the attachment tray is ever needed.
+	// Minted ids are cached in creds.flowFormIds exactly like captured ones,
+	// so autoFlowForm()/getKnownFlowFormIds() pick them up transparently.
+	const registerFlowFormId = (flowId: string) => {
+		const known = authState.creds.flowFormIds ?? []
+		const next = [flowId, ...known.filter(id => id !== flowId)].slice(0, 20)
+		if (next.join(',') !== known.join(',')) {
+			ev.emit('creds.update', { flowFormIds: next })
+		}
+	}
+
+	const createFlowForm = async (input: CreateFlowInput): Promise<KnownFlow> => {
+		// Lazy zero-touch retry: when the canonical access token is missing OR is
+		// the raw binary session handle (which Graph rejects with OAuth code 190
+		// "Cannot parse access token"), give the ladder one more chance here —
+		// including the XMPP peer-data nonce fallback (482/484) — to mint a real
+		// Graph token before create_flow drops to the app's static transport
+		// token. Never blocks or fails the mint on its own.
+		const storedCredential = authState.creds.canonicalCredential
+		// isGraphParseableToken separates a real Graph token (`WA|…`/`EAA…`) from
+		// the pair-success binary handle Graph rejects. Only a parseable stored
+		// token is trusted; otherwise run the nonce→token ladder (REST/MEX/peer-data)
+		// for a real one, stripping any non-Graph handle so it never reaches Graph.
+		let accessToken = isGraphParseableToken(storedCredential?.accessToken) ? storedCredential?.accessToken : undefined
+		if (!isGraphParseableToken(accessToken)) {
+			try {
+				const { credential, source, error } = await resolveCanonicalCredential({
+					...(storedCredential ?? {}),
+					accessToken: undefined // force the ladder past the binary handle
+				})
+				if (isGraphParseableToken(credential.accessToken)) {
+					accessToken = credential.accessToken
+					ev.emit('creds.update', { canonicalCredential: credential })
+					logger.info({ source }, 'canonical access token resolved lazily — create_flow ready')
+				} else {
+					// Keep the non-Graph session handle OUT of the create_flow body —
+					// sending it yields "Cannot parse access token". Fall through to the
+					// transport token and make the missing user token loud instead of
+					// silently shipping a token Graph cannot parse.
+					accessToken = undefined
+					logger.warn(
+						{ source, err: error },
+						'canonical token unresolved — create_flow uses the static transport token'
+					)
+				}
+			} catch (err) {
+				accessToken = undefined
+				logger.warn({ err }, 'lazy canonical credential resolution failed')
+			}
+		}
+
+		const flow = await createFlowGraph(input, {
+			accessToken,
+			fetchImpl: (url, init) => fetch(url, applyFetchAgentToRequestOptions(init ?? {}, config.fetchAgent))
+		})
+		registerFlowFormId(flow.flowId)
+		logger.info({ flowId: flow.flowId, name: flow.flowName }, 'flow_id minted via create_flow (zero-touch)')
+		return flow
+	}
+
+	const ensureFlowForm = async (input?: Partial<CreateFlowInput>): Promise<KnownFlow> => {
+		const [knownId] = authState.creds.flowFormIds ?? []
+		if (knownId) {
+			return { flowId: knownId, flowName: '', category: 'OTHER', wellVersion: 'V700' }
+		}
+
+		return createFlowForm({
+			formTitle: input?.formTitle ?? 'Dados do cliente',
+			formMessage: input?.formMessage ?? 'Por favor, forneça as seguintes informações',
+			customFields: input?.customFields ?? [
+				{ type: 'TEXT_INPUT', label: 'Nome completo' },
+				{ type: 'TEXT_INPUT', label: 'Telefone' },
+				{ type: 'TEXT_INPUT', label: 'E-mail' }
+			],
+			trigger: input?.trigger,
+			country: input?.country,
+			skipTemplateName: input?.skipTemplateName
+		})
+	}
+
 	const upsertMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {
 		// Decrypt CAG envelopes before the buffered `messages.upsert` is created.
 		// Otherwise a child that arrives before its parent can expose ciphertext
@@ -2287,6 +2417,15 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		logger.info(messageSenderSourceLogFields(msg), 'message sender source classified')
 		logMessageSenderSource(msg.key.id || 'unknown', msg.key.remoteJid, msg.senderSource)
 		ev.emit('messages.upsert', { messages: [msg], type })
+
+		// Learn this account's own native-flow (`galaxy_message`) ids from its
+		// OWN form sends. The server scopes a `flow_id` to the account that
+		// created it, so a send that carries no explicit id can reuse one the
+		// account is known to own (see `Utils/flow-message.ts`). Best-effort:
+		// never blocks or fails message processing.
+		if (msg.key.fromMe) {
+			learnFlowFormIdsFromOwnMessages([msg])
+		}
 
 		if (!!msg.pushName) {
 			let jid = msg.key.fromMe ? authState.creds.me!.id : msg.key.participant || msg.key.remoteJid
@@ -2817,6 +2956,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		})
 	}
 
+	// History sync replays the account's own past form sends. Learning their
+	// flow ids here makes the engine zero-touch for accounts that ALREADY sent
+	// a form before pairing: the id is captured from the replayed own-send
+	// (fromMe) instead of waiting for the first live send after pairing.
+	ev.on('messaging-history.set', ({ messages }) => {
+		learnFlowFormIdsFromOwnMessages(messages ?? [])
+	})
+
 	ev.on('lid-mapping.update', async mappings => {
 		try {
 			const result = await signalRepository.lidMapping.storeLIDPNMappings(mappings)
@@ -3094,6 +3241,29 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		appStatePatchMutex,
 		notificationMutex,
 		fetchPrivacySettings,
+		/**
+		 * Native-flow (`galaxy_message`) form ids this account is known to own,
+		 * most-recent-first — minted via create_flow (zero-touch) or learned
+		 * from its own form sends (live + history-sync replay of sends made
+		 * BEFORE pairing). Empty only if minting has never run and the account
+		 * never sent a form. Use the first entry as the default `flow_id` when
+		 * a flow-form send carries none.
+		 */
+		getKnownFlowFormIds: () => authState.creds.flowFormIds ?? [],
+		/**
+		 * Mints a new account-scoped `flow_id` via the official `create_flow`
+		 * GraphQL mutation (zero-touch: authenticated by the canonical
+		 * credential captured at pairing — no user action required) and caches
+		 * it in `flowFormIds`. Feed the result to `templateFlowForm()` or
+		 * `flowParamsFromKnownFlow()`.
+		 */
+		createFlowForm,
+		/**
+		 * Zero-touch default: returns a cached known flow when one exists,
+		 * otherwise mints one via `createFlowForm` (default "Dados do cliente"
+		 * form; pass `input` to customize title/message/fields).
+		 */
+		ensureFlowForm,
 		upsertMessage,
 		appPatch,
 		sendPresenceUpdate,

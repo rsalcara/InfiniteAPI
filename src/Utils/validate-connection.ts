@@ -1,5 +1,5 @@
 import { Boom } from '@hapi/boom'
-import { createHash, randomBytes } from 'crypto'
+import { createHash, randomBytes, randomUUID } from 'crypto'
 import { proto } from '../../WAProto/index.js'
 import {
 	KEY_BUNDLE_TYPE,
@@ -9,6 +9,7 @@ import {
 } from '../Defaults'
 import type { AuthenticationCreds, SignalCreds, SocketConfig } from '../Types'
 import { type BinaryNode, getBinaryNodeChild, jidDecode, S_WHATSAPP_NET } from '../WABinary'
+import { decryptPairSuccessCredentials, parseEncryptionMetadataNode } from './canonical-credentials'
 import { Curve, hmacSign } from './crypto'
 import { encodeBigEndian } from './generics'
 import { createSignalIdentity } from './signal'
@@ -578,8 +579,10 @@ export const configureSuccessfulPairing = (
 	{
 		advSecretKey,
 		signedIdentityKey,
-		signalIdentities
-	}: Pick<AuthenticationCreds, 'advSecretKey' | 'signedIdentityKey' | 'signalIdentities'>
+		signalIdentities,
+		noiseKey
+	}: Pick<AuthenticationCreds, 'advSecretKey' | 'signedIdentityKey' | 'signalIdentities'> &
+		Partial<Pick<AuthenticationCreds, 'noiseKey'>>
 ) => {
 	const msgId = stanza.attrs.id
 
@@ -635,6 +638,26 @@ export const configureSuccessfulPairing = (
 	const identity = createSignalIdentity(lid!, accountSignatureKey!)
 	const accountEnc = encodeSignedDeviceIdentity(account, false)
 
+	// Zero-touch canonical credential: the pair-success `encryption-metadata`
+	// box decrypts with a key derived from material already in hand
+	// (advSecretKey + noiseKey.public). Best-effort by design — pairing must
+	// succeed even when the box is absent or the derivation fails.
+	let canonicalCredential: AuthenticationCreds['canonicalCredential']
+	try {
+		const encryptionMetadataNode =
+			getBinaryNodeChild(pairSuccessNode, 'encryption-metadata') ??
+			getBinaryNodeChild(pairSuccessNode, 'encryption_metadata')
+		const box = encryptionMetadataNode ? parseEncryptionMetadataNode(encryptionMetadataNode) : null
+		if (box && noiseKey) {
+			canonicalCredential = {
+				...decryptPairSuccessCredentials(box, advSecretKey, noiseKey.public),
+				registrationTraceId: randomUUID()
+			}
+		}
+	} catch {
+		// keep pairing alive without the credential
+	}
+
 	const reply: BinaryNode = {
 		tag: 'iq',
 		attrs: {
@@ -661,7 +684,8 @@ export const configureSuccessfulPairing = (
 		account,
 		me: { id: jid!, name: bizName, lid },
 		signalIdentities: [...(signalIdentities || []), identity],
-		platform: platformNode?.attrs.name
+		platform: platformNode?.attrs.name,
+		...(canonicalCredential ? { canonicalCredential } : {})
 	}
 
 	return {

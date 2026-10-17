@@ -64,6 +64,7 @@ import {
 } from '../Utils'
 import { logMessageSent, logTcToken } from '../Utils/baileys-logger'
 import { fetchBizVNameCert } from '../Utils/biz-vname-cert'
+import { registerCanonicalCredentialTransport } from '../Utils/canonical-credentials'
 import { type ColdOutboundMode, evaluateColdOutboundReadiness } from '../Utils/cold-outbound-readiness'
 import { buildContactRefreshRequest, generateContactRefreshRequestId } from '../Utils/contact-refresh'
 import { getUrlInfo } from '../Utils/link-preview'
@@ -1253,7 +1254,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 	const sendPeerDataOperationMessage = async (
 		pdoMessage: proto.Message.IPeerDataOperationRequestMessage,
-		opts?: { messageId?: string }
+		opts?: { pushPriority?: string; messageId?: string }
 	): Promise<string> => {
 		//TODO: for later, abstract the logic to send a Peer Message instead of just PDO - useful for App State Key Resync with phone
 		// `assertMeId` lança Boom 401 padronizado e devolve o id já validado
@@ -1270,12 +1271,22 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 		const meJid = jidNormalizedUser(meId)
 
+		// SendPeerMessageJob mapeia requestType 9 (nonce fetch) para
+		// push_priority "high"; os demais PDOs usam "high_force" (comportamento
+		// pré-existente preservado).
+		const pushPriority =
+			opts?.pushPriority ??
+			(pdoMessage.peerDataOperationRequestType ===
+			proto.Message.PeerDataOperationRequestType.COMPANION_CANONICAL_USER_NONCE_FETCH
+				? 'high'
+				: 'high_force')
+
 		const msgId = await relayMessage(meJid, protocolMessage, {
 			messageId: opts?.messageId,
 			additionalAttributes: {
 				category: 'peer',
 
-				push_priority: 'high_force'
+				push_priority: pushPriority
 			},
 			additionalNodes: [
 				{
@@ -1287,6 +1298,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 		return msgId
 	}
+
+	// Enables the XMPP peer-data nonce fallback (482/484) in the
+	// canonical-credential ladder — see Utils/canonical-credentials.ts.
+	registerCanonicalCredentialTransport({ sendPeerDataOperationMessage })
 
 	/**
 	 * Sends a bare CONTACT_REFRESH_REQUEST (peer data operation type 14) to

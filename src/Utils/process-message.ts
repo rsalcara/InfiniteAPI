@@ -37,6 +37,7 @@ import {
 	jidEncode,
 	jidNormalizedUser
 } from '../WABinary'
+import { deliverPeerNonce, parsePeerNonceFetchResult } from './canonical-credentials'
 import { CONTACT_MUTATION_COLLECTION } from './companion-contact-auto-healer'
 import {
 	CONTACT_REFRESH_MAX_COVERED_IDS,
@@ -2055,6 +2056,17 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 
 					let recoveredCount = 0
 					for (const result of peerDataOperationResult) {
+						// XMPP peer-data nonce fallback (482/484 path): the
+						// primary device answers our type-9 nonce request with
+						// companionCanonicalUserNonceFetchRequestResponse{nonce,
+						// waFbid, forceRefresh} — hand it to the waiter feeding
+						// the canonical-credential ladder (or the late handler).
+						const peerNonce = parsePeerNonceFetchResult(result, response.peerDataOperationRequestType)
+						if (peerNonce) {
+							deliverPeerNonce(peerNonce)
+							continue
+						}
+
 						const { placeholderMessageResendResponse: retryResponse } = result
 
 						if (retryResponse) {

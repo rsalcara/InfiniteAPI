@@ -1499,6 +1499,14 @@ export const generateWAMessageContent = async (
 ) => {
 	let m: WAMessageContent = {}
 
+	// A caller may already provide a complete interactiveMessage (for example,
+	// buildFlowMessage/simpleFlowForm). Preserve that wire-ready object instead of
+	// falling through to the media fallback below.
+	if (hasNonNullishProperty(message, 'interactiveMessage')) {
+		m.interactiveMessage = message.interactiveMessage
+		return m
+	}
+
 	// ========== OFFICIAL NATIVE-FLOW OTP ==========
 	if (hasNonNullishProperty(message, 'otp')) {
 		const conflictingFields = OTP_CONFLICTING_FIELDS.filter(field => hasNonNullishProperty(message, field))
