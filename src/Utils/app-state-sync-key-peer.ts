@@ -13,6 +13,19 @@ type BuildAppStateSyncKeyPeerNodeOptions = {
 	 * requirement (audit A16/A17b). Companion/QR keeps the historical contract.
 	 */
 	primary?: boolean
+	/**
+	 * Wire `push_priority`. App-state key jobs (types 38/39) ride "high";
+	 * SendPeerMessageJob maps PDO request type 9 (nonce fetch) to "high" and
+	 * the remaining PDO types to "high_force". Defaults to the app-state value.
+	 */
+	pushPriority?: string
+	/**
+	 * Extra nodes inserted BEFORE the `<enc>` node — e.g. the `<meta
+	 * appdata='default'/>` the peer-data nonce fetch requires. The captured
+	 * SendPeerMessageJob wire is `<meta/><enc/>`, so these prepend, not append.
+	 * App-state callers pass nothing and get the historical `<enc/>` shape.
+	 */
+	preContentNodes?: BinaryNode[]
 }
 
 /** Builds the direct SendPeerMessageJob-compatible stanza used by syncd key types 38/39. */
@@ -21,7 +34,9 @@ export const buildAppStateSyncKeyPeerNode = ({
 	messageId,
 	encrypted,
 	deviceIdentity,
-	primary = false
+	primary = false,
+	pushPriority = 'high',
+	preContentNodes = []
 }: BuildAppStateSyncKeyPeerNodeOptions): BinaryNode => {
 	const target = jidDecode(targetDeviceJid)
 	// jidDecode intentionally collapses `:0` to device=undefined. Peer jobs,
@@ -38,13 +53,13 @@ export const buildAppStateSyncKeyPeerNode = ({
 		throw new Boom('Missing signed device identity for app-state peer message', { statusCode: 500 })
 	}
 
-	const content: BinaryNode[] = [
-		{
-			tag: 'enc',
-			attrs: { v: '2', type: encrypted.type },
-			content: encrypted.ciphertext
-		}
-	]
+	// Pre-content nodes first (captured SendPeerMessageJob wire is `<meta/><enc/>`).
+	const content: BinaryNode[] = [...preContentNodes]
+	content.push({
+		tag: 'enc',
+		attrs: { v: '2', type: encrypted.type },
+		content: encrypted.ciphertext
+	})
 	// The device-identity node is companion-only (APK gates it on owning an ADV
 	// identity). A primary pkmsg travels without the node instead of failing.
 	if (encrypted.type === 'pkmsg' && deviceIdentity && !primary) {
@@ -58,7 +73,7 @@ export const buildAppStateSyncKeyPeerNode = ({
 			to: targetDeviceJid,
 			type: 'protocol',
 			category: 'peer',
-			push_priority: 'high'
+			push_priority: pushPriority
 		},
 		content
 	}

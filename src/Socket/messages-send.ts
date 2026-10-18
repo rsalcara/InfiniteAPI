@@ -26,6 +26,7 @@ import {
 	assertMeId,
 	assertNewChatAllowed,
 	bindWaitForEvent,
+	buildAppStateSyncKeyPeerNode,
 	buildDirectRecipientChatMerges,
 	captureProtocolWire,
 	classifyCurrentClientMessageSenderSource,
@@ -62,6 +63,7 @@ import {
 	unixTimestampSeconds,
 	validateLiveLocationSendOptions
 } from '../Utils'
+import { encodePrimaryDeviceJid } from '../Utils/app-state-sync-key-devices'
 import { logMessageSent, logTcToken } from '../Utils/baileys-logger'
 import { fetchBizVNameCert } from '../Utils/biz-vname-cert'
 import { registerCanonicalCredentialTransport } from '../Utils/canonical-credentials'
@@ -1269,7 +1271,13 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			}
 		}
 
-		const meJid = jidNormalizedUser(meId)
+		// FIX 4: SendPeerMessageJob endereça o row ao DeviceJid PRIMÁRIO do
+		// próprio usuário (`userJid.getPrimaryDevice()` = device 0), nunca ao bare
+		// jid. Um `category:'peer'` sem device explícito é classificado como
+		// mensagem normal e o servidor recusa com 479 (smax-invalid) — o mesmo
+		// contrato de app-state-sync-key-peer.ts ("Peer jobs must retain an
+		// explicit destination device, including the primary phone").
+		const targetJid = encodePrimaryDeviceJid(meId)
 
 		// SendPeerMessageJob mapeia requestType 9 (nonce fetch) para
 		// push_priority "high"; os demais PDOs usam "high_force" (comportamento
@@ -1281,22 +1289,48 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				? 'high'
 				: 'high_force')
 
-		const msgId = await relayMessage(meJid, protocolMessage, {
-			messageId: opts?.messageId,
-			additionalAttributes: {
-				category: 'peer',
+		// FIX 5: enviar via relayMessage empacota a stanza no maquinário 1:1
+		// (peer_recipient_*, verified_name, device-identity, fanout de
+		// participantes, type=getMessageType→'text') e o servidor recusa o
+		// `category:'peer'` com 479 (smax-invalid) antes de chegar ao telefone.
+		// O contrato correto é o nó mínimo SendPeerMessageJob que
+		// buildAppStateSyncKeyPeerNode + sendAppStatePeerMessage já usam com
+		// sucesso no app-state sync:
+		//   {tag:'message', attrs:{id,to,type:'protocol',category:'peer',
+		//    push_priority}, content:[<meta/><enc/><device-identity>?]}
+		// relayMessage fica intocado (carrossel/lista/botões sem regressão).
+		const messageId = opts?.messageId ?? generateMessageIDV2(meId)
 
-				push_priority: pushPriority
-			},
-			additionalNodes: [
-				{
-					tag: 'meta',
-					attrs: { appdata: 'default' }
-				}
-			]
+		// Mesmo ensure de sessão peer de sendAppStatePeerMessage: valida via
+		// validateSession e busca o bundle `iq encrypt` se a sessão faltar.
+		await assertSessions([targetJid])
+		const encrypted = await signalRepository.encryptMessage({
+			jid: targetJid,
+			data: encodeWAMessage(protocolMessage)
 		})
 
-		return msgId
+		let deviceIdentity: Uint8Array | undefined
+		if (encrypted.type === 'pkmsg' && !isRegistrationSeededPrimary(authState.creds)) {
+			const account = authState.creds.account
+			if (account) deviceIdentity = encodeSignedDeviceIdentity(account, true)
+		}
+
+		// query() registra o listener de ACK antes do write e converte um ACK
+		// tardio/ausente num timeout retryable (contrato SendPeerMessageJob).
+		await query(
+			buildAppStateSyncKeyPeerNode({
+				targetDeviceJid: targetJid,
+				messageId,
+				encrypted,
+				deviceIdentity,
+				primary: isRegistrationSeededPrimary(authState.creds),
+				pushPriority,
+				// `<meta appdata='default'/>` ANTES do `<enc/>` — wire capturado.
+				preContentNodes: [{ tag: 'meta', attrs: { appdata: 'default' } }]
+			})
+		)
+
+		return messageId
 	}
 
 	// Enables the XMPP peer-data nonce fallback (482/484) in the

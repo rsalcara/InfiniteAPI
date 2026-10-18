@@ -2,6 +2,7 @@ import { jest } from '@jest/globals'
 import {
 	discoverOwnAppStateDevices,
 	encodeExplicitDeviceJid,
+	encodePrimaryDeviceJid,
 	readTypedOwnAppStateDevices,
 	selectOtherOwnDevices
 } from '../../Utils/app-state-sync-key-devices'
@@ -190,5 +191,23 @@ describe('app-state sync own-device discovery', () => {
 			})
 		).resolves.toEqual(fresh)
 		expect(onCacheWriteError).toHaveBeenCalledWith(expect.objectContaining({ message: 'disk unavailable' }))
+	})
+})
+
+describe('encodePrimaryDeviceJid — official primary-device targeting', () => {
+	it('keeps device 0 explicit for a companion own jid', () => {
+		expect(encodePrimaryDeviceJid('5511999999999:15@s.whatsapp.net')).toBe('5511999999999:0@s.whatsapp.net')
+	})
+
+	it('keeps device 0 explicit for a bare own jid', () => {
+		expect(encodePrimaryDeviceJid('5511999999999@s.whatsapp.net')).toBe('5511999999999:0@s.whatsapp.net')
+	})
+
+	it('normalizes c.us to s.whatsapp.net like peer-target normalization', () => {
+		expect(encodePrimaryDeviceJid('5511999999999:15@c.us')).toBe('5511999999999:0@s.whatsapp.net')
+	})
+
+	it('passes through a non-jid unchanged instead of throwing', () => {
+		expect(encodePrimaryDeviceJid('not-a-jid')).toBe('not-a-jid')
 	})
 })

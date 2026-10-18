@@ -641,11 +641,20 @@ export const makeSocket = (config: SocketConfig) => {
 	// lazy retry) can resolve the canonical access token without holding a
 	// socket reference, and trade late nonce responses in the background when
 	// the waiter already timed out.
+	// Envelope oficial (`X/C41191rf` → `X/C41211rh`): o cliente GraphQL
+	// mínimo SEMPRE envia `{"queryId":"<doc_id>","variables":{...}}` no corpo
+	// de `<query query_id="...">`, precedido por `<trace><flow_id>{doc_id}
+	// </flow_id></trace>`. Sem ambos, o resolver do trade responde 500 mesmo
+	// com `$input` válido — é o shape que destrava o trade.
 	const canonicalMexQuery = <T = Record<string, unknown>>(
 		variables: Record<string, unknown>,
 		queryId: string,
 		dataPath: string
-	) => executeWMexQuery<T>(variables, queryId, dataPath, query, generateMessageTag)
+	) =>
+		executeWMexQuery<T>(variables, queryId, dataPath, query, generateMessageTag, {
+			includeQueryId: true,
+			includeTrace: true
+		})
 	registerCanonicalCredentialTransport({ executeMexQuery: canonicalMexQuery })
 	setPeerNonceLateHandler(payload => {
 		// Reuse the stable per-registration trace id (official
@@ -2738,8 +2747,10 @@ export const makeSocket = (config: SocketConfig) => {
 			// token this is a no-op.
 			if (!updatedCreds.canonicalCredential?.accessToken) {
 				void resolveCanonicalCredential(updatedCreds.canonicalCredential ?? {}, {
-					executeMexQuery: (variables, queryId, dataPath) =>
-						executeWMexQuery(variables, queryId, dataPath, query, generateMessageTag)
+					// Mesmo executor do ladder (envelope oficial com queryId +
+					// <trace>): garante que o trade do pair-success via o mesmo
+					// wire do trade lazy do create_flow.
+					executeMexQuery: canonicalMexQuery
 				})
 					.then(({ credential, source, error }) => {
 						if (credential.accessToken?.length) {

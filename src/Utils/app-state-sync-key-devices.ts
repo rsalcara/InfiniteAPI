@@ -27,6 +27,23 @@ export const encodeExplicitDeviceJid = ({ user, server, device }: FullJid): stri
 }
 
 /**
+ * SendPeerMessageJob addresses every peer row to the account's PRIMARY device
+ * (`userJid.getPrimaryDevice()` = device 0), never a bare user jid. A
+ * `category:'peer'` stanza without an explicit device is classified as a normal
+ * message and rejected by the server with 479 (smax-invalid) — the same
+ * contract `buildAppStateSyncKeyPeerNode` enforces ("Peer jobs must retain an
+ * explicit destination device, including the primary phone"). The `:0` spelling
+ * is kept explicit via `encodeExplicitDeviceJid`; `c.us` normalizes to
+ * `s.whatsapp.net` like `normalizeOwnAccountDevice` does for peer targets.
+ */
+export const encodePrimaryDeviceJid = (ownJid: string): string => {
+	const decoded = jidDecode(ownJid)
+	if (!decoded?.user) return ownJid
+	const server = decoded.server === 'c.us' ? 's.whatsapp.net' : decoded.server
+	return encodeExplicitDeviceJid({ user: decoded.user, server, device: 0 })
+}
+
+/**
  * Selects other devices belonging to this account, deduped by device number.
  * PN rows win over equivalent LID rows because peer messages use the account
  * device registry, while LID is only an alias for validating the sender.

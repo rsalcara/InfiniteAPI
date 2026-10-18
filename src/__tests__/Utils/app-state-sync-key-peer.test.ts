@@ -95,3 +95,63 @@ describe('buildAppStateSyncKeyPeerNode — official SendPeerMessageJob wire cont
 		}
 	)
 })
+
+describe('buildAppStateSyncKeyPeerNode — FIX 5 pre-content / push_priority knobs', () => {
+	const primaryJid = '5511999999999:0@s.whatsapp.net'
+	const encrypted = { type: 'msg', ciphertext: Buffer.from([7, 7, 7]) }
+
+	it('defaults stay byte-identical for app-state callers (push_priority high, no pre-content)', () => {
+		const node = buildAppStateSyncKeyPeerNode({
+			targetDeviceJid: primaryJid,
+			messageId: 'app-state-38',
+			encrypted
+		})
+		expect(node.attrs.push_priority).toBe('high')
+		expect((node.content as Array<{ tag: string }>).map(c => c.tag)).toEqual(['enc'])
+	})
+
+	it('honours a push_priority override (PDO type 14 → high_force)', () => {
+		const node = buildAppStateSyncKeyPeerNode({
+			targetDeviceJid: primaryJid,
+			messageId: 'pdo-14',
+			encrypted,
+			pushPriority: 'high_force'
+		})
+		expect(node.attrs.push_priority).toBe('high_force')
+	})
+
+	it('prepends <meta appdata=default/> before <enc/> — captured nonce-fetch wire <meta/><enc/>', () => {
+		const node = buildAppStateSyncKeyPeerNode({
+			targetDeviceJid: primaryJid,
+			messageId: 'pdo-9',
+			encrypted,
+			pushPriority: 'high',
+			preContentNodes: [{ tag: 'meta', attrs: { appdata: 'default' } }]
+		})
+		const content = node.content as Array<{ tag: string; attrs?: Record<string, string> }>
+		expect(content.map(c => c.tag)).toEqual(['meta', 'enc'])
+		expect(content[0]?.attrs).toEqual({ appdata: 'default' })
+		// The full PDO nonce-fetch envelope: minimal SendPeerMessageJob node,
+		// never the 1:1 relayMessage machinery (no participants/tctoken/peer_recipient_*).
+		expect(node.attrs).toEqual({
+			id: 'pdo-9',
+			to: primaryJid,
+			type: 'protocol',
+			category: 'peer',
+			push_priority: 'high'
+		})
+		expect(content.map(c => c.tag)).not.toContain('participants')
+		expect(content.map(c => c.tag)).not.toContain('tctoken')
+	})
+
+	it('keeps pre-content before <enc/> even when a device-identity is appended', () => {
+		const node = buildAppStateSyncKeyPeerNode({
+			targetDeviceJid: '5511999999999:2@s.whatsapp.net',
+			messageId: 'pdo-pkmsg',
+			encrypted: { type: 'pkmsg', ciphertext: Buffer.from([4, 5]) },
+			deviceIdentity: Buffer.from([9, 9]),
+			preContentNodes: [{ tag: 'meta', attrs: { appdata: 'default' } }]
+		})
+		expect((node.content as Array<{ tag: string }>).map(c => c.tag)).toEqual(['meta', 'enc', 'device-identity'])
+	})
+})

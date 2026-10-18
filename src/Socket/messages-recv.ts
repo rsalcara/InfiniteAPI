@@ -5190,6 +5190,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						device: decoded?.device,
 						messageShape,
 						reason: 'server-smax-invalid',
+						rawReason: attrs.reason,
 						tokenAction: 'none-official-client-does-not-refetch-on-479',
 						retryAction: 'suppressed'
 					},

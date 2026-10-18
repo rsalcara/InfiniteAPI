@@ -224,6 +224,18 @@ export const generateEphemeralRsaKeyPair = (): {
 }
 
 /**
+ * Android `Base64.encodeToString(bytes, 0)` (DEFAULT): standard base64 wrapped
+ * at 76 columns, lines joined by '\n', with a trailing '\n'. This is the exact
+ * outer encoding of `client_pub_key` on the official trade wire
+ * (`CompanionCanonicalUserAccessTokenJob`); `Buffer.toString('base64')` is the
+ * unwrapped form and would be the last byte divergence vs the app.
+ */
+const androidBase64Default = (bytes: Buffer): string => {
+	const lines = bytes.toString('base64').match(/.{1,76}/g)
+	return lines?.length ? `${lines.join('\n')}\n` : ''
+}
+
+/**
  * MEX trade variables (CompanionCanonicalUserAccessTokenJob): EVERYTHING is
  * nested under the GraphQL `$input` key — `AbstractC202548t5.A0v(callInput,
  * call)` does `call.A00.A02().A0B(callInput, "input")`, so the wire is
@@ -232,8 +244,8 @@ export const generateEphemeralRsaKeyPair = (): {
  * (error_code 400) even though the query id is recognized. Inside `input`,
  * `nonce` is OMITTED when empty — that is the "server_cache" mode where the
  * server resolves the nonce cached from the primary device. `client_pub_key`
- * is the PEM string's bytes, base64-encoded (`Base64.encodeToString(A1a(pem),
- * 0)`).
+ * is the PEM string's bytes base64-encoded with Android DEFAULT flags
+ * (`Base64.encodeToString(A1a(pem), 0)` — 76-col '\n' wrap + trailing '\n').
  */
 export const buildMexTradeVariables = (input: {
 	nonce?: string
@@ -242,7 +254,7 @@ export const buildMexTradeVariables = (input: {
 	registrationTraceId?: string
 }): Record<string, unknown> => {
 	const callInput: Record<string, unknown> = {
-		client_pub_key: Buffer.from(input.publicKeyPem, 'utf-8').toString('base64'),
+		client_pub_key: androidBase64Default(Buffer.from(input.publicKeyPem, 'utf-8')),
 		request_id: input.requestId ?? randomUUID(),
 		// The official job sends `registration_trace_id` UNCONDITIONALLY
 		// (`C35351hR.A01(callInput, strA01, "registration_trace_id")`), so
@@ -677,6 +689,10 @@ export const resolveCanonicalCredential = async (
 	})
 
 	let lastError: unknown
+	// Which ladder step produced `lastError` — the unresolved warn line logs
+	// only `error`, so the step name has to ride on the string to say WHERE
+	// the exchange failed (rest / mex-trade / server-cache / peer-nonce).
+	let lastErrorStep: string | undefined
 
 	if (credential.nonce?.length) {
 		if (credential.fbid !== undefined) {
@@ -692,6 +708,7 @@ export const resolveCanonicalCredential = async (
 				}
 			} catch (err) {
 				lastError = err
+				lastErrorStep = 'rest'
 			}
 		}
 
@@ -707,6 +724,7 @@ export const resolveCanonicalCredential = async (
 				}
 			} catch (err) {
 				lastError = err
+				lastErrorStep = 'mex-trade'
 			}
 		}
 	}
@@ -724,6 +742,7 @@ export const resolveCanonicalCredential = async (
 			}
 		} catch (err) {
 			lastError = err
+			lastErrorStep = 'server-cache'
 		}
 	}
 
@@ -752,15 +771,19 @@ export const resolveCanonicalCredential = async (
 				}
 			} catch (err) {
 				lastError = err
+				lastErrorStep = 'peer-nonce'
 			}
-		} else {
-			lastError = lastError ?? new Error('peer-data nonce request timed out')
+		} else if (!lastError) {
+			lastError = new Error('peer-data nonce request timed out')
+			lastErrorStep = 'peer-nonce-timeout'
 		}
 	}
 
+	const detail =
+		lastError instanceof Error ? lastError.message : lastError ? String(lastError) : 'no access token obtained'
 	return {
 		credential: base,
 		source: 'unresolved',
-		error: lastError instanceof Error ? lastError.message : lastError ? String(lastError) : 'no access token obtained'
+		error: lastErrorStep ? `${lastErrorStep}: ${detail}` : detail
 	}
 }

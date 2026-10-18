@@ -99,14 +99,26 @@ export const executeWMexQuery = async <T>(
 		if (data.errors && data.errors.length > 0) {
 			const errorMessages = data.errors.map((err: Error) => err.message || 'Unknown error').join(', ')
 			const firstError = data.errors[0]
-			const errorCode = firstError.extensions?.error_code || 400
+			const extensions = firstError.extensions ?? {}
+			const errorCode = extensions.error_code || 400
 			const rotated = errorCode === MEX_PERSISTED_QUERY_ROTATED_ERROR_CODE
+			// The ladder logs only `err.message`, so the raw GraphQL detail
+			// (extensions.error_code/severity/path — the only field that says WHY
+			// the resolver failed) must ride on the message, not just on Boom
+			// `data`. Without it a "500 Internal Server Error" is undiagnosable.
+			const detail = [
+				`error_code=${errorCode}`,
+				extensions.severity ? `severity=${extensions.severity}` : '',
+				extensions.path ? `path=${JSON.stringify(extensions.path)}` : ''
+			]
+				.filter(Boolean)
+				.join(', ')
 			// A 421 means the server did not recognize the pinned persisted query
 			// (a rotated WA-Web doc_id). Name it so operators can diagnose the
 			// rotation instead of reading a generic GraphQL failure.
 			const message = rotated
 				? `w:mex persisted query ${queryId} rejected (error_code 421 — doc_id likely rotated): ${errorMessages}`
-				: `GraphQL server error: ${errorMessages}`
+				: `GraphQL server error: ${errorMessages} (${detail})`
 			throw new Boom(message, {
 				statusCode: errorCode,
 				data: { ...firstError, mexQueryId: queryId, mexPersistedQueryRotated: rotated }
