@@ -1336,6 +1336,15 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	// Enables the XMPP peer-data nonce fallback (482/484) in the
 	// canonical-credential ladder — see Utils/canonical-credentials.ts.
 	registerCanonicalCredentialTransport({ sendPeerDataOperationMessage })
+	// Complete THIS socket's transport holder (created in makeSocket) so createFlowForm
+	// sends the peer-data nonce request over its own connection/account instead of the
+	// cross-instance singleton. The holder is the same object reference the inner
+	// makeSocket returned; this mutation is visible to createFlowForm at call time.
+	// Guarded: some harnesses build makeMessagesSocket over a stub sock without the
+	// holder — when absent, createFlowForm falls back to the global registration.
+	if (sock.canonicalCredentialTransport) {
+		sock.canonicalCredentialTransport.sendPeerDataOperationMessage = sendPeerDataOperationMessage
+	}
 
 	/**
 	 * Sends a bare CONTACT_REFRESH_REQUEST (peer data operation type 14) to

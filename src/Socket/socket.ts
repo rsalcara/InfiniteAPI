@@ -79,6 +79,7 @@ import {
 } from '../Utils'
 import { isAndroidBrowser } from '../Utils/browser-utils'
 import {
+	type CanonicalCredentialTransport,
 	registerCanonicalCredentialTransport,
 	resolveCanonicalCredential,
 	setPeerNonceLateHandler,
@@ -656,6 +657,15 @@ export const makeSocket = (config: SocketConfig) => {
 			includeTrace: true
 		})
 	registerCanonicalCredentialTransport({ executeMexQuery: canonicalMexQuery })
+	// Per-socket transport holder. `registerCanonicalCredentialTransport` above is a
+	// module-level singleton, so with several live sockets it holds only the LAST
+	// registered socket's closures — a create_flow on account A would send its MEX/PDO
+	// over account B's connection and the trade would 500 / never return a nonce. This
+	// holder rides the sock (spread by reference up through chats/groups/newsletter/
+	// messages-send), gets `sendPeerDataOperationMessage` filled in makeMessagesSocket,
+	// and is what createFlowForm passes to resolveCanonicalCredential so each account
+	// resolves its own canonical token over its own connection.
+	const canonicalCredentialTransport: CanonicalCredentialTransport = { executeMexQuery: canonicalMexQuery }
 	setPeerNonceLateHandler(payload => {
 		// Reuse the stable per-registration trace id (official
 		// `canonical_ent_registration_trace_id`) so the trade matches the app's;
@@ -3572,6 +3582,7 @@ export const makeSocket = (config: SocketConfig) => {
 		},
 		generateMessageTag,
 		query,
+		canonicalCredentialTransport,
 		waitForMessage,
 		waitForSocketOpen,
 		sendRawMessage,

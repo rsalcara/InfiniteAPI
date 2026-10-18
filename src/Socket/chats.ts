@@ -2341,10 +2341,16 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		let accessToken = isGraphParseableToken(storedCredential?.accessToken) ? storedCredential?.accessToken : undefined
 		if (!isGraphParseableToken(accessToken)) {
 			try {
-				const { credential, source, error } = await resolveCanonicalCredential({
-					...(storedCredential ?? {}),
-					accessToken: undefined // force the ladder past the binary handle
-				})
+				const { credential, source, error } = await resolveCanonicalCredential(
+					{
+						...(storedCredential ?? {}),
+						accessToken: undefined // force the ladder past the binary handle
+					},
+					// Per-socket transport (makeSocket's holder + makeMessagesSocket's
+					// sendPeerDataOperationMessage) — NOT the cross-instance singleton, so
+					// this account resolves its own token over its own connection.
+					sock.canonicalCredentialTransport
+				)
 				if (isGraphParseableToken(credential.accessToken)) {
 					accessToken = credential.accessToken
 					ev.emit('creds.update', { canonicalCredential: credential })
