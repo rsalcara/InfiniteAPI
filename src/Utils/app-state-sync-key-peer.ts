@@ -71,7 +71,10 @@ export const buildAppStateSyncKeyPeerNode = ({
 		attrs: {
 			id: messageId,
 			to: targetDeviceJid,
-			type: 'protocol',
+			// SendPeerMessageJob writes `type="text"` (or "pay" on a payment
+			// retry) — never "protocol", which the server rejects as 479
+			// smax-invalid before the stanza reaches the primary.
+			type: 'text',
 			category: 'peer',
 			push_priority: pushPriority
 		},

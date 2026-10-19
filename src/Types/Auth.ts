@@ -102,6 +102,24 @@ export type AuthenticationCreds = SignalCreds & {
 	 */
 	flowFormIds?: string[]
 	/**
+	 * Flow ids minted by `ensureFlowForm()` keyed by the SHA-256 of the form
+	 * definition (title, message, fields, trigger, country). A send only reuses
+	 * an id whose form is byte-for-byte the requested one; any other definition
+	 * mints a new flow, so the recipient always gets the requested fields.
+	 */
+	flowFormIdsBySignature?: Record<string, string>
+	/**
+	 * BP (Business Platform) access token — the `EAAG…` graph.facebook.com token
+	 * `create_flow` actually consumes, minted from `canonicalCredential` via
+	 * BPAccessTokenAndSessionCookiesMutation. Cached here and re-minted when
+	 * create_flow rejects it. See `Utils/bp-access-token.ts`.
+	 */
+	bpAccessToken?: {
+		accessToken: string
+		sessionCookies?: string
+		expiresAt?: number
+	}
+	/**
 	 * Canonical (Meta) credential used to mint flow ids — captured from the
 	 * pair-success box and/or resolved in the background (nonce → token).
 	 * Absent on legacy sessions or when every resolution path failed; minting

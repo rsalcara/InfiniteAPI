@@ -87,9 +87,14 @@ import {
 import { AppStateSyncKeyLifecycle } from '../Utils/app-state-sync-key-lifecycle'
 import { buildAppStateSyncKeyPeerNode } from '../Utils/app-state-sync-key-peer'
 import { makeBlocklistStore } from '../Utils/blocklist-dhash'
-import { isGraphParseableToken, resolveCanonicalCredential } from '../Utils/canonical-credentials'
+import { mintBpAccessToken } from '../Utils/bp-access-token'
 import { type ContactAutoHealScheduler, makeCompanionContactAutoHealer } from '../Utils/companion-contact-auto-healer'
-import { createFlowGraph, type CreateFlowInput } from '../Utils/flow-create'
+import {
+	createFlowGraph,
+	type CreateFlowInput,
+	flowFormSignature,
+	isCreateFlowTokenRejection
+} from '../Utils/flow-create'
 import type { KnownFlow } from '../Utils/flow-message'
 import {
 	AdaptiveHistoryBatchController,
@@ -2326,79 +2331,120 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
+	// Per-socket in-flight flow mints, keyed by form signature — dedups
+	// concurrent ensureFlowForm() calls so one definition mints one flow_id.
+	const flowFormInFlight = new Map<string, Promise<KnownFlow>>()
+
 	const createFlowForm = async (input: CreateFlowInput): Promise<KnownFlow> => {
-		// Lazy zero-touch retry: when the canonical access token is missing OR is
-		// the raw binary session handle (which Graph rejects with OAuth code 190
-		// "Cannot parse access token"), give the ladder one more chance here —
-		// including the XMPP peer-data nonce fallback (482/484) — to mint a real
-		// Graph token before create_flow drops to the app's static transport
-		// token. Never blocks or fails the mint on its own.
-		const storedCredential = authState.creds.canonicalCredential
-		// isGraphParseableToken separates a real Graph token (`WA|…`/`EAA…`) from
-		// the pair-success binary handle Graph rejects. Only a parseable stored
-		// token is trusted; otherwise run the nonce→token ladder (REST/MEX/peer-data)
-		// for a real one, stripping any non-Graph handle so it never reaches Graph.
-		let accessToken = isGraphParseableToken(storedCredential?.accessToken) ? storedCredential?.accessToken : undefined
-		if (!isGraphParseableToken(accessToken)) {
+		// create_flow needs the graph.facebook.com `EAAG…` token. We mint it from
+		// the account's canonical `WAAV…` token (captured at pairing) via
+		// BPAccessTokenAndSessionCookiesMutation on graph.whatsapp.com — the exact
+		// path the official app uses (com.whatsapp.smbauth.BPAccessTokenFetcher), so
+		// it is zero-touch for any paired companion. The minted EAAG is cached and
+		// re-minted when create_flow rejects it. See Utils/bp-access-token.ts.
+		const fetchImpl: typeof fetch = (url, init) =>
+			fetch(url, applyFetchAgentToRequestOptions(init ?? {}, config.fetchAgent))
+		const mintBpToken = async (): Promise<string | undefined> => {
+			const canonicalToken = authState.creds.canonicalCredential?.accessToken
+			if (!canonicalToken?.length) {
+				logger.warn('no canonical token to mint the BP access token — create_flow uses the static transport token')
+				return undefined
+			}
+
 			try {
-				const { credential, source, error } = await resolveCanonicalCredential(
-					{
-						...(storedCredential ?? {}),
-						accessToken: undefined // force the ladder past the binary handle
-					},
-					// Per-socket transport (makeSocket's holder + makeMessagesSocket's
-					// sendPeerDataOperationMessage) — NOT the cross-instance singleton, so
-					// this account resolves its own token over its own connection.
-					sock.canonicalCredentialTransport
-				)
-				if (isGraphParseableToken(credential.accessToken)) {
-					accessToken = credential.accessToken
-					ev.emit('creds.update', { canonicalCredential: credential })
-					logger.info({ source }, 'canonical access token resolved lazily — create_flow ready')
-				} else {
-					// Keep the non-Graph session handle OUT of the create_flow body —
-					// sending it yields "Cannot parse access token". Fall through to the
-					// transport token and make the missing user token loud instead of
-					// silently shipping a token Graph cannot parse.
-					accessToken = undefined
-					logger.warn(
-						{ source, err: error },
-						'canonical token unresolved — create_flow uses the static transport token'
-					)
-				}
+				const bp = await mintBpAccessToken(canonicalToken, { fetchImpl })
+				ev.emit('creds.update', {
+					bpAccessToken: {
+						accessToken: bp.accessToken,
+						...(bp.sessionCookies ? { sessionCookies: bp.sessionCookies } : {})
+					}
+				})
+				logger.info('BP access token minted — create_flow ready')
+				return bp.accessToken
 			} catch (err) {
-				accessToken = undefined
-				logger.warn({ err }, 'lazy canonical credential resolution failed')
+				logger.warn({ err }, 'BP access token mint failed — create_flow uses the static transport token')
+				return undefined
 			}
 		}
 
-		const flow = await createFlowGraph(input, {
-			accessToken,
-			fetchImpl: (url, init) => fetch(url, applyFetchAgentToRequestOptions(init ?? {}, config.fetchAgent))
-		})
+		const stored = authState.creds.bpAccessToken
+		const storedUsable =
+			!!stored?.accessToken?.length && (!stored.expiresAt || stored.expiresAt > Math.floor(Date.now() / 1000))
+		let flow: KnownFlow
+		if (storedUsable) {
+			try {
+				flow = await createFlowGraph(input, { accessToken: stored!.accessToken, fetchImpl })
+			} catch (err) {
+				if (!isCreateFlowTokenRejection(err)) throw err
+				logger.warn('stored BP access token rejected by create_flow — refreshing')
+				flow = await createFlowGraph(input, { accessToken: await mintBpToken(), fetchImpl })
+			}
+		} else {
+			flow = await createFlowGraph(input, { accessToken: await mintBpToken(), fetchImpl })
+		}
+
 		registerFlowFormId(flow.flowId)
 		logger.info({ flowId: flow.flowId, name: flow.flowName }, 'flow_id minted via create_flow (zero-touch)')
 		return flow
 	}
 
 	const ensureFlowForm = async (input?: Partial<CreateFlowInput>): Promise<KnownFlow> => {
-		const [knownId] = authState.creds.flowFormIds ?? []
-		if (knownId) {
-			return { flowId: knownId, flowName: '', category: 'OTHER', wellVersion: 'V700' }
+		// No explicit fields: any flow the account owns satisfies the caller
+		// (historical contract for `ensureFlowForm()` with no arguments).
+		if (!input?.customFields?.length) {
+			const [knownId] = authState.creds.flowFormIds ?? []
+			if (knownId) {
+				return { flowId: knownId, flowName: '', category: 'OTHER', wellVersion: 'V700' }
+			}
 		}
 
-		return createFlowForm({
+		const definition: CreateFlowInput = {
 			formTitle: input?.formTitle ?? 'Dados do cliente',
 			formMessage: input?.formMessage ?? 'Por favor, forneça as seguintes informações',
-			customFields: input?.customFields ?? [
-				{ type: 'TEXT_INPUT', label: 'Nome completo' },
-				{ type: 'TEXT_INPUT', label: 'Telefone' },
-				{ type: 'TEXT_INPUT', label: 'E-mail' }
-			],
+			customFields: input?.customFields?.length
+				? input.customFields
+				: [
+						{ type: 'TEXT_INPUT', label: 'Nome completo' },
+						{ type: 'TEXT_INPUT', label: 'Telefone' },
+						{ type: 'TEXT_INPUT', label: 'E-mail' }
+					],
 			trigger: input?.trigger,
 			country: input?.country,
 			skipTemplateName: input?.skipTemplateName
-		})
+		}
+
+		// A flow_id carries its own screens server-side, so reusing an id minted
+		// for another form would deliver THAT form (e.g. the default one captured
+		// from the phone) instead of the requested fields. Only an id minted for
+		// this exact definition is reused; anything else mints a new flow.
+		const signature = flowFormSignature(definition)
+		const signedId = authState.creds.flowFormIdsBySignature?.[signature]
+		if (signedId) {
+			return { flowId: signedId, flowName: '', category: 'OTHER', wellVersion: 'V700' }
+		}
+
+		// Concurrent sends of the same uncached form must mint ONE flow, not one
+		// per call — a per-signature in-flight promise dedups creation + the cache
+		// update, and is cleared on settle so a failed mint stays retryable.
+		const pending = flowFormInFlight.get(signature)
+		if (pending) {
+			return pending
+		}
+
+		const minting = (async () => {
+			const flow = await createFlowForm(definition)
+			const known = Object.entries(authState.creds.flowFormIdsBySignature ?? {}).filter(([key]) => key !== signature)
+			ev.emit('creds.update', {
+				flowFormIdsBySignature: Object.fromEntries([[signature, flow.flowId], ...known].slice(0, 50))
+			})
+			return flow
+		})()
+		flowFormInFlight.set(signature, minting)
+		try {
+			return await minting
+		} finally {
+			flowFormInFlight.delete(signature)
+		}
 	}
 
 	const upsertMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {

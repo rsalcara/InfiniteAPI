@@ -196,6 +196,42 @@ describe('templateFlowForm — visibility presets with a per-instance flow_id', 
 		expect(params.flow_action_payload.data.cpf_or_cnpj_visible).toBe(false)
 	})
 
+	it('uses a custom submit-button label when cta is given', () => {
+		const result = templateFlowForm({
+			template: 'customer_info',
+			flowId: ACCOUNT_FLOW,
+			bodyText: 'x',
+			fields: [{ label: 'Nome' }],
+			cta: 'PREENCHER AGORA'
+		})
+		const params = JSON.parse(result.interactiveMessage.nativeFlowMessage.buttons[0]!.buttonParamsJson)
+		expect(params.flow_cta).toBe('PREENCHER AGORA')
+	})
+
+	it('hides every standard field when visibility is all-false, leaving only custom fields', () => {
+		const result = templateFlowForm({
+			template: 'customer_info',
+			flowId: ACCOUNT_FLOW,
+			bodyText: 'x',
+			fields: [{ label: 'Matricula' }, { label: 'Setor' }],
+			visibility: {
+				full_name: false,
+				phone_number: false,
+				email: false,
+				cpf_or_cnpj: false,
+				delivery_address: false,
+				citizenship_card: false
+			}
+		})
+		const data = JSON.parse(result.interactiveMessage.nativeFlowMessage.buttons[0]!.buttonParamsJson)
+			.flow_action_payload.data
+		expect(data.full_name_visible).toBe(false)
+		expect(data.phone_number_visible).toBe(false)
+		expect(data.email_visible).toBe(false)
+		expect(data.cpf_or_cnpj_visible).toBe(false)
+		expect(data.custom_fields).toHaveLength(2)
+	})
+
 	it('rejects unknown template names with the available list', () => {
 		expect(() =>
 			templateFlowForm({ template: 'nonexistent' as never, flowId: ACCOUNT_FLOW, bodyText: 'x', fields: [] })

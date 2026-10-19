@@ -179,6 +179,13 @@ export type FlowFormOptions = {
 	 * (FEP.java: base64 of the kind enum name). Default "CUSTOMER_INFO".
 	 */
 	flowTokenSource?: string
+	/**
+	 * Custom submit-button label (`flow_cta`). When set, the recipient's form
+	 * shows this exact text instead of WhatsApp's localized default
+	 * ("Preencher campos"/"Complete form"). Verified rendered on a live
+	 * companion (2026-10-18). Empty/omitted → the localized default token.
+	 */
+	cta?: string
 	/** Standard-field visibility toggles (default: all false). */
 	visibility?: Partial<
 		Record<'full_name' | 'email' | 'phone_number' | 'delivery_address' | 'cpf_or_cnpj' | 'citizenship_card', boolean>
@@ -211,7 +218,7 @@ export const flowParamsFromKnownFlow = (
 		}
 	},
 	well_version: flow.wellVersion,
-	flow_cta: '__localize:FLOWS_COMPLETE_FORM_BUTTON_TITLE',
+	flow_cta: options.cta?.length ? options.cta : '__localize:FLOWS_COMPLETE_FORM_BUTTON_TITLE',
 	flow_action: 'navigate',
 	flow_token: Buffer.from(options.flowTokenSource ?? 'CUSTOMER_INFO').toString('base64'),
 	form_type: options.formType ?? 'template'
@@ -284,10 +291,16 @@ export const templateFlowForm = (input: {
 	flowId: string
 	/** Body text above the form. */
 	bodyText: string
-	/** Custom form fields (max ~20 observed in the official app). */
+	/** Custom form fields. The server accepts well beyond the composer's ~20. */
 	fields: Array<{ label: string; type?: string; helperText?: string }>
-	/** Optional visibility overrides for standard fields. */
+	/**
+	 * Optional visibility overrides for standard fields. An explicit `false`
+	 * turns a preset-on field OFF, so passing all-false hides every standard
+	 * field and the form shows ONLY `fields` (verified rendering, 2026-10-18).
+	 */
 	visibility?: FlowFormOptions['visibility']
+	/** Custom submit-button label (`flow_cta`); default is WhatsApp's localized one. */
+	cta?: string
 }) => {
 	const preset = TEMPLATE_VISIBILITY[input.template]
 	if (!preset) {
@@ -300,7 +313,7 @@ export const templateFlowForm = (input: {
 		throw new Error('templateFlowForm: flowId is required (the account-owned live flow id)')
 	}
 
-	// Merge: template preset first, then caller overrides
+	// Merge: template preset first, then caller overrides (explicit false wins).
 	const visibility = { ...preset, ...input.visibility }
 	return buildFlowMessage({
 		bodyText: input.bodyText,
@@ -311,7 +324,7 @@ export const templateFlowForm = (input: {
 				label: field.label,
 				helperText: field.helperText
 			})),
-			{ formType: 'template', visibility }
+			{ formType: 'template', visibility, ...(input.cta?.length ? { cta: input.cta } : {}) }
 		)
 	})
 }
@@ -369,6 +382,8 @@ export const autoFlowForm = (
 		bodyText: string
 		fields: Array<{ label: string; type?: string; helperText?: string }>
 		visibility?: FlowFormOptions['visibility']
+		/** Custom submit-button label (`flow_cta`). */
+		cta?: string
 	}
 ) => {
 	const flowId = knownFlowIds[0]
@@ -386,7 +401,8 @@ export const autoFlowForm = (
 		flowId,
 		bodyText: input.bodyText,
 		fields: input.fields,
-		visibility: input.visibility
+		visibility: input.visibility,
+		...(input.cta?.length ? { cta: input.cta } : {})
 	})
 }
 

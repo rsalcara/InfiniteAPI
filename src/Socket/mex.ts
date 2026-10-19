@@ -1,4 +1,5 @@
 import { Boom } from '@hapi/boom'
+import { decodeArgoResponse, MEX_ARGO_WIRE_TYPES } from '../Utils/argo'
 import type { BinaryNode } from '../WABinary'
 import { getBinaryNodeChild, S_WHATSAPP_NET } from '../WABinary'
 
@@ -83,6 +84,33 @@ const wMexQuery = (
 	})
 }
 
+/**
+ * Parses a `w:mex` `<result>`. The native Android transport is answered in
+ * Argo (`format="argo"`); like the official client (X/C35691i0), anything that
+ * is not a `{…}` JSON document is decoded as Argo against the query's wire type.
+ */
+export const parseWMexResult = (child: BinaryNode, queryId: string): Record<string, any> => {
+	const raw = Buffer.isBuffer(child.content)
+		? child.content
+		: child.content instanceof Uint8Array
+			? Buffer.from(child.content)
+			: Buffer.from(String(child.content), 'utf-8')
+	const looksJson = raw.length < 2 || raw[0] === 0x7b
+	if (child.attrs.format !== 'argo' && looksJson) {
+		return JSON.parse(raw.toString('utf-8'))
+	}
+
+	const wireType = MEX_ARGO_WIRE_TYPES[queryId]
+	if (!wireType) {
+		throw new Boom(`w:mex ${queryId}: Argo response without a known wire type`, {
+			statusCode: 500,
+			data: { mexQueryId: queryId, format: child.attrs.format }
+		})
+	}
+
+	return decodeArgoResponse(raw, wireType)
+}
+
 export const executeWMexQuery = async <T>(
 	variables: Record<string, unknown>,
 	queryId: string,
@@ -94,7 +122,7 @@ export const executeWMexQuery = async <T>(
 	const result = await wMexQuery(variables, queryId, query, generateMessageTag, options)
 	const child = getBinaryNodeChild(result, 'result')
 	if (child?.content) {
-		const data = JSON.parse(child.content.toString())
+		const data = parseWMexResult(child, queryId)
 
 		if (data.errors && data.errors.length > 0) {
 			const errorMessages = data.errors.map((err: Error) => err.message || 'Unknown error').join(', ')

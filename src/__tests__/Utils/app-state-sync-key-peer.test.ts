@@ -16,7 +16,7 @@ describe('buildAppStateSyncKeyPeerNode — official SendPeerMessageJob wire cont
 			attrs: {
 				id: 'peer-request-39',
 				to: targetDeviceJid,
-				type: 'protocol',
+				type: 'text',
 				category: 'peer',
 				push_priority: 'high'
 			},
@@ -136,7 +136,7 @@ describe('buildAppStateSyncKeyPeerNode — FIX 5 pre-content / push_priority kno
 		expect(node.attrs).toEqual({
 			id: 'pdo-9',
 			to: primaryJid,
-			type: 'protocol',
+			type: 'text',
 			category: 'peer',
 			push_priority: 'high'
 		})

@@ -1296,7 +1296,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		// O contrato correto é o nó mínimo SendPeerMessageJob que
 		// buildAppStateSyncKeyPeerNode + sendAppStatePeerMessage já usam com
 		// sucesso no app-state sync:
-		//   {tag:'message', attrs:{id,to,type:'protocol',category:'peer',
+		//   {tag:'message', attrs:{id,to,type:'text',category:'peer',
 		//    push_priority}, content:[<meta/><enc/><device-identity>?]}
 		// relayMessage fica intocado (carrossel/lista/botões sem regressão).
 		const messageId = opts?.messageId ?? generateMessageIDV2(meId)

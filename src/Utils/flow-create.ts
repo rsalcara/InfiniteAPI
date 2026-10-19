@@ -5,11 +5,13 @@
  * │ OFFICIAL LIFECYCLE (W4B 2.26.36.72 decompiled — C1488IwE extends     │
  * │ AbstractC137525yh "GraphqlRequestBase"):                             │
  * │                                                                      │
- * │ POST https://graph.facebook.com/graphql                              │
- * │   domain = pref_fb_graphql_domain, default "facebook.com"           │
- * │   (C08Q.A0j → `https://graph.<domain>/graphql`). The Facebook host   │
- * │   is Meta's GraphQL edge authenticated with the account's OWN        │
- * │   canonical access token — no consumer Facebook account is involved. │
+ * │ POST https://graph.whatsapp.com/graphql                              │
+ * │   GraphqlRequestBase (OWV.A04): `https://graph.<domain>/graphql`,    │
+ * │   domain = "facebook.com" only for a NON-WA credential; the          │
+ * │   `canonical` credential (C11510fb.A03, A01=true) resolves to        │
+ * │   pref_graphql_domain, default "whatsapp.com". graph.facebook.com    │
+ * │   cannot parse the WA-minted canonical token (OAuth 190 "Cannot      │
+ * │   parse access token"); graph.whatsapp.com is the edge that does.   │
  * │                                                                      │
  * │ Body (CZQ root + A08 variables):                                     │
  * │   { "variables": {                                                   │
@@ -43,11 +45,22 @@
  * ╰──────────────────────────────────────────────────────────────────────╯
  */
 
+import { createHash } from 'crypto'
 import type { KnownFlow } from './flow-message'
 
 /** PublishFlexibleCheckoutFlowGraphql (C1488IwE ctor arg). */
 export const CREATE_FLOW_DOC_ID = '26463307113337151'
-export const CREATE_FLOW_ENDPOINT = 'https://graph.facebook.com/graphql'
+/**
+ * Graph edge for create_flow. A frida capture of the official W4B app
+ * (2026-10-16) shows the real request going to `https://graph.facebook.com/graphql`
+ * with an `EAAG…` user token — NOT graph.whatsapp.com. The canonical token the
+ * trade mints is that same `EAAG…` user token, which Facebook's edge parses;
+ * graph.whatsapp.com authenticates it but rejects the mutation variables.
+ */
+export const CREATE_FLOW_GRAPH_DOMAIN = 'facebook.com'
+export const createFlowEndpoint = (domain: string = CREATE_FLOW_GRAPH_DOMAIN): string =>
+	`https://graph.${domain}/graphql`
+export const CREATE_FLOW_ENDPOINT = createFlowEndpoint()
 /**
  * Static app token the official client falls back to when no user token is held
  * (OWV.CF9: `str == null → "WA|1015890928915437|3201f239340c1c8ec6262a6dad04200e"`).
@@ -80,11 +93,32 @@ export type CreateFlowInput = {
 	skipTemplateName?: boolean
 }
 
+/**
+ * Stable SHA-256 of a form definition — the cache key `ensureFlowForm()` uses
+ * to reuse a minted flow_id only for the exact same form. Field order matters
+ * (it is the screen order the recipient sees), so it is part of the key.
+ */
+export const flowFormSignature = (input: CreateFlowInput): string =>
+	createHash('sha256')
+		.update(
+			JSON.stringify([
+				input.formTitle,
+				input.formMessage,
+				input.customFields.map(field => [field.type, field.label, field.helperText ?? '', field.options ?? []]),
+				input.trigger ?? '',
+				input.country ?? '',
+				!!input.skipTemplateName
+			])
+		)
+		.digest('hex')
+
 export type CreateFlowOptions = {
 	/** Canonical access token; falls back to the app's static token when absent. */
 	accessToken?: string
 	/** BCP-47→Java-style locale string (e.g. "pt_BR"). Defaults to the runtime locale. */
 	lang?: string
+	/** Graph edge domain (`pref_graphql_domain`); defaults to {@link CREATE_FLOW_GRAPH_DOMAIN}. */
+	graphDomain?: string
 	fetchImpl?: typeof fetch
 }
 
@@ -167,7 +201,14 @@ export const parseCreateFlowResponse = (response: string | Record<string, unknow
 		data?: { xwa_flexible_checkout_create_flow?: Record<string, unknown> }
 	}
 	if (json.errors?.length) {
-		throw new Error(`create_flow: ${json.errors.map(err => err.message ?? 'GraphQL error').join(', ')}`)
+		// Graph's generic "A server error X occured" only says WHAT failed; the
+		// variable it rejected rides in description/path/summary/code — keep them.
+		const detail = json.errors.map(err => {
+			const { message, ...rest } = err as Record<string, unknown>
+			const extra = Object.keys(rest).length ? ` ${JSON.stringify(rest)}` : ''
+			return `${typeof message === 'string' ? message : 'GraphQL error'}${extra}`
+		})
+		throw new Error(`create_flow: ${detail.join(' | ')}`)
 	}
 
 	const payload = json.data?.xwa_flexible_checkout_create_flow
@@ -194,7 +235,7 @@ export const parseCreateFlowResponse = (response: string | Record<string, unknow
  */
 export const createFlowGraph = async (input: CreateFlowInput, opts: CreateFlowOptions = {}): Promise<KnownFlow> => {
 	const fetchImpl = opts.fetchImpl ?? fetch
-	const res = await fetchImpl(CREATE_FLOW_ENDPOINT, {
+	const res = await fetchImpl(createFlowEndpoint(opts.graphDomain), {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
 		body: serializeCreateFlowBody(buildCreateFlowBody(input, opts))
@@ -215,3 +256,7 @@ export const createFlowGraph = async (input: CreateFlowInput, opts: CreateFlowOp
 
 	return parseCreateFlowResponse(await res.text())
 }
+
+/** Whether a create_flow failure is Graph rejecting the access token (OAuth code 190). */
+export const isCreateFlowTokenRejection = (err: unknown): boolean =>
+	err instanceof Error && /"code"\s*:\s*190(?!\d)/.test(err.message)

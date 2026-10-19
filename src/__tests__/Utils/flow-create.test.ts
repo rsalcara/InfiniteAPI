@@ -4,8 +4,11 @@ import {
 	CREATE_FLOW_DOC_ID,
 	CREATE_FLOW_ENDPOINT,
 	CREATE_FLOW_FALLBACK_TOKEN,
+	createFlowEndpoint,
 	createFlowGraph,
 	defaultCreateFlowLang,
+	flowFormSignature,
+	isCreateFlowTokenRejection,
 	parseCreateFlowResponse,
 	serializeCreateFlowBody,
 	templateNameFor
@@ -164,5 +167,76 @@ describe('buildCreateFlowVariables field serialization', () => {
 			customFields: [{ type: 'TEXT_AREA', label: 'Obs' }]
 		})
 		expect(variables.custom_fields).toEqual([{ type: 'TEXT_AREA', label: 'Obs' }])
+	})
+})
+
+describe('flowFormSignature — reuse key for ensureFlowForm', () => {
+	it('is stable for the same definition', () => {
+		expect(flowFormSignature(input)).toBe(flowFormSignature(structuredClone(input)))
+		expect(flowFormSignature(input)).toMatch(/^[0-9a-f]{64}$/)
+	})
+
+	it('changes when a field is added, renamed or reordered', () => {
+		const base = flowFormSignature(input)
+		expect(
+			flowFormSignature({ ...input, customFields: [...input.customFields, { type: 'TEXT_INPUT', label: 'CPF' }] })
+		).not.toBe(base)
+		expect(
+			flowFormSignature({
+				...input,
+				customFields: [{ type: 'TEXT_INPUT', label: 'Nome' }, input.customFields[1]!]
+			})
+		).not.toBe(base)
+		expect(flowFormSignature({ ...input, customFields: [...input.customFields].reverse() })).not.toBe(base)
+	})
+
+	it('changes with the body text and the template trigger', () => {
+		const base = flowFormSignature(input)
+		expect(flowFormSignature({ ...input, formMessage: 'Complete seus dados' })).not.toBe(base)
+		expect(flowFormSignature({ ...input, trigger: 'OFFER_SIGNUP' })).not.toBe(base)
+	})
+})
+
+describe('create_flow edge — canonical credential host', () => {
+	it('defaults to graph.whatsapp.com (pref_graphql_domain) and honors an override', async () => {
+		expect(CREATE_FLOW_ENDPOINT).toBe('https://graph.facebook.com/graphql')
+		expect(createFlowEndpoint('whatsapp.com')).toBe('https://graph.whatsapp.com/graphql')
+
+		const urls: unknown[] = []
+		const fetchImpl = (async (url: unknown) => {
+			urls.push(url)
+			return {
+				ok: true,
+				status: 200,
+				text: async () => '{"data":{"xwa_flexible_checkout_create_flow":{"id":"1"}}}'
+			}
+		}) as unknown as typeof fetch
+		await createFlowGraph(input, { fetchImpl, accessToken: 'opaque-canonical-token', graphDomain: 'whatsapp.com' })
+		expect(urls).toEqual(['https://graph.whatsapp.com/graphql'])
+	})
+
+	it('sends the canonical token verbatim as access_token', async () => {
+		let body = ''
+		const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+			body = init?.body as string
+			return { ok: true, status: 200, text: async () => '{"data":{"xwa_flexible_checkout_create_flow":{"id":"1"}}}' }
+		}) as unknown as typeof fetch
+		await createFlowGraph(input, { fetchImpl, accessToken: 'AbC+/opaque==' })
+		expect(body).toContain('"access_token":"AbC+/opaque=="')
+	})
+})
+
+describe('isCreateFlowTokenRejection', () => {
+	it('detects OAuth code 190 only', () => {
+		expect(
+			isCreateFlowTokenRejection(
+				new Error(
+					'create_flow: HTTP 400 {"error":{"message":"Cannot parse access token","type":"OAuthException","code":190}}'
+				)
+			)
+		).toBe(true)
+		expect(isCreateFlowTokenRejection(new Error('create_flow: HTTP 400 {"error":{"code":1900}}'))).toBe(false)
+		expect(isCreateFlowTokenRejection(new Error('create_flow: HTTP 500'))).toBe(false)
+		expect(isCreateFlowTokenRejection('code 190')).toBe(false)
 	})
 })
