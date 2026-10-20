@@ -4606,7 +4606,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						const sendDeliveryReceipt = async () => {
 							try {
 								await sendReceipt(receiptRemoteJid, receiptParticipant!, [receiptId], type)
-								acked = true
 							} catch (err) {
 								if (
 									!isSelfSyncReceiptFailureNonFatal(
@@ -4676,6 +4675,13 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// JID normalization moved BEFORE mutex acquisition (line 1273) to prevent race conditions
 				// cleanMessage still runs inside mutex to ensure atomic message processing
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
+
+				// WhatsApp requires a transport-level success ACK for every decrypted message.
+				// A delivery receipt only tells the sender that the app displayed/processed the
+				// message; it does not clear the server's message queue. Without this ACK the
+				// server keeps re-delivering the stanza and eventually closes the stream with
+				// `ack-based error` (observed after roughly 50 minutes in production).
+				if (!acked && !(acked = await sendMessageAck(node))) return
 
 				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
 

@@ -262,6 +262,36 @@ const makeSocket = async () => {
 }
 
 describe('self-sync receipt fallback ACK wiring', () => {
+	it('sends a transport success ACK for every successfully decrypted message', async () => {
+		const { socket } = await makeSocket()
+		const client = latestClient()
+		const upserts: unknown[] = []
+		socket.ev.on('messages.upsert', update => upserts.push(update))
+
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => upserts.length > 0 && client.sentNodes.some((node: BinaryNode) => node.tag === 'ack'))
+
+		const successAcks = client.sentNodes.filter(
+			(node: BinaryNode) => node.tag === 'ack' && node.attrs.class === 'message'
+		)
+		expect(successAcks).toHaveLength(1)
+		const successAck = successAcks[0]
+		expect(successAck).toMatchObject({
+			tag: 'ack',
+			attrs: {
+				id: 'PDO-IDENTITY-WIRING-1',
+				class: 'message',
+				from: ME_PN,
+				to: PEER_LID
+			}
+		})
+		expect(successAck?.attrs?.error).toBeUndefined()
+		expect(upserts).toHaveLength(1)
+
+		await socket.end(new Error('test complete'))
+		await new Promise(resolve => setTimeout(resolve, 2_100))
+	})
+
 	it('processes the message and dispatches a clean ACK when the sender receipt fails', async () => {
 		const { socket } = await makeSocket()
 		const client = latestClient()
