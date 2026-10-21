@@ -97,6 +97,31 @@ export type WAMessage = proto.IWebMessageInfo & {
 	senderSource?: MessageSenderSource
 	/** Present when this message is a Meta AI prompt or decrypted msmsg response. */
 	metaAi?: WAMessageMetaAi
+	/**
+	 * Only in a MESSAGE_EDIT `messages.update`: the edit's `ProtocolMessage.timestampMs`
+	 * in milliseconds, untruncated. `messageTimestamp` in the same update is that
+	 * value floored to seconds. Absent when the edit carried no `timestampMs`.
+	 */
+	editSenderTimestampMs?: number
+	/**
+	 * Only in a MESSAGE_EDIT `messages.update`: the edit message's own timestamp
+	 * (seconds), which `messageTimestamp` replaces whenever `timestampMs` is present.
+	 */
+	editMessageTimestamp?: number
+	/**
+	 * Only in a REVOKE `messages.update`: the revoke message's own timestamp in ms
+	 * (`revokeMessageTimestamp` × 1000). The app's 72 h `revoke-drop-old` rule
+	 * compares it with the original in ms.
+	 */
+	revokeTimestampMs?: number
+	/**
+	 * Only on a group message sent by this socket (the `sendMessage` result and its
+	 * own-event `messages.upsert`): group participants minus this account, the count
+	 * this engine stores as recipient_count at send time. The app instead stores the
+	 * server ack's `count` (see `serverRecipientCount` on `message.delivery-state`).
+	 * Absent for 1:1, status and newsletter sends.
+	 */
+	recipientCount?: number
 }
 export type WAMessageContent = proto.IMessage
 export type WAContactMessage = proto.Message.IContactMessage
@@ -1290,6 +1315,28 @@ export type MessageGenerationOptions = MessageContentGenerationOptions & Message
  * 2. append => append the message to the chat history, no notification required
  */
 export type MessageUpsertType = 'append' | 'notify'
+
+/** Context passed to `SocketConfig.admitMessage` for one inbound stanza. */
+export type MessageAdmissionInfo = {
+	/**
+	 * `ready`: the message exactly as `messages.upsert` will carry it (message-secret
+	 * comments/reactions already decrypted). `pending-envelope`: an encrypted
+	 * comment/reaction whose parent is not known yet; the engine holds it in memory
+	 * and, when the parent arrives, admits the decrypted child again with the same
+	 * key as `ready` before emitting it. Store both; let `ready` supersede.
+	 */
+	phase: 'ready' | 'pending-envelope'
+	/** the `messages.upsert` type the message will be emitted with */
+	type: MessageUpsertType
+	/** stanza `id` attribute */
+	stanzaId: string
+	/** true when the stanza came from the offline queue */
+	offline: boolean
+	/** decode category (`'peer'` for peer messages) */
+	category?: string
+	/** receipt that follows admission; `undefined` for newsletters, which only get the transport ACK */
+	receiptType?: 'delivery' | 'sender' | 'peer_msg' | 'inactive'
+}
 
 export type MessageUserReceipt = proto.IUserReceipt
 

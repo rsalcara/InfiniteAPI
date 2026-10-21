@@ -2238,3 +2238,43 @@ describe('messages-send golden wire shapes', () => {
 		expect(bSentWhileAHeld).toBe(true)
 	})
 })
+
+describe('messages-send group recipient count (additive)', () => {
+	// The group receipt aggregate is measured against the count pinned at send
+	// (MessageStatusStore, W4B 2.26.27.83 C24770xI.java:785-812). The engine already
+	// stored it in msgstore; the sent WAMessage now carries it too.
+	const sendWith = async (to: string, prepare?: (fake: ReturnType<typeof makeFakeSocket>) => void) => {
+		const fake = makeFakeSocket()
+		prepare?.(fake)
+		activeFakeSocket = fake.sock
+		const socket = makeMessagesSocket(makeConfig(fake.sock.authState) as any)
+		try {
+			return await socket.sendMessage(to, { text: 'count me' })
+		} finally {
+			await socket.end(new Error('test completed'))
+		}
+	}
+
+	it('returns participants minus this account on a group send', async () => {
+		const sent = await sendWith(groupJid, fake => {
+			;(fake.sock as any).groupMetadata = async () => ({
+				id: groupJid,
+				addressingMode: 'pn',
+				participants: [
+					{ id: ownPn, admin: 'admin' },
+					{ id: remotePn, admin: null },
+					{ id: coldCanonicalPn, admin: null }
+				]
+			})
+		})
+
+		expect(sent?.recipientCount).toBe(2)
+	})
+
+	it('leaves recipientCount out of a 1:1 send', async () => {
+		const sent = await sendWith(remotePn)
+
+		expect(sent).toBeDefined()
+		expect('recipientCount' in sent!).toBe(false)
+	})
+})

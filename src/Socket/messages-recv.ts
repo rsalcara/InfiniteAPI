@@ -16,8 +16,10 @@ import {
 import type {
 	GroupParticipant,
 	LIDMapping,
+	MessageAdmissionInfo,
 	MessageReceiptType,
 	MessageRelayOptions,
+	MessageUpsertType,
 	MessageUserReceipt,
 	NewChatMessageCapInfo,
 	PlaceholderMessageData,
@@ -4306,6 +4308,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// message is persisted (receiptAfterPersist). Stays undefined on the
 				// decrypt-failure and newsletter paths, which keep their original acks.
 				let deferredDeliveryReceipt: (() => Promise<void>) | undefined
+				// Set only on the decrypt-success branch: the messages that admitMessage
+				// must accept before any receipt or ACK confirms them.
+				let admission: Pick<MessageAdmissionInfo, 'receiptType'> | undefined
 				// message failed to decrypt
 				if (msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT && msg.category !== 'peer') {
 					// Handle "Missing keys" - standard decryption failure
@@ -4664,7 +4669,16 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						// app answers by re-sending the receipt for the duplicate (C16500j6
 						// :1494-1529 → C16950jt.A0O). receiptAfterPersist=false restores the
 						// legacy confirm-then-persist order.
-						if (config.receiptAfterPersist !== false) {
+						// With admitMessage the receipt always waits for admission: confirming
+						// first would reopen the window the hook exists to close.
+						// A peer stanza that failed to decrypt reaches this branch as a
+						// CIPHERTEXT stub (the failure branch above skips peer messages).
+						// It keeps its legacy receipt path and is not admitted.
+						admission =
+							msg.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT
+								? undefined
+								: { receiptType: type ?? 'delivery' }
+						if (config.receiptAfterPersist !== false || (config.admitMessage && admission)) {
 							deferredDeliveryReceipt = sendDeliveryReceipt
 						} else {
 							await sendDeliveryReceipt()
@@ -4672,6 +4686,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					} else {
 						// Newsletters carry no receipt: the transport ACK at the end of this
 						// handler confirms them, after upsertMessage() like every other class.
+						admission = { receiptType: undefined }
 						logger.debug({ key: msg.key }, 'processed newsletter message without receipts')
 					}
 				}
@@ -4680,7 +4695,32 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// cleanMessage still runs inside mutex to ensure atomic message processing
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
 
-				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
+				const upsertType: MessageUpsertType = node.attrs.offline ? 'append' : 'notify'
+				// Durable admission before any confirmation. upsertMessage only queues
+				// messages.upsert in the event buffer (flushed later, debounced), so without
+				// this hook the receipt and ACK below can reach the server before any
+				// listener has the message. W4B 2.26.27.83 keeps the raw stanza on disk
+				// (axolotl.db e2ee_stanza_queue / chat_stanza_queue, C13780ed.java:47/:52)
+				// and, when processing ends, deletes it and writes the ack/receipt into
+				// `preacks` in one transaction committed before sending (C31801Qj.java:245-274,
+				// C1QY.java:45). When processing throws, the app NACKs with 500
+				// (C31801Qj.java:40-62, C32941Vt.java:20-29). Here the consumer owns the
+				// durable write: upsertMessage calls admitMessage after message-secret
+				// hydration, and a rejection throws to the catch below, which NACKs 500
+				// because nothing was confirmed.
+				await upsertMessage(
+					msg,
+					upsertType,
+					admission && config.admitMessage
+						? {
+								type: upsertType,
+								stanzaId: node.attrs.id!,
+								offline: !!node.attrs.offline,
+								category,
+								receiptType: admission.receiptType
+							}
+						: undefined
+				)
 
 				// 3a: the message is persisted — now send the deferred delivery receipt (W4B
 				// order: persist, then confirm). A throw here reaches the handler catch, which
@@ -4695,11 +4735,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// catch below as "nothing acked" and is NACKed. Sending it first (as #50 did)
 				// confirmed messages whose processing then failed.
 				//
-				// What this does NOT prove: that the message is durably stored. The msgstore
-				// mirror inside processMessage is best-effort (a recordMessage error is logged
-				// as "message mirror fallback", not raised), and the consumer persists
-				// messages.upsert asynchronously. Durable admission before confirming is the
-				// inbox/checkpoint work, tracked separately.
+				// What this does NOT prove on its own: that the message is durably stored. The
+				// msgstore mirror inside processMessage is best-effort (a recordMessage error
+				// is logged as "message mirror fallback", not raised), and messages.upsert
+				// reaches listeners only when the event buffer flushes. Durability before this
+				// point exists only when the consumer configures admitMessage (above).
 				//
 				// W4B 2.26.27.83, for reference: a stored message is confirmed by the
 				// <receipt> sent after the msgstore commit (C16500j6.A0H :1251-1445 →
@@ -5053,6 +5093,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
+	/** Only a plain decimal that fits the Java int the app parses `count` into (C1VU.java:178). */
+	const isServerRecipientCount = (count: string | undefined): count is string =>
+		count !== undefined && /^\d+$/.test(count) && Number.isSafeInteger(Number(count)) && Number(count) <= 2_147_483_647
+
 	const handleBadAck = async ({ attrs }: BinaryNode) => {
 		// Error acks can come from an alternate/device/own-domain JID. The retry
 		// cache records the actual destination used by relayMessage, so prefer it
@@ -5073,7 +5117,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						requestedJid: recentMessage?.requestedJid,
 						canonicalJid: recentMessage?.canonicalJid ?? key.remoteJid ?? undefined,
 						wireJid: recentMessage?.to ?? wireJid,
-						serverCode: attrs.class || 'message'
+						serverCode: attrs.class || 'message',
+						...(isServerRecipientCount(attrs.count) ? { serverRecipientCount: Number(attrs.count) } : {})
 					},
 					logger
 				)

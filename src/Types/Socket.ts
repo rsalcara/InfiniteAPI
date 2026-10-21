@@ -4,7 +4,7 @@ import { proto } from '../../WAProto/index.js'
 import type { ILogger } from '../Utils/logger'
 import type { AuthenticationState, LIDMapping, SignalAuthState, TransactionCapabilityOptions } from './Auth'
 import type { GroupMetadata } from './GroupMetadata'
-import { type MediaConnInfo, type WAMessageKey } from './Message'
+import { type MediaConnInfo, type MessageAdmissionInfo, type WAMessage, type WAMessageKey } from './Message'
 import type { SessionCleanupConfig } from './SessionCleanup'
 import type { SignalRepositoryWithLIDStore } from './Signal'
 import type { ReachoutTimelockRemediationConfig } from './State'
@@ -282,6 +282,39 @@ export type SocketConfig = {
 	 * (W4B parity: the app writes the message to msgstore, then confirms delivery).
 	 * Defaults to true. Set false to restore the legacy confirm-then-persist order. */
 	receiptAfterPersist?: boolean
+	/**
+	 * Durable admission of an inbound message before it is confirmed to the server.
+	 *
+	 * Awaited inside the per-chat handler, after decrypt and message-secret
+	 * hydration and before the delivery receipt and the transport ACK, for every
+	 * successfully decrypted `<message>` stanza (including newsletters, which are
+	 * confirmed by the ACK alone, and peer messages).
+	 *
+	 * - `info.phase === 'ready'`: the message as `messages.upsert` will carry it.
+	 * - `info.phase === 'pending-envelope'`: an encrypted comment/reaction whose
+	 *   parent is unknown. It is held in memory (not emitted); when the parent
+	 *   arrives the decrypted child is admitted again, same key, as `ready`, and only
+	 *   then emitted. Keep the pending envelope until a `ready` admission replaces it:
+	 *   the in-memory hold does not survive a restart.
+	 *
+	 * A message admitted as `ready` also reaches `messages.upsert`; deduplicate by key
+	 * and phase. If the hook rejects, nothing is confirmed: the stanza is NACKed
+	 * like any other handling error and `messages.upsert` is not emitted for it. A
+	 * rejected `ready` admission of a replayed child is logged and the child is not
+	 * emitted. While the hook is pending, later messages of the same chat wait.
+	 *
+	 * This runs after the Signal session has advanced. It is not atomic with the
+	 * key store: a stanza NACKed here may not decrypt again on redelivery.
+	 *
+	 * When set, the delivery receipt always waits for admission, even with
+	 * `receiptAfterPersist: false`.
+	 *
+	 * Not called for decrypt failures (CIPHERTEXT stubs, peer included), malformed
+	 * or undecryptable message-secret envelopes (dropped, as before), stanzas
+	 * acknowledged without content (CTWA placeholder, unavailable fanout),
+	 * notifications or calls.
+	 */
+	admitMessage?: (msg: WAMessage, info: MessageAdmissionInfo) => Promise<void>
 	/** alphanumeric country code (USA -> US) for the number used */
 	countryCode: string
 	/** provide a cache to store media, so does not have to be re-uploaded */

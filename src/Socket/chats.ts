@@ -17,6 +17,7 @@ import type {
 	ChatUpdate,
 	Contact,
 	LTHashState,
+	MessageAdmissionInfo,
 	MessageUpsertType,
 	PresenceData,
 	SocketConfig,
@@ -140,7 +141,8 @@ import {
 import processMessage, {
 	applyProcessedHistorySync,
 	emitProcessedHistorySync,
-	hydrateMessageSecretEnvelope
+	hydrateMessageSecretEnvelopeOutcome,
+	rememberPendingEnvelopeAdmission
 } from '../Utils/process-message'
 import { applyFetchAgentToRequestOptions } from '../Utils/proxy-route'
 import { mapParticipantFanout } from '../Utils/relay-stanza'
@@ -2447,203 +2449,220 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const upsertMessage = ev.createBufferedFunction(async (msg: WAMessage, type: MessageUpsertType) => {
-		// Decrypt CAG envelopes before the buffered `messages.upsert` is created.
-		// Otherwise a child that arrives before its parent can expose ciphertext
-		// and later emit a second event for the same message ID after replay.
-		const suppressMessageSecretEnvelope = await hydrateMessageSecretEnvelope(msg, {
-			creds: authState.creds,
-			logger,
-			signalRepository,
-			getMessage,
-			orphanQueue
-		})
-		if (suppressMessageSecretEnvelope) return
-
-		msg.senderSource ??= msg.key.fromMe
-			? classifyCurrentClientMessageSenderSource(config.transportProfile, authState.creds.me?.id)
-			: classifyMessageWithoutAuthorDevice()
-		// Keep device attribution in the normal operational log. The payload is
-		// redacted to identifiers and classification fields; message content is
-		// never included.
-		logger.info(messageSenderSourceLogFields(msg), 'message sender source classified')
-		logMessageSenderSource(msg.key.id || 'unknown', msg.key.remoteJid, msg.senderSource)
-		ev.emit('messages.upsert', { messages: [msg], type })
-
-		// Learn this account's own native-flow (`galaxy_message`) ids from its
-		// OWN form sends. The server scopes a `flow_id` to the account that
-		// created it, so a send that carries no explicit id can reuse one the
-		// account is known to own (see `Utils/flow-message.ts`). Best-effort:
-		// never blocks or fails message processing.
-		if (msg.key.fromMe) {
-			learnFlowFormIdsFromOwnMessages([msg])
-		}
-
-		if (!!msg.pushName) {
-			let jid = msg.key.fromMe ? authState.creds.me!.id : msg.key.participant || msg.key.remoteJid
-			jid = jidNormalizedUser(jid!)
-
-			if (!msg.key.fromMe) {
-				ev.emit('contacts.update', [{ id: jid, notify: msg.pushName, verifiedName: msg.verifiedBizName! }])
+	/**
+	 * `admission` is set by the inbound handler for stanzas it will confirm; the
+	 * consumer's admitMessage then runs here, after message-secret hydration, so it
+	 * gets the content `messages.upsert` will carry (or the queued envelope).
+	 */
+	const upsertMessage = ev.createBufferedFunction(
+		async (msg: WAMessage, type: MessageUpsertType, admission?: Omit<MessageAdmissionInfo, 'phase'>) => {
+			// Decrypt CAG envelopes before the buffered `messages.upsert` is created.
+			// Otherwise a child that arrives before its parent can expose ciphertext
+			// and later emit a second event for the same message ID after replay.
+			const envelopeOutcome = await hydrateMessageSecretEnvelopeOutcome(msg, {
+				creds: authState.creds,
+				logger,
+				signalRepository,
+				getMessage,
+				orphanQueue
+			})
+			if (admission && config.admitMessage && envelopeOutcome !== 'dropped') {
+				const info: MessageAdmissionInfo = {
+					...admission,
+					phase: envelopeOutcome === 'queued' ? 'pending-envelope' : 'ready'
+				}
+				await config.admitMessage(msg, info)
+				if (envelopeOutcome === 'queued') rememberPendingEnvelopeAdmission(msg, info)
 			}
 
-			// update our pushname too
-			if (msg.key.fromMe && msg.pushName && authState.creds.me?.name !== msg.pushName) {
-				ev.emit('creds.update', { me: { ...authState.creds.me!, name: msg.pushName } })
+			if (envelopeOutcome === 'queued' || envelopeOutcome === 'dropped') return
+
+			msg.senderSource ??= msg.key.fromMe
+				? classifyCurrentClientMessageSenderSource(config.transportProfile, authState.creds.me?.id)
+				: classifyMessageWithoutAuthorDevice()
+			// Keep device attribution in the normal operational log. The payload is
+			// redacted to identifiers and classification fields; message content is
+			// never included.
+			logger.info(messageSenderSourceLogFields(msg), 'message sender source classified')
+			logMessageSenderSource(msg.key.id || 'unknown', msg.key.remoteJid, msg.senderSource)
+			ev.emit('messages.upsert', { messages: [msg], type })
+
+			// Learn this account's own native-flow (`galaxy_message`) ids from its
+			// OWN form sends. The server scopes a `flow_id` to the account that
+			// created it, so a send that carries no explicit id can reuse one the
+			// account is known to own (see `Utils/flow-message.ts`). Best-effort:
+			// never blocks or fails message processing.
+			if (msg.key.fromMe) {
+				learnFlowFormIdsFromOwnMessages([msg])
 			}
-		}
 
-		const historyMsg = getHistoryMsg(msg.message!)
-		const shouldProcessHistoryMsg = historyMsg
-			? shouldSyncHistoryMessage(historyMsg) &&
-				PROCESSABLE_HISTORY_TYPES.includes(historyMsg.syncType! as proto.HistorySync.HistorySyncType)
-			: false
+			if (!!msg.pushName) {
+				let jid = msg.key.fromMe ? authState.creds.me!.id : msg.key.participant || msg.key.remoteJid
+				jid = jidNormalizedUser(jid!)
 
-		if (historyMsg && shouldProcessHistoryMsg) {
-			const syncType = historyMsg.syncType as proto.HistorySync.HistorySyncType
+				if (!msg.key.fromMe) {
+					ev.emit('contacts.update', [{ id: jid, notify: msg.pushName, verifiedName: msg.verifiedBizName! }])
+				}
 
-			// Reset 120s paused timeout on any RECENT chunk (like WA Web's handleChunkProgress)
-			if (syncType === proto.HistorySync.HistorySyncType.RECENT && !historySyncStatus.recentSyncComplete) {
-				historySyncStatus.recentSyncPaused = false
-				clearTimeout(historySyncPausedTimeout)
-				historySyncPausedTimeout = setTimeout(() => {
-					if (!historySyncStatus.recentSyncComplete && !historySyncStatus.recentSyncPaused) {
-						historySyncStatus.recentSyncPaused = true
-						ev.emit('messaging-history.status', {
-							syncType: proto.HistorySync.HistorySyncType.RECENT,
-							status: 'paused',
-							explicit: false
-						})
+				// update our pushname too
+				if (msg.key.fromMe && msg.pushName && authState.creds.me?.name !== msg.pushName) {
+					ev.emit('creds.update', { me: { ...authState.creds.me!, name: msg.pushName } })
+				}
+			}
+
+			const historyMsg = getHistoryMsg(msg.message!)
+			const shouldProcessHistoryMsg = historyMsg
+				? shouldSyncHistoryMessage(historyMsg) &&
+					PROCESSABLE_HISTORY_TYPES.includes(historyMsg.syncType! as proto.HistorySync.HistorySyncType)
+				: false
+
+			if (historyMsg && shouldProcessHistoryMsg) {
+				const syncType = historyMsg.syncType as proto.HistorySync.HistorySyncType
+
+				// Reset 120s paused timeout on any RECENT chunk (like WA Web's handleChunkProgress)
+				if (syncType === proto.HistorySync.HistorySyncType.RECENT && !historySyncStatus.recentSyncComplete) {
+					historySyncStatus.recentSyncPaused = false
+					clearTimeout(historySyncPausedTimeout)
+					historySyncPausedTimeout = setTimeout(() => {
+						if (!historySyncStatus.recentSyncComplete && !historySyncStatus.recentSyncPaused) {
+							historySyncStatus.recentSyncPaused = true
+							ev.emit('messaging-history.status', {
+								syncType: proto.HistorySync.HistorySyncType.RECENT,
+								status: 'paused',
+								explicit: false
+							})
+						}
+
+						historySyncPausedTimeout = undefined
+					}, HISTORY_SYNC_PAUSED_TIMEOUT_MS)
+				}
+			}
+
+			// State machine: decide on sync and flush
+			if (historyMsg && syncState === SyncState.AwaitingInitialSync) {
+				if (awaitingSyncTimeout) {
+					clearTimeout(awaitingSyncTimeout)
+					awaitingSyncTimeout = undefined
+				}
+
+				if (shouldProcessHistoryMsg) {
+					syncState = SyncState.Syncing
+					logger.info('Transitioned to Syncing state')
+					// Let doAppStateSync handle the final flush after it's done
+				} else {
+					syncState = SyncState.Online
+					logger.info('History sync skipped, transitioning to Online state and flushing buffer')
+					ev.flush()
+				}
+			}
+
+			let appStateSyncCompleted = false
+			const doAppStateSync = async () => {
+				if (syncState === SyncState.Syncing) {
+					// All collections will be synced, so clear any blocked ones
+					blockedCollections.clear()
+
+					logger.info('Doing app state sync')
+					await resyncAppState(ALL_WA_PATCH_NAMES, true)
+
+					// Mark app-state complete, but do not flush yet. processMessage()
+					// runs concurrently and can still be decoding the history payload
+					// and emitting hundreds of LID mappings. Flushing here disables
+					// buffering too early and turns the remaining mappings into
+					// singleton DB writes while w:sync:app:state is still active.
+					syncState = SyncState.Online
+					appStateSyncCompleted = true
+					// regular_high synced from scratch: a salt the account has is stored by now.
+					logger.info({ nctSalt: !!authState.creds.nctSalt?.length }, 'initial app-state sync finished')
+					// Fresh pairing whose primary delivered nothing (no bootstrap, no
+					// nct_salt_sync push): run the read-then-mint chain instead of
+					// sending bare first contacts. The read must come first — a bare
+					// mint could supersede a real salt the snapshot still holds.
+					if (!authState.creds.nctSalt?.length) {
+						backfillNctSalt().catch(err =>
+							logger.warn({ err }, 'NCT salt backfill failed; retrying on the next connection')
+						)
 					}
 
-					historySyncPausedTimeout = undefined
-				}, HISTORY_SYNC_PAUSED_TIMEOUT_MS)
-			}
-		}
-
-		// State machine: decide on sync and flush
-		if (historyMsg && syncState === SyncState.AwaitingInitialSync) {
-			if (awaitingSyncTimeout) {
-				clearTimeout(awaitingSyncTimeout)
-				awaitingSyncTimeout = undefined
+					const accountSyncCounter = (authState.creds.accountSyncCounter || 0) + 1
+					ev.emit('creds.update', { accountSyncCounter })
+				}
 			}
 
-			if (shouldProcessHistoryMsg) {
-				syncState = SyncState.Syncing
-				logger.info('Transitioned to Syncing state')
-				// Let doAppStateSync handle the final flush after it's done
-			} else {
-				syncState = SyncState.Online
-				logger.info('History sync skipped, transitioning to Online state and flushing buffer')
-				ev.flush()
-			}
-		}
-
-		let appStateSyncCompleted = false
-		const doAppStateSync = async () => {
-			if (syncState === SyncState.Syncing) {
-				// All collections will be synced, so clear any blocked ones
-				blockedCollections.clear()
-
-				logger.info('Doing app state sync')
-				await resyncAppState(ALL_WA_PATCH_NAMES, true)
-
-				// Mark app-state complete, but do not flush yet. processMessage()
-				// runs concurrently and can still be decoding the history payload
-				// and emitting hundreds of LID mappings. Flushing here disables
-				// buffering too early and turns the remaining mappings into
-				// singleton DB writes while w:sync:app:state is still active.
-				syncState = SyncState.Online
-				appStateSyncCompleted = true
-				// regular_high synced from scratch: a salt the account has is stored by now.
-				logger.info({ nctSalt: !!authState.creds.nctSalt?.length }, 'initial app-state sync finished')
-				// Fresh pairing whose primary delivered nothing (no bootstrap, no
-				// nct_salt_sync push): run the read-then-mint chain instead of
-				// sending bare first contacts. The read must come first — a bare
-				// mint could supersede a real salt the snapshot still holds.
-				if (!authState.creds.nctSalt?.length) {
-					backfillNctSalt().catch(err =>
-						logger.warn({ err }, 'NCT salt backfill failed; retrying on the next connection')
+			await settleInitialSyncTasks(
+				[
+					(async () => {
+						if (shouldProcessHistoryMsg) {
+							await doAppStateSync()
+						}
+					})(),
+					processMessage(msg, {
+						signalRepository,
+						shouldProcessHistoryMsg,
+						placeholderResendCache,
+						ev,
+						creds: authState.creds,
+						keyStore: authState.keys,
+						logger,
+						options: config.options,
+						getMessage,
+						admitMessage: config.admitMessage,
+						orphanQueue,
+						appStateBackend,
+						contactRefreshBackend,
+						locationBackend,
+						statusBackend,
+						messageStoreBackend,
+						mediaBackend,
+						addOnBackend,
+						historySyncCoordinator,
+						onHistorySyncCommitted: markHistorySyncCommitted,
+						onAppStateSyncKeyRequest: appStateSyncKeyLifecycle
+							? (senderJid, request) => appStateSyncKeyLifecycle.handleKeyRequest(senderJid, request)
+							: undefined,
+						onAppStateSyncKeyShare: appStateSyncKeyLifecycle
+							? (senderJid, share) => appStateSyncKeyLifecycle.handleKeyShare(senderJid, share)
+							: undefined,
+						receiptBackend: receiptReplayBackend
+					})
+				],
+				() => appStateSyncCompleted,
+				failed => {
+					logger.info(
+						failed
+							? 'Initial app-state or history processing failed, releasing buffered events before propagating the error'
+							: 'Initial app-state and history processing complete, transitioning to Online state and flushing buffer'
+					)
+					ev.flush()
+				},
+				() => {
+					// onUnexpectedError logs the propagated task failure without closing
+					// the socket. Once the buffer is released this connection must no
+					// longer advertise itself as Syncing, otherwise every later history
+					// chunk retries the complete app-state sync on the same open socket.
+					if (syncState === SyncState.Syncing) {
+						syncState = SyncState.Online
+					}
+				},
+				error => {
+					logger.warn(
+						{ error },
+						'Initial sync failure-state preparation failed; continuing with mandatory buffer release'
 					)
 				}
+			)
 
-				const accountSyncCounter = (authState.creds.accountSyncCounter || 0) + 1
-				ev.emit('creds.update', { accountSyncCounter })
-			}
-		}
-
-		await settleInitialSyncTasks(
-			[
-				(async () => {
-					if (shouldProcessHistoryMsg) {
-						await doAppStateSync()
-					}
-				})(),
-				processMessage(msg, {
-					signalRepository,
-					shouldProcessHistoryMsg,
-					placeholderResendCache,
-					ev,
-					creds: authState.creds,
-					keyStore: authState.keys,
-					logger,
-					options: config.options,
-					getMessage,
-					orphanQueue,
-					appStateBackend,
-					contactRefreshBackend,
-					locationBackend,
-					statusBackend,
-					messageStoreBackend,
-					mediaBackend,
-					addOnBackend,
-					historySyncCoordinator,
-					onHistorySyncCommitted: markHistorySyncCommitted,
-					onAppStateSyncKeyRequest: appStateSyncKeyLifecycle
-						? (senderJid, request) => appStateSyncKeyLifecycle.handleKeyRequest(senderJid, request)
-						: undefined,
-					onAppStateSyncKeyShare: appStateSyncKeyLifecycle
-						? (senderJid, share) => appStateSyncKeyLifecycle.handleKeyShare(senderJid, share)
-						: undefined,
-					receiptBackend: receiptReplayBackend
-				})
-			],
-			() => appStateSyncCompleted,
-			failed => {
-				logger.info(
-					failed
-						? 'Initial app-state or history processing failed, releasing buffered events before propagating the error'
-						: 'Initial app-state and history processing complete, transitioning to Online state and flushing buffer'
-				)
-				ev.flush()
-			},
-			() => {
-				// onUnexpectedError logs the propagated task failure without closing
-				// the socket. Once the buffer is released this connection must no
-				// longer advertise itself as Syncing, otherwise every later history
-				// chunk retries the complete app-state sync on the same open socket.
-				if (syncState === SyncState.Syncing) {
-					syncState = SyncState.Online
+			// If the app state key arrives and we are waiting to sync, trigger the sync now.
+			if (msg.message?.protocolMessage?.appStateSyncKeyShare && syncState === SyncState.Syncing) {
+				logger.info('App state sync key arrived, triggering app state sync')
+				await doAppStateSync()
+				if (appStateSyncCompleted) {
+					logger.info('Initial app-state key processing complete, transitioning to Online state and flushing buffer')
+					ev.flush()
 				}
-			},
-			error => {
-				logger.warn(
-					{ error },
-					'Initial sync failure-state preparation failed; continuing with mandatory buffer release'
-				)
-			}
-		)
-
-		// If the app state key arrives and we are waiting to sync, trigger the sync now.
-		if (msg.message?.protocolMessage?.appStateSyncKeyShare && syncState === SyncState.Syncing) {
-			logger.info('App state sync key arrived, triggering app state sync')
-			await doAppStateSync()
-			if (appStateSyncCompleted) {
-				logger.info('Initial app-state key processing complete, transitioning to Online state and flushing buffer')
-				ev.flush()
 			}
 		}
-	})
+	)
 
 	ws.on('CB:presence', (node: BinaryNode) => {
 		handlePresenceUpdate(node).catch(err => onUnexpectedError(err, 'handling presence update'))

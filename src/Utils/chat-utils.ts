@@ -11,6 +11,8 @@ import type {
 	InitialAppStateSyncOptions,
 	LastMessageList,
 	LTHashState,
+	SyncdMessageRange,
+	SyncdMessageRangeDelete,
 	WAPatchCreate,
 	WAPatchName
 } from '../Types'
@@ -26,6 +28,7 @@ import type { ILogger } from './logger'
 import { LT_HASH_ANTI_TAMPERING } from './lt-hash'
 import { downloadContentFromMessage } from './messages-media'
 import { emitSyncActionResults, processContactAction } from './sync-action-utils'
+import { parseSyncdRangeJid } from './syncd-range-jid'
 import { expandAppStateKeys } from './wasm-bridge'
 
 type FetchAppStateSyncKey = (keyId: string) => Promise<proto.Message.IAppStateSyncKeyData | null | undefined>
@@ -490,7 +493,7 @@ export const extractSyncdPatches = async (result: BinaryNode, options: RequestIn
 						content = Buffer.from(Object.values(content))
 					}
 
-					const syncd = proto.SyncdPatch.decode(content as Uint8Array)
+					const syncd = proto.SyncdPatch.decode(content)
 					if (!syncd.version) {
 						syncd.version = { version: +(collectionNode.attrs.version ?? 0) + 1 }
 					}
@@ -1011,6 +1014,101 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 	return patch
 }
 
+/** Why the app's SyncdMessageRange parser would refuse a range (the EHZ code it throws). */
+export type SyncdMessageRangeRejection =
+	| 'missing-range' // EHZ(1)
+	| 'system-not-after-last' // EHZ(2)
+	| 'too-many-messages' // EHZ(5)
+	| 'message-without-key' // EHZ(6)
+	| 'key-without-remote-jid' // EHZ(7)
+	| 'key-without-from-me' // EHZ(8)
+	| 'key-without-id' // EHZ(9)
+	| 'key-invalid-remote-jid' // EHZ(10)
+	| 'group-key-without-participant' // EHZ(11)
+	| 'invalid-chat-jid' // the mutation index jid itself does not parse
+
+/** The app keeps at most this many timestamped keys in one range (F0D.java:126-129). */
+const SYNCD_MESSAGE_RANGE_MAX_KEYS = 1000
+
+/** Parse at the destructive-event boundary, including concrete constructor validation. */
+export const isSyncdRangeChatJid = (jid: string | null | undefined): jid is string => !!parseSyncdRangeJid(jid)
+
+/**
+ * Validates a SyncActionMessageRange the way W4B 2.26.27.83 parses it
+ * (SyncdMessageRange, `F0D.A02`, F0D.java:67-130; Messenger 2.26.36.72
+ * X/C29349Ctm.java:67-129), without converting units:
+ * - no range → rejected (:68-70);
+ * - both watermarks set and lastSystem <= last → rejected (:75-77);
+ * - every key needs remoteJid, fromMe and id, a parseable jid, and a user-jid
+ *   participant when it is someone else's group message (:81-118); an invalid
+ *   participant elsewhere becomes null, as UserJid.Companion.A02 returns null;
+ * - keys go into two sets, with and without timestamp, whose equality ignores the
+ *   timestamp (M36 X/C28708Chu.java:16-27): a repeated key keeps its first entry;
+ * - more than 1000 distinct keys with a timestamp → rejected (:126-129).
+ */
+export const parseSyncdMessageRange = (
+	range: proto.SyncActionValue.ISyncActionMessageRange | null | undefined
+): { range: SyncdMessageRange } | { rejected: SyncdMessageRangeRejection } => {
+	if (!range) return { rejected: 'missing-range' }
+
+	const hasLast = range.lastMessageTimestamp != null
+	const hasLastSystem = range.lastSystemMessageTimestamp != null
+	const lastMessageTimestamp = hasLast ? toNumber(range.lastMessageTimestamp) : undefined
+	const lastSystemMessageTimestamp = hasLastSystem ? toNumber(range.lastSystemMessageTimestamp) : undefined
+	if (hasLast && hasLastSystem && lastSystemMessageTimestamp! <= lastMessageTimestamp!) {
+		return { rejected: 'system-not-after-last' }
+	}
+
+	const messages: SyncdMessageRange['messages'] = []
+	const seen = { timed: new Set<string>(), untimed: new Set<string>() }
+	for (const entry of range.messages ?? []) {
+		const key = entry.key
+		if (!key) return { rejected: 'message-without-key' }
+		if (key.fromMe == null) return { rejected: 'key-without-from-me' }
+		if (key.id == null) return { rejected: 'key-without-id' }
+		if (key.remoteJid == null) return { rejected: 'key-without-remote-jid' }
+		const chat = parseSyncdRangeJid(key.remoteJid)
+		if (!chat) return { rejected: 'key-invalid-remote-jid' }
+		const participantJid = parseSyncdRangeJid(key.participant)
+		const participant = participantJid?.isUser ? key.participant! : null
+		if (chat.isGroup && !key.fromMe && !participant) {
+			return { rejected: 'group-key-without-participant' }
+		}
+
+		const timestamp = entry.timestamp != null ? toNumber(entry.timestamp) : 0
+		const set = timestamp === 0 ? seen.untimed : seen.timed
+		const identity = JSON.stringify([
+			key.fromMe,
+			key.id,
+			chat.identity,
+			participantJid?.isUser ? participantJid.identity : null
+		])
+		if (set.has(identity)) continue
+		set.add(identity)
+		messages.push({
+			key: {
+				remoteJid: key.remoteJid,
+				fromMe: key.fromMe,
+				id: key.id,
+				...(participant ? { participant } : {})
+			},
+			timestamp
+		})
+	}
+
+	const timestamped = seen.timed.size
+
+	if (timestamped > SYNCD_MESSAGE_RANGE_MAX_KEYS) return { rejected: 'too-many-messages' }
+
+	return {
+		range: {
+			...(lastMessageTimestamp !== undefined ? { lastMessageTimestamp } : {}),
+			...(lastSystemMessageTimestamp !== undefined ? { lastSystemMessageTimestamp } : {}),
+			messages
+		}
+	}
+}
+
 export const processSyncAction = (
 	syncAction: ChatMutation,
 	ev: BaileysEventEmitter,
@@ -1058,6 +1156,41 @@ export const processSyncAction = (
 		syncAction: { value: action },
 		index: [type, id, msgId, fromMe]
 	} = syncAction
+
+	// clearChat index: [type, jid, deleteStarred, deleteMedia] (DO0.java:20-28: index[2]
+	// feeds the starred gate of C81603eM.A02, index[3] its media flag, C30467DNx.java:22-31);
+	// deleteChat index: [type, jid, deleteMedia] (C30469DNz.java:14-20). The delete-chat
+	// handler always deletes starred messages (C30468DNy.java:26 passes true).
+	const emitMessageRangeDelete = (
+		rangeAction: SyncdMessageRangeDelete['action'],
+		messageRange: proto.SyncActionValue.ISyncActionMessageRange | null | undefined
+	) => {
+		if (!id) return
+		if (!isSyncdRangeChatJid(id)) {
+			logger?.warn({ jid: id, action: rangeAction, reason: 'invalid-chat-jid' }, 'ignoring invalid sync message range')
+			return
+		}
+
+		const parsed = parseSyncdMessageRange(messageRange)
+		if ('rejected' in parsed) {
+			logger?.warn({ jid: id, action: rangeAction, reason: parsed.rejected }, 'ignoring invalid sync message range')
+			return
+		}
+
+		const { range } = parsed
+		ev.emit('messages.range-delete', [
+			{
+				action: rangeAction,
+				jid: id,
+				range,
+				watermarkTimestamp: Math.max(range.lastMessageTimestamp ?? 0, range.lastSystemMessageTimestamp ?? 0),
+				deleteStarred: rangeAction === 'deleteChat' ? true : syncAction.index[2] === '1',
+				deleteMedia: (rangeAction === 'deleteChat' ? syncAction.index[2] : syncAction.index[3]) === '1',
+				...(action?.timestamp != null ? { mutationTimestamp: toNumber(action.timestamp) } : {}),
+				isInitialSync
+			}
+		])
+	}
 
 	if (action?.muteAction) {
 		const muteEndTime = action.muteAction?.muted ? toNumber(action.muteAction.muteEndTimestamp) : null
@@ -1174,10 +1307,16 @@ export const processSyncAction = (
 				update: { starred }
 			}
 		])
+	} else if (action?.clearChatAction || type === 'clearChat') {
+		// Previously dropped. Emitted only as the additive range event: there is no
+		// legacy clearChat event whose format could change.
+		emitMessageRangeDelete('clearChat', action?.clearChatAction?.messageRange)
 	} else if (action?.deleteChatAction || type === 'deleteChat') {
 		if (!isInitialSync) {
 			ev.emit('chats.delete', [id!])
 		}
+
+		emitMessageRangeDelete('deleteChat', action?.deleteChatAction?.messageRange)
 	} else if (action?.labelEditAction) {
 		const { name, color, deleted, predefinedId } = action.labelEditAction
 

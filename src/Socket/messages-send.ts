@@ -96,7 +96,7 @@ import {
 	makeOutboundPolicyCache,
 	type OutboundPolicySnapshot
 } from '../Utils/outbound-policy-cache'
-import { rememberRelayedRecipientCount } from '../Utils/process-message'
+import { rememberRelayedRecipientCount, takeRelayedRecipientCount } from '../Utils/process-message'
 import { metrics, recordMessageFailure, recordMessageSent } from '../Utils/prometheus-metrics'
 import {
 	appendParticipantFanoutNode,
@@ -3285,6 +3285,12 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	const relayMessage = (...args: Parameters<typeof relayMessageUnsafe>) =>
 		runWithSocketOperation(() => relayMessageUnsafe(...args))
 
+	/** Copies the group fan-out count pinned by relayMessage onto the sent WAMessage. */
+	const attachRelayedRecipientCount = (msg: WAMessage) => {
+		const recipientCount = takeRelayedRecipientCount(msg.message)
+		if (recipientCount !== null) msg.recipientCount = recipientCount
+	}
+
 	const getMessageType = (message: proto.IMessage) => {
 		const normalizedMessage = normalizeMessageContent(message)
 		if (!normalizedMessage) return 'text'
@@ -3593,6 +3599,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					if (isAnyLidUser(wireJid)) albumRootMsg.key.remoteJidAlt = wireJid
 				}
 			})
+			attachRelayedRecipientCount(albumRootMsg)
 
 			// Emit own event for album root if configured
 			// Stage 9 (upstream #2579) hybrid: wrap fire-and-forget in `runDetached`
@@ -3716,6 +3723,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 								if (isAnyLidUser(wireJid)) mediaMsg.key.remoteJidAlt = wireJid
 							}
 						})
+						attachRelayedRecipientCount(mediaMsg)
 
 						// Emit own event if configured
 						// Stage 9 hybrid: runDetached for structured logging + preserve mutex-key fallback
@@ -3959,6 +3967,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					}
 				})
 				if (metaAiMetadata) fullMsg.metaAi = metaAiMetadata
+				attachRelayedRecipientCount(fullMsg)
 
 				// A SENT sticker becomes "recent" (mobile parity).
 				// Best-effort; never blocks the send (relay already happened).
@@ -4093,6 +4102,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						if (isAnyLidUser(wireJid)) fullMsg.key.remoteJidAlt = wireJid
 					}
 				})
+				attachRelayedRecipientCount(fullMsg)
 
 				// Match the Android job order: enqueue the initial live-location
 				// message first, then distribute the durable location@broadcast

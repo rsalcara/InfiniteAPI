@@ -11,6 +11,7 @@ import type {
 	GroupMetadata,
 	GroupParticipant,
 	LIDMapping,
+	MessageAdmissionInfo,
 	ParticipantAction,
 	PlaceholderMessageData,
 	RequestJoinAction,
@@ -94,6 +95,9 @@ type ProcessMessageContext = {
 	options: RequestInit
 	signalRepository: SignalRepositoryWithLIDStore
 	getMessage: SocketConfig['getMessage']
+	/** Consumer admission hook; replayed message-secret children are admitted
+	 * (phase `ready`) before they are emitted. */
+	admitMessage?: SocketConfig['admitMessage']
 	/** Optional — holding pen for REVOKE/event-response whose parent message
 	 * hasn't arrived yet. Omitting it keeps today's behavior (no queueing);
 	 * `chats.ts` wires a real instance in production. */
@@ -164,6 +168,25 @@ const assertHistoryApplyActive = (signal?: AbortSignal): void => {
 	if (signal?.aborted) throw new Error('history sync apply interrupted by socket teardown')
 }
 
+/** Admission context of a child queued as `pending-envelope`, reused when its
+ * parent arrives and the plaintext replay is admitted as `ready`. In memory,
+ * like the orphan queue that holds the child itself. */
+const pendingEnvelopeAdmissions = new WeakMap<WAMessage, MessageAdmissionInfo>()
+
+export const rememberPendingEnvelopeAdmission = (message: WAMessage, info: MessageAdmissionInfo): void => {
+	pendingEnvelopeAdmissions.set(message, info)
+}
+
+export type MessageSecretEnvelopeOutcome =
+	/** not a message-secret envelope */
+	| 'none'
+	/** decrypted in place; ready for normal processing */
+	| 'hydrated'
+	/** parent missing; the child waits in the orphan queue */
+	| 'queued'
+	/** malformed, undecryptable or unqueueable; never emitted */
+	| 'dropped'
+
 export type MessageSecretEnvelopeProcessContext = Pick<
 	ProcessMessageContext,
 	'creds' | 'logger' | 'signalRepository' | 'getMessage' | 'orphanQueue'
@@ -187,16 +210,26 @@ export const hydrateMessageSecretEnvelope = async (
 	processContext: MessageSecretEnvelopeProcessContext,
 	parentCandidate?: proto.IMessage
 ): Promise<boolean> => {
+	const outcome = await hydrateMessageSecretEnvelopeOutcome(targetMessage, processContext, parentCandidate)
+	return outcome === 'queued' || outcome === 'dropped'
+}
+
+/** Same as `hydrateMessageSecretEnvelope`, telling a queued child apart from a dropped one. */
+export const hydrateMessageSecretEnvelopeOutcome = async (
+	targetMessage: WAMessage,
+	processContext: MessageSecretEnvelopeProcessContext,
+	parentCandidate?: proto.IMessage
+): Promise<MessageSecretEnvelopeOutcome> => {
 	const { creds, logger, signalRepository, getMessage, orphanQueue } = processContext
 	const rawContent = targetMessage.message
 	const encComment = rawContent?.encCommentMessage
 	const encReaction = rawContent?.encReactionMessage
-	if (!encComment && !encReaction) return false
+	if (!encComment && !encReaction) return 'none'
 
 	const meUser = creds.me
 	if (!meUser) {
 		logger?.warn({ messageKey: targetMessage.key }, 'processMessage: creds.me not set, skipping encrypted envelope')
-		return true
+		return 'dropped'
 	}
 
 	try {
@@ -207,7 +240,7 @@ export const hydrateMessageSecretEnvelope = async (
 				{ messageKey: targetMessage.key },
 				'processMessage: encrypted message-secret envelope has no target key'
 			)
-			return true
+			return 'dropped'
 		}
 
 		const chatJid = jidNormalizedUser(targetMessage.key.remoteJid!)
@@ -230,11 +263,11 @@ export const hydrateMessageSecretEnvelope = async (
 					{ parentKey },
 					'processMessage: encrypted comment/reaction parent not found yet, queued as orphan'
 				)
-			} else {
-				logger?.warn({ parentKey }, 'encrypted comment/reaction parent not found and no orphan queue configured')
+				return 'queued'
 			}
 
-			return true
+			logger?.warn({ parentKey }, 'encrypted comment/reaction parent not found and no orphan queue configured')
+			return 'dropped'
 		}
 
 		const resolveCryptoJid = async (jid: string | null | undefined, fallback: string): Promise<string> => {
@@ -276,10 +309,10 @@ export const hydrateMessageSecretEnvelope = async (
 			targetMessage.message = proto.Message.create({ reactionMessage })
 		}
 
-		return false
+		return 'hydrated'
 	} catch (err) {
 		logger?.warn({ err, messageKey: targetMessage.key }, 'failed to hydrate encrypted CAG envelope')
-		return true
+		return 'dropped'
 	}
 }
 
@@ -1233,6 +1266,15 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 			// being processed by this invocation.
 			const hydrated = await hydrateMessageSecretEnvelope(entry.message, processContext, message.message ?? undefined)
 			if (!hydrated) {
+				// The live child was admitted as `pending-envelope`; admit the plaintext
+				// it became before anything is emitted. A rejection skips the emission
+				// (caught below); the consumer still holds the pending envelope.
+				const admission = pendingEnvelopeAdmissions.get(entry.message)
+				if (admission && processContext.admitMessage) {
+					pendingEnvelopeAdmissions.delete(entry.message)
+					await processContext.admitMessage(entry.message, { ...admission, type: 'notify', phase: 'ready' })
+				}
+
 				// The child is now ordinary plaintext protocol traffic. Run it through
 				// the same processMessage path as a live child so side effects remain
 				// identical. processMessage deliberately does not own the normal
@@ -1276,8 +1318,27 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 			participant: revokeProtocolMsg.key?.participant ?? revokeStanza.key.participant,
 			id: revokeProtocolMsg.key?.id
 		}
+		// revokeMessageTimestamp (WebMessageInfo field 52) carries the revoke stanza's
+		// own time, in seconds like messageTimestamp, so a consumer can apply the
+		// app's `revoke-drop-old` rule (revoke.ts - original.ts > 72 h, C24720xD.java:422;
+		// the jadx condition drops a negation, smali 0xD.2.smali:1722-1760). Added to
+		// the update; the fields that were already there are unchanged.
 		ev.emit('messages.update', [
-			{ key: targetKey, update: { message: null, messageStubType: WAMessageStubType.REVOKE, key: revokeStanza.key } }
+			{
+				key: targetKey,
+				update: {
+					message: null,
+					messageStubType: WAMessageStubType.REVOKE,
+					key: revokeStanza.key,
+					...(revokeStanza.messageTimestamp
+						? {
+								revokeMessageTimestamp: revokeStanza.messageTimestamp,
+								// Same instant in ms, the unit the app compares in.
+								revokeTimestampMs: toNumber(revokeStanza.messageTimestamp) * 1000
+							}
+						: {})
+				}
+			}
 		])
 
 		if (messageStoreBackend && targetKey.id) {
@@ -2310,7 +2371,15 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 							},
 							messageTimestamp: protocolMsg.timestampMs
 								? Math.floor(toNumber(protocolMsg.timestampMs) / 1000)
-								: message.messageTimestamp
+								: message.messageTimestamp,
+							// The app stores two times per edit (C25340yE.java:59-61):
+							// sender_timestamp = ProtocolMessage.timestampMs in ms
+							// (C217699iY.java:163), which orders edits (C24710xC.java:172-182)
+							// and which the field above truncates to seconds; and
+							// edited_timestamp = the edit message's own time, which the edit
+							// window compares with the original (C24710xC.java:942-948).
+							...(protocolMsg.timestampMs ? { editSenderTimestampMs: toNumber(protocolMsg.timestampMs) } : {}),
+							...(message.messageTimestamp ? { editMessageTimestamp: toNumber(message.messageTimestamp) } : {})
 						}
 					}
 				])

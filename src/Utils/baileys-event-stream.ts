@@ -152,6 +152,7 @@ const EVENT_CATEGORY_MAP: Record<string, BaileysLogCategory> = {
 	'messages.upsert': 'message',
 	'messages.update': 'message',
 	'messages.delete': 'message',
+	'messages.range-delete': 'message',
 	'messages.reaction': 'message',
 	'message-receipt.update': 'message',
 	'groups.upsert': 'group',

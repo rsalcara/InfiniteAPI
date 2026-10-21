@@ -11,7 +11,7 @@ import type {
 	WAMessage,
 	WAMessageKey
 } from '../Types'
-import { WAMessageStatus } from '../Types'
+import { WAMessageStatus, WAMessageStubType } from '../Types'
 import { logEventBuffer } from './baileys-logger'
 import { trimUndefined } from './generics'
 import type { ILogger } from './logger'
@@ -106,6 +106,7 @@ const BUFFERABLE_EVENT = [
 	'messages.upsert',
 	'messages.update',
 	'messages.delete',
+	'messages.range-delete',
 	'messages.reaction',
 	'message-receipt.update',
 	'groups.update',
@@ -997,6 +998,7 @@ const makeBufferData = (): BufferedEventData => {
 		messageUpdates: {},
 		messageReactions: {},
 		messageDeletes: {},
+		messageRangeDeletes: [],
 		messageReceipts: {},
 		groupUpdates: {},
 		lidMappings: {}
@@ -1006,6 +1008,55 @@ const makeBufferData = (): BufferedEventData => {
 // ============================================================================
 // EVENT APPEND LOGIC
 // ============================================================================
+
+// ============================================================================
+// CONTENT MUTATIONS (edit / revoke) IN THE BUFFER
+// ============================================================================
+
+type MessageUpdateFields = Partial<WAMessage>
+
+const isRevokeUpdate = (update: MessageUpdateFields) => update.messageStubType === WAMessageStubType.REVOKE
+const isEditUpdate = (update: MessageUpdateFields) => !!update.message?.editedMessage
+/** Edit and revoke updates replace content; they are never folded into an upsert. */
+const isContentMutation = (update: MessageUpdateFields) => isRevokeUpdate(update) || isEditUpdate(update)
+
+const withoutEditFields = (update: MessageUpdateFields): MessageUpdateFields => {
+	const rest = { ...update }
+	delete rest.message
+	delete rest.messageTimestamp
+	delete rest.editSenderTimestampMs
+	delete rest.editMessageTimestamp
+	return rest
+}
+
+/**
+ * Coalesces two updates of one key inside a flush without losing the version the
+ * app would keep:
+ * - an edit never applies over a revoke (W4B 2.26.27.83 C24710xC.java:886-889);
+ * - an edit older than the pending one by sender_timestamp is ignored; equal or
+ *   newer replaces it (C24710xC.java:173-182);
+ * - a revoke clears a pending edit's content and times.
+ * Without editSenderTimestampMs on both sides the later arrival wins, as before.
+ */
+const mergeMessageUpdate = (target: MessageUpdateFields, incoming: MessageUpdateFields) => {
+	if (isEditUpdate(incoming)) {
+		const olderThanPending =
+			isEditUpdate(target) &&
+			typeof target.editSenderTimestampMs === 'number' &&
+			typeof incoming.editSenderTimestampMs === 'number' &&
+			incoming.editSenderTimestampMs < target.editSenderTimestampMs
+		if (isRevokeUpdate(target) || olderThanPending) {
+			Object.assign(target, withoutEditFields(incoming))
+			return
+		}
+	} else if (isRevokeUpdate(incoming) && isEditUpdate(target)) {
+		delete target.messageTimestamp
+		delete target.editSenderTimestampMs
+		delete target.editMessageTimestamp
+	}
+
+	Object.assign(target, incoming)
+}
 
 function append<E extends BufferableEvent>(
 	data: BufferedEventData,
@@ -1249,7 +1300,9 @@ function append<E extends BufferableEvent>(
 					message.messageTimestamp = existing.messageTimestamp
 				}
 
-				if (data.messageUpdates[key]) {
+				// An edit or revoke stays a messages.update of its own (flushed after the
+				// upsert), so mutation consumers see it and the original keeps its key.
+				if (data.messageUpdates[key] && !isContentMutation(data.messageUpdates[key].update)) {
 					logger.debug('absorbed prior message update in message upsert')
 					Object.assign(message, data.messageUpdates[key].update)
 					delete data.messageUpdates[key]
@@ -1271,7 +1324,7 @@ function append<E extends BufferableEvent>(
 			for (const { key, update } of msgUpdates) {
 				const keyStr = stringifyMessageKey(key)
 				const existing = data.historySets.messages[keyStr] || data.messageUpserts[keyStr]?.message
-				if (existing) {
+				if (existing && !isContentMutation(update)) {
 					Object.assign(existing, update)
 					// if the message was received & read by us
 					// the chat counter must have been incremented
@@ -1281,7 +1334,7 @@ function append<E extends BufferableEvent>(
 					}
 				} else {
 					const msgUpdate = data.messageUpdates[keyStr] || { key, update: {} }
-					Object.assign(msgUpdate.update, update)
+					mergeMessageUpdate(msgUpdate.update, update)
 					data.messageUpdates[keyStr] = msgUpdate
 				}
 			}
@@ -1309,6 +1362,11 @@ function append<E extends BufferableEvent>(
 				// TODO: add support
 			}
 
+			break
+		case 'messages.range-delete':
+			// Kept in arrival order and flushed after messages.upsert, so a range never
+			// reaches listeners before messages buffered ahead of it.
+			data.messageRangeDeletes.push(...(eventData as BaileysEventMap['messages.range-delete']))
 			break
 		case 'messages.reaction':
 			const reactions = eventData as BaileysEventMap['messages.reaction']
@@ -1464,6 +1522,10 @@ function consolidateEvents(data: BufferedEventData) {
 	const messageDeleteList = Object.values(data.messageDeletes)
 	if (messageDeleteList.length) {
 		map['messages.delete'] = { keys: messageDeleteList }
+	}
+
+	if (data.messageRangeDeletes.length) {
+		map['messages.range-delete'] = data.messageRangeDeletes
 	}
 
 	const messageReactionList = Object.values(data.messageReactions).flatMap(({ key, reactions }) =>

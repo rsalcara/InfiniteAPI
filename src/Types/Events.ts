@@ -25,6 +25,39 @@ import type {
 
 export type MessageDeliveryState = 'accepted' | 'server_ack' | 'delivered' | 'failed'
 
+/**
+ * `SyncActionMessageRange` of a clearChat / deleteChat mutation, validated like the
+ * app's SyncdMessageRange parser (W4B 2.26.27.83 `F0D.java:67-130`). Timestamps
+ * stay in seconds, as on the wire; the app converts them to ms before comparing.
+ */
+export type SyncdMessageRange = {
+	/** absent when the mutation does not set it */
+	lastMessageTimestamp?: number
+	/** absent when the mutation does not set it */
+	lastSystemMessageTimestamp?: number
+	/** explicit keys with their timestamp; `timestamp` 0 means the mutation carried none */
+	messages: { key: WAMessageKey; timestamp: number }[]
+}
+
+export type SyncdMessageRangeDelete = {
+	action: 'clearChat' | 'deleteChat'
+	jid: string
+	range: SyncdMessageRange
+	/**
+	 * max(lastMessageTimestamp, lastSystemMessageTimestamp), seconds: the bound the
+	 * app maps to a sort_id before selecting what to delete (`C81603eM.java:41-42`).
+	 */
+	watermarkTimestamp: number
+	/** starred messages in the range are deleted too (always true for deleteChat) */
+	deleteStarred: boolean
+	/** media files of the deleted messages are deleted too */
+	deleteMedia: boolean
+	/** the mutation's own timestamp (ms), when present */
+	mutationTimestamp?: number
+	/** the mutation came from the initial app-state sync */
+	isInitialSync: boolean
+}
+
 export type MessageDeliveryStateUpdate = {
 	key: WAMessageKey
 	state: MessageDeliveryState
@@ -39,6 +72,14 @@ export type MessageDeliveryStateUpdate = {
 	/** JID used on the WhatsApp wire (usually a private LID for direct sends). */
 	wireJid?: string
 	serverCode?: string
+	/**
+	 * Only on `server_ack`: the ack's `count` attribute, unmodified. The app stores
+	 * this value as the message's recipient_count when the server ack arrives
+	 * (W4B 2.26.27.83 C1VU.java:178 -> C16500j6.java:2598-2600) and measures the
+	 * group receipt aggregate against it. The app's own +1 / bot adjustments are
+	 * not applied here.
+	 */
+	serverRecipientCount?: number
 	category?: string
 	reason?: string
 	action?: 'none' | 'blocked-no-retry' | 'retry-suppressed'
@@ -116,6 +157,12 @@ export type BaileysEventMap = {
 	'contacts.update': Partial<Contact>[]
 
 	'messages.delete': { keys: WAMessageKey[] } | { jid: string; all: true }
+	/**
+	 * clearChat / deleteChat app-state mutations with the message range they carry.
+	 * Additive: `chats.delete` keeps firing as before; clearChat had no event at all.
+	 * Emitted only for ranges the app's parser accepts (see `SyncdMessageRangeDelete`).
+	 */
+	'messages.range-delete': SyncdMessageRangeDelete[]
 	'messages.update': WAMessageUpdate[]
 	/** Distinguishes local acceptance, server ACK and peer delivery. */
 	'message.delivery-state': MessageDeliveryStateUpdate
@@ -335,6 +382,7 @@ export type BufferedEventData = {
 	messageUpserts: { [key: string]: { type: MessageUpsertType; message: WAMessage } }
 	messageUpdates: { [key: string]: WAMessageUpdate }
 	messageDeletes: { [key: string]: WAMessageKey }
+	messageRangeDeletes: SyncdMessageRangeDelete[]
 	messageReactions: { [key: string]: { key: WAMessageKey; reactions: proto.IReaction[] } }
 	messageReceipts: { [key: string]: { key: WAMessageKey; userReceipt: proto.IUserReceipt[] } }
 	groupUpdates: { [jid: string]: Partial<GroupMetadata> }
