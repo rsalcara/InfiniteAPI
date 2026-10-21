@@ -533,7 +533,7 @@ export function makeLibSignalRepository(
 	}
 
 	const repository: SignalRepositoryWithLIDStore = {
-		decryptGroupMessage({ group, authorJid, msg }) {
+		decryptGroupMessage({ group, authorJid, msg, onDecrypted }) {
 			const senderName = jidToSignalSenderKeyName(group, authorJid)
 			const cipher = new GroupCipher(storage, senderName)
 
@@ -541,10 +541,13 @@ export function makeLibSignalRepository(
 			// being decrypted, not the synthetic group jid. Concurrent decrypts of
 			// different sender-keys in the same group now run in parallel.
 			return parsedKeys.transactWith({ records: [{ type: 'sender-key', id: senderName.toString() }] }, async () => {
-				return cipher.decrypt(msg)
+				const plaintext = await cipher.decrypt(msg)
+				// Before the sender-key advance commits (A51-01 journal).
+				await onDecrypted?.(plaintext)
+				return plaintext
 			})
 		},
-		async processSenderKeyDistributionMessage({ item, authorJid }) {
+		async processSenderKeyDistributionMessage({ item, authorJid, isJournalReplay = false }) {
 			const builder = new GroupSessionBuilder(storage)
 			if (!item.groupId) {
 				throw new Error('Group ID is required for sender key distribution message')
@@ -572,12 +575,22 @@ export function makeLibSignalRepository(
 				const { [senderNameStr]: senderKey } = await auth.keys.get('sender-key', [senderNameStr])
 				if (!senderKey) {
 					await storage.storeSenderKey(senderName, new SenderKeyRecord())
+				} else if (isJournalReplay) {
+					const existing = SenderKeyRecord.deserialize(senderKey).getSenderKeyState(senderMsg.getId())
+					// Only proven journal replays suppress stale duplicate states; fresh
+					// distributions retain the builder's normal append/repair behavior.
+					if (
+						existing &&
+						existing.getSenderChainKey().getIteration() >= senderMsg.getIteration() &&
+						Buffer.from(existing.getSigningKeyPublic()).equals(Buffer.from(senderMsg.getSignatureKey()))
+					)
+						return
 				}
 
 				await builder.process(senderName, senderMsg)
 			})
 		},
-		async decryptMessage({ jid, type, ciphertext }) {
+		async decryptMessage({ jid, type, ciphertext, onDecrypted }) {
 			const addr = jidToSignalProtocolAddress(jid)
 			const addrStr = addr.toString()
 
@@ -654,6 +667,8 @@ export function makeLibSignalRepository(
 					return session.decryptWhisperMessage(ciphertext)
 				})
 
+				// Before the session advance commits (A51-01 journal).
+				await onDecrypted?.(result)
 				return result
 			})
 		},
@@ -1378,29 +1393,27 @@ function signalStorage(
 			}
 		},
 		removePreKey: (id: number) => {
-			const keyId = id.toString()
-			// Clear any existing timer for this key
-			const existing = pendingPreKeyDeletions.get(keyId)
-			if (existing) {
-				clearTimeout(existing)
+			const scheduleDeletion = () => {
+				const keyId = id.toString()
+				const existing = pendingPreKeyDeletions.get(keyId)
+				if (existing) clearTimeout(existing)
+
+				const timer = setTimeout(() => {
+					pendingPreKeyDeletions.delete(keyId)
+					void transactionalKeys
+						.runOutsideTransaction(() => Promise.resolve().then(() => keys.set({ 'pre-key': { [id]: null } })))
+						.catch(error => {
+							logger?.warn({ error, keyId }, 'failed to delete consumed prekey')
+						})
+				}, PREKEY_GRACE_PERIOD_MS)
+				if (typeof timer.unref === 'function') timer.unref()
+				pendingPreKeyDeletions.set(keyId, timer)
 			}
 
-			// Schedule deletion after grace period
-			const timer = setTimeout(() => {
-				pendingPreKeyDeletions.delete(keyId)
-				void transactionalKeys
-					.runOutsideTransaction(() => Promise.resolve().then(() => keys.set({ 'pre-key': { [id]: null } })))
-					.catch(error => {
-						logger?.warn({ error, preKeyId: id }, 'failed to delete consumed prekey')
-					})
-			}, PREKEY_GRACE_PERIOD_MS)
-			// Audit PROTO-003 — sem `unref()`, esse timer de 5 min bloqueia
-			// SIGTERM se `close()` não for chamado antes. PM2 manda SIGKILL
-			// após kill_timeout e a pre-key fica em estado inconsistente.
-			// Mesmo padrão do `cacheMetricsInterval.unref()` em :384.
-			if (typeof timer.unref === 'function') timer.unref()
-
-			pendingPreKeyDeletions.set(keyId, timer)
+			// libsignal calls removePreKey before the journal callback. Scheduling
+			// only after commit keeps abort/close from deleting an unused prekey.
+			if (transactionalKeys.isInTransaction()) transactionalKeys.afterCommit(scheduleDeletion)
+			else scheduleDeletion()
 		},
 		loadSignedPreKey: () => {
 			const key = creds.signedPreKey

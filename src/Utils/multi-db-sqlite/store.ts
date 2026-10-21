@@ -141,6 +141,30 @@ const MIGRATIONS: Partial<Record<MultiDbFile, ReadonlyArray<Migration>>> = {
 			// Audit S-05: PRIMARY KEY (type, id) already serves lookups by `type`
 			// alone (leftmost prefix), so this index only added a write per row.
 			sql: `DROP INDEX IF EXISTS signal_kv_by_type;`
+		},
+		{
+			// Engine table, not in the mobile schema: the inbound decrypt journal
+			// (A51-01, Utils/inbound-decrypt-journal.ts). The app keeps this
+			// plaintext in a generated chat_stanza_queue row, but that row's
+			// stanza_key format (X/C29049Cns) and sort_id (copied from the
+			// e2ee_stanza_queue row the engine does not keep) were not determined,
+			// and the engine journals each <enc> child; so it does not write
+			// chat_stanza_queue. Kept in axolotl.db so it shares the WAL with the
+			// Signal state it protects. Deliberately NOT a TRANSIENT_TABLES entry:
+			// its rows exist to survive a crash.
+			version: 5,
+			name: 'create inbound_decrypt_journal (engine)',
+			sql: `
+CREATE TABLE IF NOT EXISTS inbound_decrypt_journal (
+  journal_key TEXT PRIMARY KEY,
+  stanza_id TEXT NOT NULL,
+  chat_jid TEXT,
+  sender_jid TEXT,
+  e2e_type TEXT NOT NULL,
+  plaintext BLOB NOT NULL,
+  create_time_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS inbound_decrypt_journal_time_idx ON inbound_decrypt_journal (create_time_ms);`
 		}
 	],
 	'msgstore.db': [

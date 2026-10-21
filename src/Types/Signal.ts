@@ -5,17 +5,27 @@ type DecryptGroupSignalOpts = {
 	group: string
 	authorJid: string
 	msg: Uint8Array
+	/**
+	 * Awaited inside the key-store transaction, after the cipher produced the
+	 * plaintext and before the ratchet advance is committed. A throw rolls the
+	 * transaction back. Used by the inbound decrypt journal.
+	 */
+	onDecrypted?: (plaintext: Uint8Array) => void | Promise<void>
 }
 
 type ProcessSenderKeyDistributionMessageOpts = {
 	item: proto.Message.ISenderKeyDistributionMessage
 	authorJid: string
+	/** Trusted local provenance: plaintext recovered from the inbound decrypt journal, not wire metadata. */
+	isJournalReplay?: boolean
 }
 
 type DecryptSignalProtoOpts = {
 	jid: string
 	type: 'pkmsg' | 'msg'
 	ciphertext: Uint8Array
+	/** Same contract as `DecryptGroupSignalOpts.onDecrypted`. */
+	onDecrypted?: (plaintext: Uint8Array) => void | Promise<void>
 }
 
 type EncryptMessageOpts = {

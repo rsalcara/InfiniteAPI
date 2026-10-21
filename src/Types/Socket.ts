@@ -1,6 +1,7 @@
 import type { Agent } from 'https'
 import type { URL } from 'url'
 import { proto } from '../../WAProto/index.js'
+import type { InboundDecryptJournal } from '../Utils/inbound-decrypt-journal'
 import type { ILogger } from '../Utils/logger'
 import type { AuthenticationState, LIDMapping, SignalAuthState, TransactionCapabilityOptions } from './Auth'
 import type { GroupMetadata } from './GroupMetadata'
@@ -303,8 +304,10 @@ export type SocketConfig = {
 	 * rejected `ready` admission of a replayed child is logged and the child is not
 	 * emitted. While the hook is pending, later messages of the same chat wait.
 	 *
-	 * This runs after the Signal session has advanced. It is not atomic with the
-	 * key store: a stanza NACKed here may not decrypt again on redelivery.
+	 * This runs after the Signal session has advanced. With `inboundDecryptJournal`
+	 * active (the default with `multiDbStore`), the plaintext was journaled before
+	 * that advance committed, so a stanza NACKed here is answered from the journal
+	 * when the server redelivers it. Without a journal, it may not decrypt again.
 	 *
 	 * When set, the delivery receipt always waits for admission, even with
 	 * `receiptAfterPersist: false`.
@@ -315,6 +318,18 @@ export type SocketConfig = {
 	 * notifications or calls.
 	 */
 	admitMessage?: (msg: WAMessage, info: MessageAdmissionInfo) => Promise<void>
+	/**
+	 * Plaintext journal for inbound Signal decrypts (A51-01). Each decrypt stores
+	 * its plaintext before the ratchet advance commits; a redelivered stanza whose
+	 * ciphertext no longer decrypts (the advance committed, the stanza was never
+	 * confirmed) is answered from it; entries are deleted after the success ACK.
+	 *
+	 * Defaults to `axolotl.db.inbound_decrypt_journal` when `multiDbStore` is set,
+	 * and to none otherwise. `false` disables it.
+	 */
+	inboundDecryptJournal?: InboundDecryptJournal | false
+	/** Unconfirmed journal entries older than this are dropped at socket start (default 30 days). */
+	inboundDecryptJournalRetentionMs?: number
 	/** alphanumeric country code (USA -> US) for the number used */
 	countryCode: string
 	/** provide a cache to store media, so does not have to be re-uploaded */

@@ -4,6 +4,7 @@ import { proto } from '../../../WAProto/index.js'
 import { DEFAULT_CONNECTION_CONFIG, NOISE_WA_HEADER } from '../../Defaults'
 import type { MessageAdmissionInfo, SignalKeyStore, WAMessage } from '../../Types'
 import { initAuthCreds, makeCacheableSignalKeyStore } from '../../Utils/auth-utils'
+import type { InboundDecryptJournal } from '../../Utils/inbound-decrypt-journal'
 import { deriveMessageSecretKey, encryptWithMessageSecretKey } from '../../Utils/message-secret-envelope'
 import type { BinaryNode } from '../../WABinary'
 import { decodeBinaryNode } from '../../WABinary'
@@ -526,6 +527,107 @@ describe('admitMessage: peer decrypt failure', () => {
 	})
 })
 
+describe('admitMessage: raw REVOKE keys are normalized before durable snapshots', () => {
+	const GROUP = '120363000000000005@g.us'
+	const THIRD = '5511333333333@s.whatsapp.net'
+	const cases = [
+		{
+			name: 'DM peer own',
+			chat: PEER_PN,
+			wire: { remoteJid: ME_PN, fromMe: true },
+			expected: { remoteJid: PEER_PN, fromMe: false }
+		},
+		{
+			name: 'DM peer false sparse',
+			chat: PEER_PN,
+			wire: { remoteJid: ME_PN, fromMe: false },
+			expected: { remoteJid: PEER_PN, fromMe: true }
+		},
+		{
+			name: 'group peer own',
+			chat: GROUP,
+			wire: { remoteJid: GROUP, fromMe: true },
+			expected: { remoteJid: GROUP, fromMe: false, participant: PEER_PN }
+		},
+		{
+			name: 'admin on own PN',
+			chat: GROUP,
+			wire: { remoteJid: GROUP, fromMe: false, participant: ME_PN },
+			expected: { remoteJid: GROUP, fromMe: true }
+		},
+		{
+			name: 'admin on own LID',
+			chat: GROUP,
+			wire: { remoteJid: GROUP, fromMe: false, participant: ME_LID },
+			expected: { remoteJid: GROUP, fromMe: true }
+		},
+		{
+			name: 'admin on third',
+			chat: GROUP,
+			wire: { remoteJid: GROUP, fromMe: false, participant: THIRD },
+			expected: { remoteJid: GROUP, fromMe: false, participant: THIRD }
+		},
+		{
+			name: 'companion DM',
+			chat: PEER_PN,
+			own: true,
+			wire: { remoteJid: ME_PN, fromMe: true },
+			expected: { remoteJid: PEER_PN, fromMe: true }
+		},
+		{
+			name: 'status special',
+			chat: PEER_PN,
+			wire: { remoteJid: 'status@broadcast', fromMe: true, participant: PEER_PN },
+			expected: { remoteJid: 'status@broadcast', fromMe: false, participant: PEER_PN }
+		}
+	]
+
+	it.each(cases)('$name: hook sees local target and untouched raw wire key', async ({ chat, wire, expected, own }) => {
+		const snapshots: WAMessage[] = []
+		const lookups: unknown[] = []
+		const { socket } = await makeSocket({
+			admitMessage: async (message: WAMessage) => {
+				snapshots.push(JSON.parse(JSON.stringify(message)))
+			},
+			getMessage: async (key: unknown) => {
+				lookups.push(key)
+				return { conversation: 'target' }
+			}
+		})
+		const client = latestClient()
+		const rawKey = { ...wire, id: 'WIRE-REVOKE-TARGET' }
+		const payload = Buffer.concat([
+			proto.Message.encode({
+				protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: rawKey }
+			}).finish(),
+			Buffer.from([1])
+		])
+		socket.signalRepository.decryptMessage = async () => payload
+		socket.signalRepository.decryptGroupMessage = async () => payload
+		const updates: unknown[] = []
+		socket.ev.on('messages.update', batch => updates.push(...batch))
+		client.emit('CB:message', {
+			tag: 'message',
+			attrs: {
+				id: 'WIRE-REVOKE',
+				from: own ? ME_PN : chat,
+				...(own ? { recipient: chat } : {}),
+				...(chat === GROUP ? { participant: PEER_PN } : {}),
+				type: 'text',
+				t: '1789500001'
+			},
+			content: [{ tag: 'enc', attrs: { type: chat === GROUP ? 'skmsg' : 'msg' }, content: Buffer.from([1]) }]
+		})
+		await waitFor(() => successAcks(client).some(node => node.attrs.id === 'WIRE-REVOKE'))
+		expect(snapshots).toHaveLength(1)
+		expect(snapshots[0]!.normalizedRevokeTargetKey).toEqual({ ...expected, id: rawKey.id })
+		expect(snapshots[0]!.message?.protocolMessage?.key).toEqual(rawKey)
+		expect(lookups).toContainEqual({ ...expected, id: rawKey.id })
+		expect(updates).toContainEqual(expect.objectContaining({ key: { ...expected, id: rawKey.id } }))
+		await endSocket(socket)
+	})
+})
+
 describe('admitMessage: message-secret envelopes (encrypted comments/reactions)', () => {
 	const GROUP = '120363000000000004@g.us'
 	const PARENT_ID = 'ENVELOPE-PARENT-1'
@@ -705,6 +807,226 @@ describe('server ack recipient count: strict parsing', () => {
 
 		await waitFor(() => counts.length === 3)
 		expect(counts).toEqual([0, 2147483647, 1])
+
+		await endSocket(socket)
+	})
+})
+
+describe('inbound decrypt journal wiring (A51-01)', () => {
+	const makeMapJournal = () => {
+		const entries = new Map<string, Uint8Array>()
+		const deleted: string[][] = []
+		const journal: InboundDecryptJournal = {
+			put: entry => {
+				entries.set(entry.key, entry.plaintext)
+			},
+			get: key => entries.get(key),
+			delete: keys => {
+				deleted.push(keys)
+				for (const key of keys) entries.delete(key)
+			}
+		}
+		return { journal, entries, deleted }
+	}
+
+	// Stands in for libsignal: the plaintext goes through onDecrypted inside the
+	// "transaction", like the real repository does before its key commit.
+	const journalingDecrypt =
+		() =>
+		async ({ onDecrypted }: { onDecrypted?: (plaintext: Uint8Array) => void | Promise<void> }) => {
+			const plaintext = makeEncryptedPayload()
+			await onDecrypted?.(plaintext)
+			return plaintext
+		}
+
+	const consumedKeyDecrypt = () => async () => {
+		throw new Error('Key used already or never filled')
+	}
+
+	it('keeps the entry when admission rejects, answers the redelivery from it, then deletes it after the ACK', async () => {
+		const { journal, entries, deleted } = makeMapJournal()
+		let reject = true
+		const admitted: MessageAdmissionInfo[] = []
+		const admitMessage = jest.fn(async (_msg: WAMessage, info: MessageAdmissionInfo) => {
+			if (reject) throw new Error('spool write failed')
+			admitted.push(info)
+		})
+		const { socket } = await makeSocket({ admitMessage, inboundDecryptJournal: journal })
+		const client = latestClient()
+		const upserts: WAMessage[] = []
+		socket.ev.on('messages.upsert', ({ messages }) => upserts.push(...messages))
+
+		socket.signalRepository.decryptMessage = journalingDecrypt() as never
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => client.sentNodes.some((node: BinaryNode) => node.tag === 'ack'))
+
+		expect(confirmations(client).map(node => node.attrs.error)).toEqual(['500'])
+		expect(entries.size).toBe(1)
+		expect(deleted).toEqual([])
+
+		// Redelivery: the chain already advanced, so the cipher no longer opens it.
+		reject = false
+		socket.signalRepository.decryptMessage = consumedKeyDecrypt() as never
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => successAcks(client).length > 0)
+
+		expect(admitted).toEqual([expect.objectContaining({ phase: 'ready', stanzaId: 'PDO-IDENTITY-WIRING-1' })])
+		await waitFor(() => upserts.length > 0)
+		expect(upserts[0]!.message?.conversation).toBe('self-sync ack wiring')
+		expect(upserts[0]!.messageStubType).toBeFalsy()
+		expect(deleted).toHaveLength(1)
+		expect(entries.size).toBe(0)
+
+		await endSocket(socket)
+	})
+
+	it('normalizes a raw REVOKE again from journal plaintext after rejected admission, without changing the journal contract', async () => {
+		const { journal, entries, deleted } = makeMapJournal()
+		const rawKey = { remoteJid: ME_PN, fromMe: true, id: 'JOURNAL-REVOKE-TARGET' }
+		const plaintext = Buffer.concat([
+			proto.Message.encode({
+				protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: rawKey }
+			}).finish(),
+			Buffer.from([1])
+		])
+		const snapshots: WAMessage[] = []
+		let reject = true
+		const { socket } = await makeSocket({
+			inboundDecryptJournal: journal,
+			getMessage: async () => ({ conversation: 'original' }),
+			admitMessage: async (message: WAMessage) => {
+				snapshots.push(JSON.parse(JSON.stringify(message)))
+				if (reject) throw new Error('spool write failed')
+			}
+		})
+		const client = latestClient()
+		socket.signalRepository.decryptMessage = (async ({
+			onDecrypted
+		}: {
+			onDecrypted?: (value: Uint8Array) => void | Promise<void>
+		}) => {
+			await onDecrypted?.(plaintext)
+			return plaintext
+		}) as never
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => client.sentNodes.some(node => node.tag === 'ack'))
+		expect(entries.size).toBe(1)
+		expect(deleted).toEqual([])
+		reject = false
+		socket.signalRepository.decryptMessage = consumedKeyDecrypt() as never
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => successAcks(client).length > 0)
+		expect(snapshots).toHaveLength(2)
+		for (const snapshot of snapshots) {
+			expect(snapshot.normalizedRevokeTargetKey).toEqual({ remoteJid: PEER_PN, fromMe: false, id: rawKey.id })
+			expect(snapshot.message?.protocolMessage?.key).toEqual(rawKey)
+		}
+
+		expect(entries.size).toBe(0)
+		expect(deleted).toHaveLength(1)
+		await endSocket(socket)
+	})
+
+	it('deletes the entry once a normally decrypted message is confirmed', async () => {
+		const { journal, entries, deleted } = makeMapJournal()
+		const { socket } = await makeSocket({ inboundDecryptJournal: journal })
+		const client = latestClient()
+		socket.signalRepository.decryptMessage = journalingDecrypt() as never
+
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => successAcks(client).length > 0)
+		await waitFor(() => deleted.length > 0)
+
+		expect(deleted).toHaveLength(1)
+		expect(deleted[0]).toHaveLength(1)
+		expect(entries.size).toBe(0)
+
+		await endSocket(socket)
+	})
+
+	it('keeps successful child plaintext when another child fails and the stanza is NACKed', async () => {
+		const { journal, entries, deleted } = makeMapJournal()
+		const admitMessage = jest.fn(async () => {})
+		const { socket } = await makeSocket({ inboundDecryptJournal: journal, admitMessage })
+		const client = latestClient()
+		const stanza = makeInboundDmLidStanza()
+		const good = makeEncryptedPayload()
+		const bad = Buffer.from([0xff])
+		stanza.content = [
+			{ tag: 'enc', attrs: { type: 'msg' }, content: good },
+			{ tag: 'enc', attrs: { type: 'msg' }, content: bad }
+		]
+		socket.signalRepository.decryptMessage = (async ({
+			ciphertext,
+			onDecrypted
+		}: {
+			ciphertext: Uint8Array
+			onDecrypted?: (value: Uint8Array) => void | Promise<void>
+		}) => {
+			if (ciphertext[0] === 0xff) throw new Error('Bad MAC')
+			await onDecrypted?.(good)
+			return good
+		}) as never
+		client.emit('CB:message', stanza)
+		const deadline = Date.now() + 10_000
+		while (!client.sentNodes.some(node => node.tag === 'ack') && Date.now() < deadline) {
+			await new Promise(resolve => setTimeout(resolve, 20))
+		}
+
+		await new Promise(resolve => setTimeout(resolve, 50))
+		expect(successAcks(client)).toHaveLength(0)
+		expect(client.sentNodes.filter(node => node.tag === 'ack').map(node => node.attrs.error)).toEqual(['500'])
+		expect(admitMessage).not.toHaveBeenCalled()
+		expect(entries.size).toBe(1)
+		expect(deleted).toEqual([])
+		await endSocket(socket)
+	})
+
+	it('NACKs infrastructure read failures without a Signal retry receipt or journal deletion', async () => {
+		const { journal, entries, deleted } = makeMapJournal()
+		const admitMessage = jest.fn(async () => {})
+		const { socket } = await makeSocket({
+			inboundDecryptJournal: {
+				...journal,
+				get: () => {
+					throw new Error('SQLITE_IOERR read failure')
+				}
+			},
+			admitMessage
+		})
+		const client = latestClient()
+		socket.signalRepository.decryptMessage = consumedKeyDecrypt() as never
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => client.sentNodes.some(node => node.tag === 'ack'))
+		expect(confirmations(client).map(node => [node.tag, node.attrs.error])).toEqual([['ack', '500']])
+		expect(admitMessage).not.toHaveBeenCalled()
+		expect(deleted).toEqual([])
+		expect(entries.size).toBe(0)
+		await endSocket(socket)
+	})
+
+	it('NACKs without confirming when the journal cannot store the plaintext', async () => {
+		const journal: InboundDecryptJournal = {
+			put: () => {
+				throw new Error('disk full')
+			},
+			get: () => undefined,
+			delete: () => {}
+		}
+		const admitMessage = jest.fn(async () => {})
+		const { socket } = await makeSocket({ admitMessage, inboundDecryptJournal: journal })
+		const client = latestClient()
+		socket.signalRepository.decryptMessage = journalingDecrypt() as never
+
+		client.emit('CB:message', makeInboundDmLidStanza())
+		// The decrypt retries before giving up; wait on a deadline.
+		const deadline = Date.now() + 10_000
+		while (!client.sentNodes.some((node: BinaryNode) => node.tag === 'ack') && Date.now() < deadline) {
+			await new Promise(resolve => setTimeout(resolve, 20))
+		}
+
+		expect(confirmations(client).map(node => [node.tag, node.attrs.error])).toEqual([['ack', '500']])
+		expect(admitMessage).not.toHaveBeenCalled()
 
 		await endSocket(socket)
 	})

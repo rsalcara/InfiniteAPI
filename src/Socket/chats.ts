@@ -141,6 +141,7 @@ import {
 import processMessage, {
 	applyProcessedHistorySync,
 	emitProcessedHistorySync,
+	ensureNormalizedRevokeTargetKey,
 	hydrateMessageSecretEnvelopeOutcome,
 	rememberPendingEnvelopeAdmission
 } from '../Utils/process-message'
@@ -2466,6 +2467,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				getMessage,
 				orphanQueue
 			})
+			if (authState.creds.me) {
+				ensureNormalizedRevokeTargetKey(msg, authState.creds.me.id, authState.creds.me.lid)
+			}
+			// Durable admission must snapshot the same attribution as the public upsert.
+
+			msg.senderSource ??= msg.key.fromMe
+				? classifyCurrentClientMessageSenderSource(config.transportProfile, authState.creds.me?.id)
+				: classifyMessageWithoutAuthorDevice()
 			if (admission && config.admitMessage && envelopeOutcome !== 'dropped') {
 				const info: MessageAdmissionInfo = {
 					...admission,
@@ -2477,9 +2486,6 @@ export const makeChatsSocket = (config: SocketConfig) => {
 
 			if (envelopeOutcome === 'queued' || envelopeOutcome === 'dropped') return
 
-			msg.senderSource ??= msg.key.fromMe
-				? classifyCurrentClientMessageSenderSource(config.transportProfile, authState.creds.me?.id)
-				: classifyMessageWithoutAuthorDevice()
 			// Keep device attribution in the normal operational log. The payload is
 			// redacted to identifiers and classification fields; message content is
 			// never included.

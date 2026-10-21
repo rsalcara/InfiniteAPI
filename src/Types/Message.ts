@@ -115,6 +115,13 @@ export type WAMessage = proto.IWebMessageInfo & {
 	 */
 	revokeTimestampMs?: number
 	/**
+	 * REVOKE target in this account's perspective, attached BEFORE admitMessage.
+	 * protocolMessage.key remains RAW sender-perspective data. Consume this field
+	 * directly; never normalize it again. Preserve it in object/JSON durable
+	 * snapshots (WebMessageInfo protobuf encoding omits engine-only fields).
+	 */
+	normalizedRevokeTargetKey?: WAMessageKey
+	/**
 	 * Only on a group message sent by this socket (the `sendMessage` result and its
 	 * own-event `messages.upsert`): group participants minus this account, the count
 	 * this engine stores as recipient_count at send time. The app instead stores the

@@ -64,7 +64,12 @@ describe('revoke update carries the revoke stanza timestamp', () => {
 		const { ctx, updates } = makeContext(async () => ({ conversation: 'original' }))
 		const revoke = inbound(
 			'revoke-1',
-			{ protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: targetKey } },
+			{
+				protocolMessage: {
+					type: proto.Message.ProtocolMessage.Type.REVOKE,
+					key: { id: targetKey.id, remoteJid: 'me@s.whatsapp.net', fromMe: true }
+				}
+			},
 			1_770_259_300
 		)
 
@@ -85,7 +90,12 @@ describe('revoke update carries the revoke stanza timestamp', () => {
 		const orphanQueue = new OrphanQueue(silent)
 		const revoke = inbound(
 			'revoke-2',
-			{ protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: targetKey } },
+			{
+				protocolMessage: {
+					type: proto.Message.ProtocolMessage.Type.REVOKE,
+					key: { id: targetKey.id, remoteJid: 'me@s.whatsapp.net', fromMe: true }
+				}
+			},
 			1_770_000_500
 		)
 

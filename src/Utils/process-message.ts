@@ -765,6 +765,81 @@ export const cleanMessage = (message: WAMessage, meId: string, meLid: string) =>
 }
 
 /**
+ * Resolve a RAW sender-perspective REVOKE key to this account's perspective.
+ * Mirrors Messenger 2.26.36.72 BtS.2.A00's standard false/false flag path,
+ * not its incorrectly decompiled Java. Never pass an already normalized key.
+ * The engine has no verified input mapping for app flags p4/p5; their true
+ * branches are intentionally not inferred or exposed here.
+ * This is identity resolution, not proof of an administrator's role.
+ */
+export const normalizeRevokeTargetKey = (
+	stanzaKey: WAMessageKey,
+	protocolKey: WAMessageKey,
+	meId: string,
+	meLid?: string
+): WAMessageKey => {
+	const normalizeJid = (jid: string | null | undefined): string | undefined => {
+		if (!jid) return undefined
+		const decoded = jidDecode(jid)
+		if (!decoded?.user) return undefined
+		const server = isHostedPnUser(jid) ? 's.whatsapp.net' : isHostedLidUser(jid) ? 'lid' : decoded.server
+		return jidNormalizedUser(jidEncode(decoded.user, server))
+	}
+
+	const userJid = (jid: string | null | undefined): string | undefined => {
+		const normalized = normalizeJid(jid)
+		if (normalized && (isAnyPnUser(normalized) || isAnyLidUser(normalized))) return normalized
+		// M36 0D5/0D0 -> 1Gz and 9PN: UserJid constructors, not a domain allowlist.
+		// Keep PN/LID device aliases above; bot/interop DeviceJids fail the app's UserJid cast.
+		if (!normalized || jid !== normalized) return undefined
+		if (/^[1-9]\d{0,19}@bot$/.test(normalized)) return normalized
+		const integrator = normalized.match(/^([+-]?\d{1,3})-[1-9]\d{0,14}@interop$/)?.[1]
+		return integrator && integrator.length <= 3 && !integrator.startsWith('0') ? normalized : undefined
+	}
+
+	const participant = userJid(protocolKey.participant)
+	const sender = userJid(stanzaKey.participant)
+	const statusTarget = isJidStatusBroadcast(protocolKey.remoteJid ?? '')
+	const remoteJid = statusTarget ? 'status@broadcast' : normalizeJid(stanzaKey.remoteJid)
+	let fromMe: boolean
+	let targetParticipant: string | undefined
+	if (stanzaKey.fromMe) {
+		fromMe = !!protocolKey.fromMe
+		targetParticipant = participant
+	} else {
+		// M36 0D8.A0m (types 1/2) || A0i (type 5); broadcast lists (type 3) are not grouped.
+		const chat = normalizeJid(stanzaKey.remoteJid)
+		const multiAuthorChat = isJidGroup(chat) || !!chat?.endsWith('@temp') || isJidStatusBroadcast(chat ?? '')
+		if (protocolKey.fromMe) {
+			fromMe = false
+			// Status prefers the stanza author; groups prefer a valid wire UserJid.
+			targetParticipant = statusTarget
+				? sender || participant
+				: multiAuthorChat && sender
+					? participant || sender
+					: undefined
+		} else if (participant && (participant === userJid(meId) || participant === userJid(meLid))) {
+			fromMe = true
+		} else if (multiAuthorChat) {
+			fromMe = false
+			targetParticipant = participant
+		} else {
+			// A peer's fromMe=false DM key refers to our message, even with no participant.
+			fromMe = true
+		}
+	}
+
+	return { remoteJid, id: protocolKey.id, fromMe, ...(targetParticipant ? { participant: targetParticipant } : {}) }
+}
+
+/** Attach once, preserving protocolMessage.key as raw wire evidence for replay. */
+export const ensureNormalizedRevokeTargetKey = (message: WAMessage, meId: string, meLid?: string) => {
+	const protocol = normalizeMessageContent(message.message)?.protocolMessage
+	if (protocol?.type !== proto.Message.ProtocolMessage.Type.REVOKE || !protocol.key?.id) return undefined
+	return (message.normalizedRevokeTargetKey ??= normalizeRevokeTargetKey(message.key, protocol.key, meId, meLid))
+}
+
+/**
  * Resolves a LID JID to its PN equivalent using the LID mapping store.
  * Returns the original JID if it's not a LID or if no mapping is found.
  * Safe to call with any JID type (group, newsletter, PN, etc.).
@@ -1272,6 +1347,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				const admission = pendingEnvelopeAdmissions.get(entry.message)
 				if (admission && processContext.admitMessage) {
 					pendingEnvelopeAdmissions.delete(entry.message)
+					ensureNormalizedRevokeTargetKey(entry.message, meId, meUser.lid)
 					await processContext.admitMessage(entry.message, { ...admission, type: 'notify', phase: 'ready' })
 				}
 
@@ -1294,6 +1370,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 	}
 
 	if (await hydrateMessageSecretEnvelope(message, processContext)) return
+	ensureNormalizedRevokeTargetKey(message, meId, meUser.lid)
 
 	const chat: Partial<Chat> = { id: jidNormalizedUser(getChatId(message.key)) }
 	const isUnavailableViewOnce = isUnavailableViewOnceMessage(message)
@@ -1310,14 +1387,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 
 	/** Emits the REVOKE update once the target message is confirmed to exist —
 	 * shared by the live path (case REVOKE below) and orphan replay. */
-	const emitRevokeUpdate = (revokeStanza: WAMessage, revokeProtocolMsg: proto.Message.IProtocolMessage): void => {
-		const targetKey: WAMessageKey = {
-			...revokeProtocolMsg.key,
-			remoteJid: revokeProtocolMsg.key?.remoteJid ?? revokeStanza.key.remoteJid,
-			fromMe: revokeProtocolMsg.key?.fromMe ?? revokeStanza.key.fromMe,
-			participant: revokeProtocolMsg.key?.participant ?? revokeStanza.key.participant,
-			id: revokeProtocolMsg.key?.id
-		}
+	const emitRevokeUpdate = (revokeStanza: WAMessage, targetKey: WAMessageKey): void => {
 		// revokeMessageTimestamp (WebMessageInfo field 52) carries the revoke stanza's
 		// own time, in seconds like messageTimestamp, so a consumer can apply the
 		// app's `revoke-drop-old` rule (revoke.ts - original.ts > 72 h, C24720xD.java:422;
@@ -1654,7 +1724,8 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 		for (const entry of drained) {
 			const entryContent = normalizeMessageContent(entry.message.message)
 			if (entry.kind === 'revoke' && entryContent?.protocolMessage) {
-				emitRevokeUpdate(entry.message, entryContent.protocolMessage)
+				const targetKey = ensureNormalizedRevokeTargetKey(entry.message, meId, meUser.lid)
+				if (targetKey) emitRevokeUpdate(entry.message, targetKey)
 			} else if (entry.kind === 'event-response' && entryContent?.encEventResponseMessage) {
 				const encEventResponse = entryContent.encEventResponseMessage
 				const creationMsgKey = encEventResponse.eventCreationMessageKey
@@ -2073,13 +2144,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 					break
 				}
 
-				const targetKey: WAMessageKey = {
-					...protocolMsg.key,
-					remoteJid: protocolMsg.key.remoteJid ?? message.key.remoteJid,
-					fromMe: protocolMsg.key.fromMe ?? message.key.fromMe,
-					participant: protocolMsg.key.participant ?? message.key.participant,
-					id: protocolMsg.key.id
-				}
+				const targetKey = message.normalizedRevokeTargetKey!
 
 				let original: proto.IMessage | undefined
 				try {
@@ -2119,7 +2184,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				}
 
 				if (original || knownToStore) {
-					emitRevokeUpdate(message, protocolMsg)
+					emitRevokeUpdate(message, targetKey)
 				} else if (orphanQueue) {
 					// Out-of-order arrival (common during history sync / offline catch-up):
 					// the revoke target isn't in the consumer's store yet. Queue it instead
@@ -2336,6 +2401,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 								continue
 							}
 
+							ensureNormalizedRevokeTargetKey(webMessageInfo as WAMessage, meId, meUser.lid)
 							// wait till another upsert event is available, don't want it to be part of the PDO response message
 							// TODO: parse through proper message handling utilities (to add relevant key fields)
 							ev.emit('messages.upsert', {

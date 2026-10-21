@@ -22,6 +22,12 @@ import {
 } from '../WABinary'
 import { compactError } from './error-log-utils'
 import { unpadRandomMax16 } from './generics'
+import {
+	type InboundDecryptJournal,
+	InboundDecryptJournalError,
+	inboundDecryptJournalKey,
+	InboundDecryptJournalWriteError
+} from './inbound-decrypt-journal'
 import type { ILogger } from './logger'
 import { rememberMessageEcho } from './message-echo-cache'
 import {
@@ -676,19 +682,84 @@ export const decryptMessageNode = (
 	 * absent this function's behavior is byte-for-byte identical to before
 	 * this parameter existed.
 	 */
-	onQuarantine?: MessageQuarantineHook
+	onQuarantine?: MessageQuarantineHook,
+	/**
+	 * Optional plaintext journal (A51-01). When set, every Signal decrypt stores
+	 * its plaintext before the key advance commits, and a decrypt that fails is
+	 * answered from the journal when the same ciphertext was decrypted before.
+	 */
+	decryptJournal?: InboundDecryptJournal
 ) => {
 	const { fullMessage, author, sender } = decodeMessageNode(stanza, meId, meLid, logger)
+	/** Journal entries written or read for this stanza; the caller deletes them once it is confirmed. */
+	const decryptJournalKeys: string[] = []
 
 	// Pre-scan for msmsg metadata children (<meta target_id>, <bot edit>, etc.).
 	// extractMsmsgStanzaInfo returns null unless an enc child with type=msmsg
 	// is present, so this is a no-op for ordinary pkmsg/skmsg stanzas.
 	const msmsgInfo = extractMsmsgStanzaInfo(stanza)
 
+	/**
+	 * Runs one Signal decrypt with the journal around it. The plaintext is stored
+	 * from inside the key-store transaction (`onDecrypted`), so it is durable
+	 * before the ratchet advance commits. If the decrypt fails and this exact
+	 * ciphertext was decrypted before (the advance committed, the stanza was not
+	 * confirmed), the stored plaintext is used instead of a CIPHERTEXT stub.
+	 */
+	const decryptWithJournal = async (
+		e2eType: 'pkmsg' | 'msg' | 'skmsg',
+		ciphertext: Uint8Array,
+		run: (onDecrypted?: (plaintext: Uint8Array) => Promise<void>) => Promise<Uint8Array>
+	): Promise<{ plaintext: Uint8Array; isJournalReplay: boolean }> => {
+		if (!decryptJournal || !stanza.attrs.id) return { plaintext: await run(), isJournalReplay: false }
+		const key = inboundDecryptJournalKey(stanza.attrs.id, ciphertext)
+		let plaintextProduced = false
+		try {
+			const plaintext = await run(async plaintext => {
+				plaintextProduced = true
+				try {
+					await decryptJournal.put({
+						key,
+						stanzaId: stanza.attrs.id!,
+						chatJid: sender,
+						senderJid: author,
+						e2eType,
+						plaintext
+					})
+				} catch (err) {
+					throw new InboundDecryptJournalWriteError(err)
+				}
+			})
+			decryptJournalKeys.push(key)
+			return { plaintext, isJournalReplay: false }
+		} catch (err) {
+			const original = err instanceof RetryExhaustedError ? err.originalError : err
+			if (original instanceof InboundDecryptJournalError) throw original
+			// A plaintext produced in this invocation means the cipher succeeded:
+			// do not turn its failed key commit into an admitted journal replay.
+			if (plaintextProduced) throw new InboundDecryptJournalError('key-commit', original)
+			let journaled: Uint8Array | undefined
+			try {
+				journaled = await decryptJournal.get(key)
+			} catch (readError) {
+				throw new InboundDecryptJournalError('read', readError)
+			}
+
+			if (!journaled) throw err
+			decryptJournalKeys.push(key)
+			logger.info(
+				{ key: fullMessage.key, e2eType, err: compactError(original) },
+				'decrypt failed for an already-decrypted ciphertext; using the journaled plaintext'
+			)
+			return { plaintext: journaled, isJournalReplay: true }
+		}
+	}
+
 	return {
 		fullMessage,
 		category: stanza.attrs.category,
 		author,
+		decryptJournalKeys,
 		async decrypt() {
 			let decryptables = 0
 			if (Array.isArray(stanza.content)) {
@@ -734,6 +805,7 @@ export const decryptMessageNode = (
 					// short-circuits the generic decode by setting msg directly below,
 					// so msgBuffer stays at this sentinel-empty value.
 					let msgBuffer: Uint8Array = EMPTY_UINT8_ARRAY
+					let isJournalReplay = false
 
 					const decryptionJid = await getDecryptionJid(author, repository)
 
@@ -748,43 +820,49 @@ export const decryptMessageNode = (
 						// Wrap decryption in retry logic for transient failures
 						switch (e2eType) {
 							case 'skmsg':
-								msgBuffer = await retry(
-									() =>
-										repository.decryptGroupMessage({
-											group: sender,
-											authorJid: author,
-											msg: content
-										}),
-									{
-										...DECRYPTION_RETRY_OPTIONS,
-										onRetry: (error, attempt, delay) => {
-											logger.debug(
-												{ error: error.message, attempt, delay, group: sender, author },
-												'Retrying group message decryption'
-											)
+								;({ plaintext: msgBuffer, isJournalReplay } = await decryptWithJournal('skmsg', content, onDecrypted =>
+									retry(
+										() =>
+											repository.decryptGroupMessage({
+												group: sender,
+												authorJid: author,
+												msg: content,
+												onDecrypted
+											}),
+										{
+											...DECRYPTION_RETRY_OPTIONS,
+											onRetry: (error, attempt, delay) => {
+												logger.debug(
+													{ error: error.message, attempt, delay, group: sender, author },
+													'Retrying group message decryption'
+												)
+											}
 										}
-									}
-								)
+									)
+								))
 								break
 							case 'pkmsg':
 							case 'msg':
-								msgBuffer = await retry(
-									() =>
-										repository.decryptMessage({
-											jid: decryptionJid,
-											type: e2eType,
-											ciphertext: content
-										}),
-									{
-										...DECRYPTION_RETRY_OPTIONS,
-										onRetry: (error, attempt, delay) => {
-											logger.debug(
-												{ error: error.message, attempt, delay, jid: decryptionJid, type: e2eType },
-												'Retrying message decryption'
-											)
+								;({ plaintext: msgBuffer, isJournalReplay } = await decryptWithJournal(e2eType, content, onDecrypted =>
+									retry(
+										() =>
+											repository.decryptMessage({
+												jid: decryptionJid,
+												type: e2eType,
+												ciphertext: content,
+												onDecrypted
+											}),
+										{
+											...DECRYPTION_RETRY_OPTIONS,
+											onRetry: (error, attempt, delay) => {
+												logger.debug(
+													{ error: error.message, attempt, delay, jid: decryptionJid, type: e2eType },
+													'Retrying message decryption'
+												)
+											}
 										}
-									}
-								)
+									)
+								))
 								break
 							case 'plaintext':
 								msgBuffer = content
@@ -838,7 +916,8 @@ export const decryptMessageNode = (
 							try {
 								await repository.processSenderKeyDistributionMessage({
 									authorJid: author,
-									item: msg.senderKeyDistributionMessage
+									item: msg.senderKeyDistributionMessage,
+									isJournalReplay
 								})
 							} catch (err) {
 								logger.error({ key: fullMessage.key, err }, 'failed to process sender key distribution message')
@@ -851,6 +930,10 @@ export const decryptMessageNode = (
 							fullMessage.message = msg
 						}
 					} catch (err) {
+						// Storage failures are not Signal failures: leave the stanza unconfirmed
+						// and preserve its journal instead of spending the peer retry budget.
+						if (err instanceof InboundDecryptJournalError) throw err
+
 						// Check if this is a final failure after all retries exhausted
 						const isRetryExhausted = err instanceof RetryExhaustedError
 						const originalError = isRetryExhausted ? err.originalError : err

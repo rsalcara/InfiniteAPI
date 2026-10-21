@@ -93,6 +93,10 @@ import { logMessageReceived, logTcToken } from '../Utils/baileys-logger'
 import { makeBlocklistStore } from '../Utils/blocklist-dhash'
 import { isRecoverableLidSelfSyncStanza } from '../Utils/decode-wa-message'
 import { applyDeviceListDelta } from '../Utils/device-list-delta'
+import {
+	DEFAULT_INBOUND_DECRYPT_JOURNAL_RETENTION_MS,
+	type InboundDecryptJournal
+} from '../Utils/inbound-decrypt-journal'
 import { makeLockManager } from '../Utils/lock-manager'
 import { makeKeyedOrderGate, makeMutex } from '../Utils/make-mutex'
 import {
@@ -118,6 +122,7 @@ import {
 	SignalTypedBackend,
 	StatusBackend
 } from '../Utils/multi-db-sqlite'
+import { InboundDecryptJournalBackend } from '../Utils/multi-db-sqlite/inbound-decrypt-journal-backend'
 import { initOptionalMirror as initOptionalMirrorBase } from '../Utils/multi-db-sqlite/optional-mirror'
 import { isRegistrationSeededPrimary } from '../Utils/native-android-transport'
 import { makeOfflineNodeProcessor, type MessageType } from '../Utils/offline-node-processor'
@@ -405,6 +410,28 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		'legacy_signal_flow',
 		() => new SignalTypedBackend((config.multiDbStore as MultiDbSqliteStore).handle('axolotl.db'))
 	)
+
+	// A51-01: plaintext journal for inbound Signal decrypts. Defaults to the
+	// axolotl.db table next to the Signal state when the multi-db store is wired;
+	// `inboundDecryptJournal: false` turns it off, a custom one replaces it.
+	const inboundDecryptJournal: InboundDecryptJournal | undefined =
+		config.inboundDecryptJournal === false
+			? undefined
+			: (config.inboundDecryptJournal ??
+				initOptionalMirror(
+					'axolotl.db.inbound_decrypt_journal',
+					'no_inbound_decrypt_journal',
+					() => new InboundDecryptJournalBackend((config.multiDbStore as MultiDbSqliteStore).handle('axolotl.db'))
+				))
+	if (inboundDecryptJournal?.prune) {
+		const retentionMs = config.inboundDecryptJournalRetentionMs ?? DEFAULT_INBOUND_DECRYPT_JOURNAL_RETENTION_MS
+		Promise.resolve()
+			.then(() => inboundDecryptJournal.prune!(Date.now() - retentionMs))
+			.then(pruned => {
+				if (pruned) logger.info({ pruned }, 'pruned stale inbound decrypt journal entries')
+			})
+			.catch(err => logger.warn({ err }, 'failed to prune inbound decrypt journal'))
+	}
 
 	// Per-socket cache of Meta AI / FBID bot message secrets (msmsg). Bounded by
 	// DEFAULT_CACHE_MAX_KEYS.MSMSG_SECRET (500) + 1h TTL. Cleared AND closed on
@@ -4173,7 +4200,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				fullMessage: msg,
 				category,
 				author,
-				decrypt
+				decrypt,
+				decryptJournalKeys
 			} = decryptMessageNode(
 				node,
 				authState.creds.me!.id,
@@ -4181,7 +4209,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				signalRepository,
 				logger,
 				msmsgSecretCache,
-				config.onMessageQuarantine
+				config.onMessageQuarantine,
+				inboundDecryptJournal
 			)
 			// Retry/PDO state is staged from the raw decoded key and must be completed
 			// with that same identity. normalizeMessageJids can rewrite remoteJid and
@@ -4749,6 +4778,20 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// normal mode; whether its absence caused the production `ack-based error` is
 				// still unconfirmed.
 				if (!acked && !(acked = await sendMessageAck(node))) return
+
+				// Confirmed: the journaled plaintext is no longer needed for a redelivery.
+				// Best-effort; a leftover entry is dropped by the retention prune.
+				if (
+					inboundDecryptJournal &&
+					decryptJournalKeys.length &&
+					msg.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT
+				) {
+					try {
+						await inboundDecryptJournal.delete(decryptJournalKeys)
+					} catch (err) {
+						logger.warn({ err, msgId: msg.key.id }, 'failed to delete inbound decrypt journal entries')
+					}
+				}
 
 				if (msg.key.fromMe && msg.key.id && node.attrs.peer_recipient_pn) {
 					logger.info(
