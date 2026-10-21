@@ -947,6 +947,11 @@ export const makeSocket = (config: SocketConfig) => {
 	const signalRepository = makeSignalRepository({ creds, keys }, logger, pnFromLIDUSync, {
 		multiDbStore: config.multiDbStore
 	})
+	// New or changed LID↔PN pairs written through the mapping store (stanza alt,
+	// usync, history, notifications) surface after the write is durable, like
+	// W4B's jid_map observers. In-memory signal only: a listener that misses it
+	// must reconcile from the store itself.
+	signalRepository.lidMapping.onMappingsCommitted(pairs => ev.emit('lid-mapping.committed', pairs))
 	const startChatTrustSignalsProvider =
 		startChatTrustSignalsMode === 'native'
 			? createStartChatTrustSignalsNativeProvider({

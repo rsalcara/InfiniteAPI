@@ -292,6 +292,66 @@ describe('self-sync receipt fallback ACK wiring', () => {
 		await new Promise(resolve => setTimeout(resolve, 2_100))
 	})
 
+	it('sends the success ACK only after the message is persisted and its receipt went out (R01)', async () => {
+		const { socket } = await makeSocket()
+		const client = latestClient()
+
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => client.sentNodes.some((node: BinaryNode) => node.tag === 'ack'))
+
+		const tags = client.sentNodes.map((node: BinaryNode) => node.tag)
+		const receiptIndex = tags.indexOf('receipt')
+		const ackIndex = tags.indexOf('ack')
+		expect(receiptIndex).toBeGreaterThanOrEqual(0)
+		expect(ackIndex).toBeGreaterThan(receiptIndex)
+
+		await socket.end(new Error('test complete'))
+		await new Promise(resolve => setTimeout(resolve, 2_100))
+	})
+
+	it('processes a self-sync message before any receipt or ACK leaves (RA03)', async () => {
+		const { socket, logger } = await makeSocket()
+		const client = latestClient()
+		const sentWhenProcessed: number[] = []
+		logger.info.mockImplementation((...args: unknown[]) => {
+			if (args.includes('message sender source classified')) sentWhenProcessed.push(client.sentNodes.length)
+		})
+
+		client.emit('CB:message', makeSelfSyncStanza())
+		await waitFor(() => client.sentNodes.some((node: BinaryNode) => node.tag === 'ack'))
+
+		// Nothing was confirmed while upsertMessage ran; receipt then ACK follow it.
+		expect(sentWhenProcessed).toEqual([0])
+		expect(client.sentNodes.map((node: BinaryNode) => node.tag).slice(0, 2)).toEqual(['receipt', 'ack'])
+		expect(client.sentNodes[0]).toMatchObject({ tag: 'receipt', attrs: { type: 'sender' } })
+
+		await socket.end(new Error('test complete'))
+		await new Promise(resolve => setTimeout(resolve, 2_100))
+	})
+
+	it('NACKs instead of confirming when upsertMessage throws (R01)', async () => {
+		const { socket, logger } = await makeSocket()
+		const client = latestClient()
+		// upsertMessage logs this line right before emitting messages.upsert; throwing
+		// here is an exception INSIDE upsertMessage, after decrypt succeeded. It covers
+		// the ACK/NACK ordering only — not a real store failure: the msgstore mirror
+		// swallows recordMessage errors by design (see the note at the ACK).
+		logger.info.mockImplementation((...args: unknown[]) => {
+			if (args.includes('message sender source classified')) throw new Error('injected upsertMessage exception')
+		})
+
+		client.emit('CB:message', makeInboundDmLidStanza())
+		await waitFor(() => client.sentNodes.some((node: BinaryNode) => node.tag === 'ack'))
+
+		const acks = client.sentNodes.filter((node: BinaryNode) => node.tag === 'ack' && node.attrs.class === 'message')
+		// Before the fix the success ACK left first and the catch skipped the NACK.
+		expect(acks.filter((node: BinaryNode) => !node.attrs.error)).toHaveLength(0)
+		expect(acks.map((node: BinaryNode) => node.attrs.error)).toEqual(['500'])
+
+		await socket.end(new Error('test complete'))
+		await new Promise(resolve => setTimeout(resolve, 2_100))
+	})
+
 	it('processes the message and dispatches a clean ACK when the sender receipt fails', async () => {
 		const { socket } = await makeSocket()
 		const client = latestClient()
@@ -372,7 +432,11 @@ describe('self-sync receipt fallback ACK wiring', () => {
 			tag: 'ack',
 			attrs: { class: 'message', error: '500' }
 		})
-		expect(upserts).toEqual([])
+		// W4B stores first and confirms after (the sender receipt follows the msgstore
+		// commit, C16500j6.A0H → A0t.A0K): the message is already processed when the
+		// confirmation fails, and the NACK keeps the stanza eligible for redelivery,
+		// which the app answers by re-sending the receipt for the duplicate.
+		expect(upserts).toHaveLength(1)
 
 		const handlingError = logger.error.mock.calls
 			.map((call: unknown[]) => call[0])

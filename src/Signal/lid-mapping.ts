@@ -187,6 +187,15 @@ export enum LIDMappingErrorCode {
  */
 export class LIDMappingStore {
 	private readonly mappingCache: LRUCache<string, string>
+	/**
+	 * Revision of the cache contents. Every durable write and every invalidation
+	 * advances it; a store read captures it BEFORE reading and may fill the cache
+	 * only if it is still current, so a read that started before a newer pair was
+	 * cached can never put the older answer back. In-flight lookups are shared
+	 * per revision for the same reason. Conservative: a change of any identity
+	 * voids fills pending for others too (more cache misses under churn).
+	 */
+	private cacheGeneration = 0
 	private readonly keys: SignalKeyStoreWithTransaction
 	private readonly logger: ILogger
 	private readonly config: ResolvedLIDMappingConfig
@@ -216,6 +225,7 @@ export class LIDMappingStore {
 	private operationsInProgress = 0
 
 	private pnToLIDFunc?: (jids: string[]) => Promise<LIDMapping[] | undefined>
+	private committedListener?: (pairs: LIDMapping[]) => void
 
 	/**
 	 * Request coalescing Maps - deduplicates concurrent lookups
@@ -371,6 +381,7 @@ export class LIDMappingStore {
 			const pnUser = pnDecoded.user
 			const lidUser = lidDecoded.user
 
+			this.cacheGeneration++
 			this.mappingCache.set(`pn:${pnUser}`, lidUser)
 			this.mappingCache.set(`lid:${lidUser}`, pnUser)
 			loaded++
@@ -386,6 +397,7 @@ export class LIDMappingStore {
 	clearCache(): void {
 		this.checkDestroyed()
 		const previousSize = this.mappingCache.size
+		this.cacheGeneration++
 		this.mappingCache.clear()
 		this.logger.debug({ previousSize }, 'Cache cleared')
 	}
@@ -490,24 +502,19 @@ export class LIDMappingStore {
 			const pnUser = pnDecoded.user
 			const lidUser = lidDecoded.user
 
-			// Check cache first
-			const existingLidUser = this.mappingCache.get(`pn:${pnUser}`)
-
-			if (existingLidUser !== undefined) {
-				// Write-path cache probes are deliberately excluded from lookup
-				// hit-rate metrics.
-				if (existingLidUser === lidUser) {
-					if (this.config.debugLogging) {
-						this.logger.debug({ pnUser, lidUser }, 'LID mapping already exists, skipping')
-					}
-
-					result.skipped++
-				} else {
-					// Different mapping - will be stored
-					pendingValidation.set(pnUser, { pnUser, lidUser })
+			// Check cache first. The pair already exists only when BOTH directions
+			// say so: PN→LID alone can be an older number of a LID that has since
+			// moved (LID→other PN), and re-learning it must be written.
+			// Write-path cache probes are deliberately excluded from lookup
+			// hit-rate metrics.
+			if (this.cachedValue(`pn:${pnUser}`) === lidUser && this.cachedValue(`lid:${lidUser}`) === pnUser) {
+				if (this.config.debugLogging) {
+					this.logger.debug({ pnUser, lidUser }, 'LID mapping already exists, skipping')
 				}
+
+				result.skipped++
 			} else {
-				// Cache miss - queue for batch DB fetch
+				// Not confirmed by the cache - check both directions in the DB
 				cacheMissPnUsers.push(pnUser)
 				pendingValidation.set(pnUser, { pnUser, lidUser })
 			}
@@ -520,7 +527,12 @@ export class LIDMappingStore {
 			for (let batchIndex = 0; batchIndex < batches.length; batchIndex++) {
 				const batch = batches[batchIndex]!
 				try {
-					const stored = await this.retryOperation(() => this.keys.get('lid-mapping', batch), 'batch-get-mappings')
+					const reverseKeys = batch.map(pnUser => `${pendingValidation.get(pnUser)!.lidUser}_reverse`)
+					const generation = this.cacheGeneration
+					const stored = await this.retryOperation(
+						() => this.keys.get('lid-mapping', [...batch, ...reverseKeys]),
+						'batch-get-mappings'
+					)
 
 					// Update cache and validate against DB
 					for (const pnUser of batch) {
@@ -529,12 +541,13 @@ export class LIDMappingStore {
 						if (existingLidUser) {
 							this.stats.dbHits++
 							// Update cache with database value
-							this.mappingCache.set(`pn:${pnUser}`, existingLidUser)
-							this.mappingCache.set(`lid:${existingLidUser}`, pnUser)
+							this.cacheStoredValue(`pn:${pnUser}`, existingLidUser, generation)
 
-							// Check if this mapping should be skipped
+							// Skip only when the reverse direction agrees too
 							const pending = pendingValidation.get(pnUser)
-							if (existingLidUser === pending?.lidUser) {
+							const reversePnUser = pending ? stored[`${pending.lidUser}_reverse`] : undefined
+							if (pending && reversePnUser) this.cacheStoredValue(`lid:${pending.lidUser}`, reversePnUser, generation)
+							if (existingLidUser === pending?.lidUser && reversePnUser === pnUser) {
 								if (this.config.debugLogging) {
 									this.logger.debug({ pnUser, lidUser: pending.lidUser }, 'LID mapping already exists in DB, skipping')
 								}
@@ -574,6 +587,7 @@ export class LIDMappingStore {
 		}
 
 		const storeBatches = this.chunkArray(validPairs, this.config.batchSize)
+		const committed: LIDMapping[] = []
 
 		for (let batchIndex = 0; batchIndex < storeBatches.length; batchIndex++) {
 			const batch = storeBatches[batchIndex]!
@@ -585,20 +599,42 @@ export class LIDMappingStore {
 						bucket[`${lidUser}_reverse`] = pnUser
 					}
 
+					const pairs = batch.map(({ pnUser, lidUser }) => ({
+						lid: `${lidUser}@lid`,
+						pn: `${pnUser}@s.whatsapp.net`
+					}))
+					// The cache and the commit notification follow the moment the pair
+					// becomes durable, which depends on the key store:
+					// - immediateLidMappingWrites (multi-db jid_map): durable when set()
+					//   returns, whatever the surrounding transaction does next;
+					// - afterCommit: nested under a caller's transaction this one only
+					//   accumulates, so both wait for the OUTERMOST commit and are
+					//   discarded on its rollback — no phantom pair in the cache that
+					//   would make a retry skip the write;
+					// - neither: durable when transaction() returns.
+					// A timed-out destroy cannot cancel the physical write, so a late
+					// commit must not repopulate a cache teardown invalidated; the
+					// notification is NOT suppressed — the pair is durable and its
+					// observers must still learn about it.
+					const publish = () => {
+						if (!this.destroyed) this.cacheWrittenPairs(batch)
+						this.notifyMappingsCommitted(pairs)
+					}
+
+					let published = false
 					await this.keys.transaction(async () => {
 						await this.keys.set({ 'lid-mapping': bucket })
-					}, 'lid-mapping')
-
-					// Cache is an after-commit view. Updating it inside the
-					// transaction exposed mappings that could still roll back.
-					// A timed-out destroy cannot cancel the physical key-store
-					// transaction, so a late commit must not repopulate local
-					// state that teardown has already invalidated.
-					if (!this.destroyed) {
-						for (const { pnUser, lidUser } of batch) {
-							this.mappingCache.set(`pn:${pnUser}`, lidUser)
-							this.mappingCache.set(`lid:${lidUser}`, pnUser)
+						if (this.keys.immediateLidMappingWrites) {
+							publish()
+							published = true
+						} else if (this.keys.afterCommit) {
+							this.keys.afterCommit(publish)
+							published = true
 						}
+					}, 'lid-mapping')
+					if (!published) {
+						committed.push(...pairs)
+						if (!this.destroyed) this.cacheWrittenPairs(batch)
 					}
 
 					result.stored += batch.length
@@ -623,8 +659,100 @@ export class LIDMappingStore {
 			'Stored LID-PN mappings with batch optimization'
 		)
 		this.recordMetrics('store', result.stored)
+		this.notifyMappingsCommitted(committed)
 
 		return result
+	}
+
+	/**
+	 * True inside a transaction whose lid-mapping writes only accumulate until the
+	 * outermost commit. There the key store answers with this transaction's own,
+	 * still revocable writes (read-your-writes), so the global cache — shared with
+	 * every other caller and possibly older than those writes — must neither be
+	 * read nor filled, and lookups must not be shared with other contexts.
+	 */
+	private isSpeculative(): boolean {
+		return this.keys.isInTransaction() && !this.keys.immediateLidMappingWrites
+	}
+
+	/** Global cache read, skipped in a speculative transaction (see isSpeculative). */
+	private cachedValue(key: string): string | undefined {
+		return this.isSpeculative() ? undefined : this.mappingCache.get(key)
+	}
+
+	/**
+	 * Caches ONE direction read back from the key store (`pn:<user>` from a
+	 * forward read, `lid:<user>` from a reverse read). A forward PN→LID entry is
+	 * not proof of the reverse: in the key-value store it can be an older number
+	 * of a LID that has moved. Inside a speculative transaction the value is
+	 * cached after the outermost commit, or not at all when the store cannot
+	 * signal one, so a rollback leaves no phantom pair behind.
+	 */
+	private cacheStoredValue(key: `pn:${string}` | `lid:${string}`, value: string, generation: number): void {
+		const fill = () => {
+			// Read under an older revision: a newer pair may be cached already.
+			if (!this.destroyed && generation === this.cacheGeneration) this.mappingCache.set(key, value)
+		}
+
+		if (!this.isSpeculative()) {
+			fill()
+		} else if (this.keys.afterCommit) {
+			try {
+				this.keys.afterCommit(fill)
+			} catch {
+				// Detached continuation of a sealed transaction: leave it uncached.
+			}
+		}
+	}
+
+	/**
+	 * Caches pairs that were just made durable, in both directions, and drops the
+	 * entries they replace: the previous PN of each LID no longer resolves to it
+	 * (and vice versa), so a later lookup reads the store instead of a stale hit.
+	 */
+	private cacheWrittenPairs(pairs: ReadonlyArray<{ pnUser: string; lidUser: string }>): void {
+		this.cacheGeneration++
+		for (const { pnUser, lidUser } of pairs) {
+			const previousPnUser = this.mappingCache.get(`lid:${lidUser}`)
+			if (previousPnUser && previousPnUser !== pnUser && this.mappingCache.get(`pn:${previousPnUser}`) === lidUser) {
+				this.mappingCache.delete(`pn:${previousPnUser}`)
+			}
+
+			const previousLidUser = this.mappingCache.get(`pn:${pnUser}`)
+			if (
+				previousLidUser &&
+				previousLidUser !== lidUser &&
+				this.mappingCache.get(`lid:${previousLidUser}`) === pnUser
+			) {
+				this.mappingCache.delete(`lid:${previousLidUser}`)
+			}
+
+			this.mappingCache.set(`pn:${pnUser}`, lidUser)
+			this.mappingCache.set(`lid:${lidUser}`, pnUser)
+		}
+	}
+
+	/**
+	 * Registers the after-commit listener. W4B's WaJidMapRepository notifies its
+	 * observers once a jid_map write commits, with NEW/CHANGED only — an identical
+	 * pair is a no-op (X/C13280dg.java:507-580 → C42551op.A0L). Pairs reach the
+	 * listener when the key store says they are durable (see the publish rules in
+	 * storeLIDPNMappingsNow), never for a write that is rolled back. It is a
+	 * best-effort in-memory signal: an identical pair re-stored later is a no-op
+	 * and does not re-notify, so a listener that missed one must reconcile from
+	 * the store.
+	 */
+	onMappingsCommitted(listener: ((pairs: LIDMapping[]) => void) | undefined): void {
+		this.committedListener = listener
+	}
+
+	private notifyMappingsCommitted(pairs: LIDMapping[]): void {
+		if (!pairs.length || !this.committedListener) return
+		try {
+			this.committedListener(pairs)
+		} catch (error) {
+			this.logger.warn({ error, count: pairs.length }, 'LID mapping commit listener failed')
+		}
 	}
 
 	/**
@@ -686,14 +814,14 @@ export class LIDMappingStore {
 			if (!decoded) return null
 
 			const pnUser = decoded.user
-			let lidUser = this.mappingCache.get(`pn:${pnUser}`)
+			let lidUser = this.cachedValue(`pn:${pnUser}`)
 			if (!lidUser) {
+				const generation = this.cacheGeneration
 				const stored = await this.keys.get('lid-mapping', [pnUser])
 				const storedLidUser = stored[pnUser]
 				if (typeof storedLidUser === 'string' && storedLidUser) {
 					lidUser = storedLidUser
-					this.mappingCache.set(`pn:${pnUser}`, lidUser)
-					this.mappingCache.set(`lid:${lidUser}`, pnUser)
+					this.cacheStoredValue(`pn:${pnUser}`, lidUser, generation)
 				}
 			}
 
@@ -715,14 +843,14 @@ export class LIDMappingStore {
 			if (!decoded) return null
 
 			const lidUser = decoded.user
-			let pnUser = this.mappingCache.get(`lid:${lidUser}`)
+			let pnUser = this.cachedValue(`lid:${lidUser}`)
 			if (!pnUser) {
+				const generation = this.cacheGeneration
 				const stored = await this.keys.get('lid-mapping', [`${lidUser}_reverse`])
 				const storedPnUser = stored[`${lidUser}_reverse`]
 				if (typeof storedPnUser === 'string' && storedPnUser) {
 					pnUser = storedPnUser
-					this.mappingCache.set(`lid:${lidUser}`, pnUser)
-					this.mappingCache.set(`pn:${pnUser}`, lidUser)
+					this.cacheStoredValue(`lid:${lidUser}`, pnUser, generation)
 				}
 			}
 
@@ -760,7 +888,7 @@ export class LIDMappingStore {
 				if (!decoded) continue
 
 				const pnUser = decoded.user
-				const cachedLidUser = this.mappingCache.get(`pn:${pnUser}`)
+				const cachedLidUser = this.cachedValue(`pn:${pnUser}`)
 
 				if (cachedLidUser) {
 					this.stats.cacheHits++
@@ -794,17 +922,20 @@ export class LIDMappingStore {
 			if (pendingByPnUser.size > 0) {
 				const pnUsers = [...pendingByPnUser.keys()]
 				const dbFailedPnUsers = new Set<string>()
+				// What this lookup read, independent of whether it may be cached.
+				const readLidUsers = new Map<string, string>()
 
 				for (const batch of this.chunkArray(pnUsers, this.config.batchSize)) {
 					try {
+						const generation = this.cacheGeneration
 						const stored = await this.retryOperation(() => this.keys.get('lid-mapping', batch), 'get-lid-for-pn')
 
 						for (const pnUser of batch) {
 							const lidUser = stored[pnUser]
 							if (lidUser) {
 								this.stats.dbHits++
-								this.mappingCache.set(`pn:${pnUser}`, lidUser)
-								this.mappingCache.set(`lid:${lidUser}`, pnUser)
+								readLidUsers.set(pnUser, lidUser)
+								this.cacheStoredValue(`pn:${pnUser}`, lidUser, generation)
 							} else {
 								this.stats.dbMisses++
 							}
@@ -817,7 +948,7 @@ export class LIDMappingStore {
 				}
 
 				for (const [pnUser, items] of pendingByPnUser.entries()) {
-					const lidUser = this.mappingCache.get(`pn:${pnUser}`)
+					const lidUser = readLidUsers.get(pnUser) ?? this.cachedValue(`pn:${pnUser}`)
 					for (const { pn, decoded } of items) {
 						if (lidUser && decoded) {
 							const lidUserString = lidUser.toString()
@@ -949,7 +1080,7 @@ export class LIDMappingStore {
 				if (!decoded) continue
 
 				const lidUser = decoded.user
-				const cachedPnUser = this.mappingCache.get(`lid:${lidUser}`)
+				const cachedPnUser = this.cachedValue(`lid:${lidUser}`)
 
 				if (cachedPnUser && typeof cachedPnUser === 'string') {
 					this.stats.cacheHits++
@@ -966,9 +1097,12 @@ export class LIDMappingStore {
 			if (pendingByLidUser.size > 0) {
 				const reverseKeys = [...pendingByLidUser.keys()].map(lidUser => `${lidUser}_reverse`)
 				const dbFailedReverseKeys = new Set<string>()
+				// What this lookup read, independent of whether it may be cached.
+				const readPnUsers = new Map<string, string>()
 
 				for (const batch of this.chunkArray(reverseKeys, this.config.batchSize)) {
 					try {
+						const generation = this.cacheGeneration
 						const stored = await this.retryOperation(() => this.keys.get('lid-mapping', batch), 'get-pn-for-lid')
 
 						for (const reverseKey of batch) {
@@ -976,8 +1110,8 @@ export class LIDMappingStore {
 							const pnUser = stored[reverseKey]
 							if (pnUser && typeof pnUser === 'string') {
 								this.stats.dbHits++
-								this.mappingCache.set(`lid:${lidUser}`, pnUser)
-								this.mappingCache.set(`pn:${pnUser}`, lidUser)
+								readPnUsers.set(lidUser, pnUser)
+								this.cacheStoredValue(`lid:${lidUser}`, pnUser, generation)
 							} else {
 								this.stats.dbMisses++
 							}
@@ -990,7 +1124,7 @@ export class LIDMappingStore {
 				}
 
 				for (const [lidUser, items] of pendingByLidUser.entries()) {
-					const pnUser = this.mappingCache.get(`lid:${lidUser}`)
+					const pnUser = readPnUsers.get(lidUser) ?? this.cachedValue(`lid:${lidUser}`)
 					for (const { lid, decoded } of items) {
 						if (pnUser && typeof pnUser === 'string') {
 							addResolvedPair(lid, decoded, pnUser)
@@ -1070,6 +1204,7 @@ export class LIDMappingStore {
 			const lidUser = this.mappingCache.get(`pn:${pnUser}`)
 
 			// Remove from cache only - persistent storage maintains history
+			this.cacheGeneration++
 			this.mappingCache.delete(`pn:${pnUser}`)
 			if (lidUser) {
 				this.mappingCache.delete(`lid:${lidUser}`)
@@ -1180,6 +1315,7 @@ export class LIDMappingStore {
 	}
 
 	private clearResources(): void {
+		this.cacheGeneration++
 		this.mappingCache.clear()
 		this.inflightLIDLookups.clear()
 		this.inflightPNLookups.clear()
@@ -1552,8 +1688,15 @@ export class LIDMappingStore {
 	 * @returns Promise that resolves to the result
 	 */
 	private async coalesceRequest<T>(key: string, map: Map<string, Promise<T>>, fetchFn: () => Promise<T>): Promise<T> {
-		// Check if request is already in-flight
-		const existing = map.get(key)
+		// A speculative transaction reads its own revocable writes: its lookup is
+		// neither shared with other callers nor joined to theirs (which could miss
+		// its writes).
+		if (this.isSpeculative()) return fetchFn()
+
+		// Shared only within one cache revision: a call made after a newer pair was
+		// cached must not join a lookup that read the store before it.
+		const versionedKey = `${this.cacheGeneration}:${key}`
+		const existing = map.get(versionedKey)
 		if (existing) {
 			// Return cached Promise - safe because:
 			// 1. Caller already checked destroyed (via checkDestroyed() in parent operation)
@@ -1564,14 +1707,14 @@ export class LIDMappingStore {
 
 		// Create new request
 		const promise = fetchFn()
-		map.set(key, promise)
+		map.set(versionedKey, promise)
 
 		try {
 			const result = await promise
 			return result
 		} finally {
 			// Always cleanup from Map after completion (success or failure)
-			map.delete(key)
+			map.delete(versionedKey)
 		}
 	}
 

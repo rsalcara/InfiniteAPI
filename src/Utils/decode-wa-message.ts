@@ -376,25 +376,51 @@ type MessageType =
 	| 'other_status'
 	| 'newsletter'
 
+/** `<meta sender_account_kind="guest">` — see the guest note in extractAddressingContext. */
+// W4B LidMessageStanzaParser (X/C220369mv.java:10-39) reads every PN/LID hint as
+// a TYPED jid (`A0A(C05760Ci.class, …)` = PhoneUserJid, `C22730ts` = LidUserJid),
+// so a hint of the wrong kind is null, never a pair. It also discards `sender_pn`
+// when `"guest".equalsIgnoreCase(<meta sender_account_kind>)` (:26): a guest
+// sender's number is not exposed and must not become a LID↔PN pair.
+const isGuestSender = (stanza: BinaryNode): boolean => {
+	const kind = getBinaryNodeChild(stanza, 'meta')?.attrs?.sender_account_kind
+	return typeof kind === 'string' && kind.toLowerCase() === 'guest'
+}
+
+const pnHint = (stanza: BinaryNode, attr: string): string | undefined => {
+	const value = stanza.attrs[attr]
+	return value && (isPnUser(value) || isHostedPnUser(value)) ? value : undefined
+}
+
+const lidHint = (stanza: BinaryNode, attr: string): string | undefined => {
+	const value = stanza.attrs[attr]
+	return value && (isLidUser(value) || isHostedLidUser(value)) ? value : undefined
+}
+
 export const extractAddressingContext = (stanza: BinaryNode) => {
 	let senderAlt: string | undefined
 	let recipientAlt: string | undefined
 
 	const sender = stanza.attrs.participant || stanza.attrs.from
-	const addressingMode = stanza.attrs.addressing_mode || (sender?.endsWith('lid') ? 'lid' : 'pn')
+	// W4B: the mode is "pn" only when the attribute equalsIgnoreCase "pn", any
+	// other value is "lid" (C220369mv.java:17-24). Absent, infer from the sender.
+	const rawMode = stanza.attrs.addressing_mode?.toLowerCase()
+	const addressingMode = rawMode ? (rawMode === 'pn' ? 'pn' : 'lid') : sender?.endsWith('lid') ? 'lid' : 'pn'
 
 	if (addressingMode === 'lid') {
 		// Message is LID-addressed: sender is LID, extract corresponding PN
-		// without device data
-		senderAlt = stanza.attrs.participant_pn || stanza.attrs.sender_pn || stanza.attrs.peer_recipient_pn
-		recipientAlt = stanza.attrs.recipient_pn
+		// without device data.
+		const senderPn = isGuestSender(stanza) ? undefined : pnHint(stanza, 'sender_pn')
+		senderAlt = pnHint(stanza, 'participant_pn') || senderPn || pnHint(stanza, 'peer_recipient_pn')
+		recipientAlt = pnHint(stanza, 'recipient_pn')
 		// with device data
 		//if (sender && senderAlt) senderAlt = transferDevice(sender, senderAlt)
 	} else {
 		// Message is PN-addressed: sender is PN, extract corresponding LID
 		// without device data
-		senderAlt = stanza.attrs.participant_lid || stanza.attrs.sender_lid || stanza.attrs.peer_recipient_lid
-		recipientAlt = stanza.attrs.recipient_lid
+		senderAlt =
+			lidHint(stanza, 'participant_lid') || lidHint(stanza, 'sender_lid') || lidHint(stanza, 'peer_recipient_lid')
+		recipientAlt = lidHint(stanza, 'recipient_lid')
 
 		//with device data
 		//if (sender && senderAlt) senderAlt = transferDevice(sender, senderAlt)

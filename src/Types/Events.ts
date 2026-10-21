@@ -100,6 +100,13 @@ export type BaileysEventMap = {
 	/** update the given chats */
 	'chats.update': ChatUpdate[]
 	'lid-mapping.update': LIDMapping[]
+	/**
+	 * LID↔PN pairs that were just made durable in the mapping store (new or
+	 * changed only), whatever the source. Output-only: unlike `lid-mapping.update`,
+	 * the socket never consumes it, so listeners can persist it without feedback.
+	 * It is an in-memory signal, not a journal: nothing replays a missed event.
+	 */
+	'lid-mapping.committed': LIDMapping[]
 	/** delete chats with given ID */
 	'chats.delete': string[]
 	/** presence of contact in a chat updated */

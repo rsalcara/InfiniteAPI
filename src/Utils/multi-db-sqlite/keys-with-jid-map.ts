@@ -42,6 +42,11 @@ export function wrapKeysWithJidMap(
 		prekeyUploads: inner.prekeyUploads,
 		isInTransaction: () => inner.isInTransaction(),
 		transaction: (exec, key) => inner.transaction(exec, key),
+		afterCommit: inner.afterCommit ? work => inner.afterCommit!(work) : undefined,
+		// `set` below writes jid_map to msgstore.db immediately, outside the
+		// axolotl.db transaction accumulator, so a lid-mapping write is durable
+		// when `set` returns — even if the surrounding transaction later aborts.
+		immediateLidMappingWrites: true,
 		transactWith: inner.transactWith ? (scope, work) => inner.transactWith!(scope, work) : undefined,
 		destroy: inner.destroy ? () => inner.destroy!() : undefined,
 		clear: inner.clear ? () => inner.clear!() : undefined,

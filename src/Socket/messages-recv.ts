@@ -4654,20 +4654,24 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 							}
 						}
 
-						// W4B writes the message to msgstore, then confirms delivery. With
-						// receiptAfterPersist on (default) defer the receipt until after upsertMessage()
-						// has persisted; otherwise keep the legacy confirm-then-persist order.
-						// Only normal inbound delivered receipts are deferred; self-sync ('sender')
-						// and peer ('peer_msg') keep the legacy confirm-then-persist order so the
-						// self-sync fallback-ACK semantics (total transport failure => NACK, no
-						// surfaced echo) are preserved.
-						if (config.receiptAfterPersist !== false && type !== 'sender' && type !== 'peer_msg') {
+						// W4B 2.26.27.83 confirms only after the message is processed: the delivery
+						// receipt — including type="sender" for our own other device — leaves once
+						// the msgstore transaction commits (C16500j6.A0H :1251-1445 → A0t.A0K
+						// :5764-5766), and peer_msg once PeerMessageHandler returns
+						// (C34241aR.java:2264-2266). So every receipt (and the self-sync fallback
+						// ACK inside it) is deferred until after upsertMessage(); a confirmation
+						// that is then lost leaves the stanza eligible for redelivery, which the
+						// app answers by re-sending the receipt for the duplicate (C16500j6
+						// :1494-1529 → C16950jt.A0O). receiptAfterPersist=false restores the
+						// legacy confirm-then-persist order.
+						if (config.receiptAfterPersist !== false) {
 							deferredDeliveryReceipt = sendDeliveryReceipt
 						} else {
 							await sendDeliveryReceipt()
 						}
 					} else {
-						if (!(acked = await sendMessageAck(node))) return
+						// Newsletters carry no receipt: the transport ACK at the end of this
+						// handler confirms them, after upsertMessage() like every other class.
 						logger.debug({ key: msg.key }, 'processed newsletter message without receipts')
 					}
 				}
@@ -4675,13 +4679,6 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				// JID normalization moved BEFORE mutex acquisition (line 1273) to prevent race conditions
 				// cleanMessage still runs inside mutex to ensure atomic message processing
 				cleanMessage(msg, authState.creds.me!.id, authState.creds.me!.lid!)
-
-				// WhatsApp requires a transport-level success ACK for every decrypted message.
-				// A delivery receipt only tells the sender that the app displayed/processed the
-				// message; it does not clear the server's message queue. Without this ACK the
-				// server keeps re-delivering the stanza and eventually closes the stream with
-				// `ack-based error` (observed after roughly 50 minutes in production).
-				if (!acked && !(acked = await sendMessageAck(node))) return
 
 				await upsertMessage(msg, node.attrs.offline ? 'append' : 'notify')
 
@@ -4692,6 +4689,26 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					await deferredDeliveryReceipt()
 					deferredDeliveryReceipt = undefined
 				}
+
+				// Transport success ACK (#50), sent only AFTER upsertMessage and the deferred
+				// receipt, so an exception from upsertMessage or the receipt still reaches the
+				// catch below as "nothing acked" and is NACKed. Sending it first (as #50 did)
+				// confirmed messages whose processing then failed.
+				//
+				// What this does NOT prove: that the message is durably stored. The msgstore
+				// mirror inside processMessage is best-effort (a recordMessage error is logged
+				// as "message mirror fallback", not raised), and the consumer persists
+				// messages.upsert asynchronously. Durable admission before confirming is the
+				// inbox/checkpoint work, tracked separately.
+				//
+				// W4B 2.26.27.83, for reference: a stored message is confirmed by the
+				// <receipt> sent after the msgstore commit (C16500j6.A0H :1251-1445 →
+				// A0t.A0K :5764); its only success <ack class=message> before processing is
+				// the StanzaQueue pre-ack, sent after the raw stanza is written to the queue's
+				// own disk store (A7G, C1QY). The app does not send this extra ACK in its
+				// normal mode; whether its absence caused the production `ack-based error` is
+				// still unconfirmed.
+				if (!acked && !(acked = await sendMessageAck(node))) return
 
 				if (msg.key.fromMe && msg.key.id && node.attrs.peer_recipient_pn) {
 					logger.info(

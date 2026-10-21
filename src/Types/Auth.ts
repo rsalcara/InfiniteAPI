@@ -333,6 +333,13 @@ export type SignalKeyStoreWithTransaction = SignalKeyStore & {
 	 */
 	afterCommit?: (work: () => Awaitable<void>) => void
 	/**
+	 * True when `set({ 'lid-mapping': … })` writes its own durable table at call
+	 * time instead of joining the surrounding transaction (the multi-db-sqlite
+	 * jid_map wrapper writes msgstore.db directly). Mapping observers must then
+	 * follow that physical write, not the commit of an unrelated transaction.
+	 */
+	immediateLidMappingWrites?: boolean
+	/**
 	 * @deprecated Use {@link SignalKeyStoreWithRecordTransaction.transactWith}
 	 * (available on stores built via Baileys' `addTransactionCapability`),
 	 * which acquires record-identifier-keyed locks rather than a single

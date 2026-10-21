@@ -522,6 +522,97 @@ export const applyProcessedHistorySync = async (
 	}
 
 	assertHistoryApplyActive(signal)
+	// Runs after the msgstore mirror so the local store keeps the wire keys.
+	if (data.messages?.length) {
+		await normalizeHistoryMessageJids(data.messages, signalRepository, logger, signal)
+	}
+
+	await fillHistoryIdentityAliases(data, signalRepository, logger)
+	assertHistoryApplyActive(signal)
+}
+
+/**
+ * Gives the chunk's chats and contacts the PN of a LID-only identity, from the
+ * pairs committed above, WITHOUT changing their `id` (the wire identity):
+ * `Conversation.pnJid`/`lidJid` and `Contact.phoneNumber` are the proto's own
+ * alias fields. A LID with no known pair is left untouched.
+ */
+export const fillHistoryIdentityAliases = async (
+	data: ProcessedHistorySync,
+	signalRepository: SignalRepositoryWithLIDStore,
+	logger?: ILogger
+): Promise<void> => {
+	const resolve = async (jid: string | null | undefined) => {
+		if (!jid || !isAnyLidUser(jid)) return undefined
+		try {
+			const pn = await signalRepository.lidMapping.getPNForLID(jid)
+			return pn ? jidNormalizedUser(pn) || undefined : undefined
+		} catch (error) {
+			logger?.debug({ error, jid }, 'history alias lookup failed; leaving the LID')
+			return undefined
+		}
+	}
+
+	for (const chat of data.chats ?? []) {
+		const chatId = chat.id ?? undefined
+		if (chat.pnJid || !chatId || !isAnyLidUser(chatId)) continue
+		const pn = await resolve(chatId)
+		if (pn) {
+			chat.pnJid = pn
+			chat.lidJid ??= jidNormalizedUser(chatId)
+		}
+	}
+
+	for (const contact of data.contacts ?? []) {
+		if (contact.phoneNumber) continue
+		const pn = await resolve(contact.lid ?? contact.id)
+		if (pn) contact.phoneNumber = pn
+	}
+}
+
+/**
+ * History adapter: rewrites LID-addressed history keys to PN and keeps the LID
+ * in the matching *Alt field (one chat, both identities, like W4B's
+ * chat.jid_row_id (PN) + account_jid_row_id (LID)). W4B applies
+ * `phoneNumberToLidMappings` before importing a chunk's messages
+ * (X/C209309Mn.java:317 → C17810lJ.A0C), so the chunk's own pairs are already
+ * committed when this runs. An unresolved LID is kept.
+ *
+ * The LIVE path does not share this alias contract: normalizeMessageJids may
+ * leave remoteJid/remoteJidAlt both PN, and several readers (getKeyAuthor,
+ * pdo-recovery) take the alt first, so changing it is a separate, versioned
+ * decision. Live pairs reach consumers through `lid-mapping.committed`.
+ */
+export const normalizeHistoryMessageJids = async (
+	messages: WAMessage[],
+	signalRepository: SignalRepositoryWithLIDStore,
+	logger?: ILogger,
+	signal?: AbortSignal
+): Promise<void> => {
+	const lidOf = (...jids: Array<string | null | undefined>) => jids.find(jid => !!jid && isAnyLidUser(jid)) || undefined
+	for (let index = 0; index < messages.length; index++) {
+		const key = messages[index]!.key
+		// Capture the LID from either orientation BEFORE normalizing: a key that is
+		// LID + PN alt would otherwise end PN/PN, and a replay of an already
+		// normalized group key (participantAlt = LID) would resolve that alt to PN
+		// too. Restoring it afterwards makes normalize(normalize(x)) = normalize(x).
+		const lidRemoteJid = lidOf(key.remoteJid, key.remoteJidAlt)
+		const lidParticipant = lidOf(key.participant, key.participantAlt)
+		try {
+			await normalizeMessageJids(messages[index]!, signalRepository, logger)
+		} catch (error) {
+			logger?.warn({ error, id: key.id }, 'history message JID normalization failed; keeping wire key')
+			continue
+		}
+
+		if (lidRemoteJid && key.remoteJid && isAnyPnUser(key.remoteJid)) key.remoteJidAlt = lidRemoteJid
+		if (lidParticipant && key.participant && isAnyPnUser(key.participant)) key.participantAlt = lidParticipant
+		// Large bootstrap chunks: keep the socket decoding frames between lookups.
+		if (index % 250 === 249) {
+			assertHistoryApplyActive(signal)
+			await new Promise<void>(resolve => setImmediate(resolve))
+		}
+	}
 }
 
 /** Emits unchanged consumer events after local apply; a failed checkpoint is replayed at least once. */
