@@ -63,6 +63,7 @@ export {
 } from './history-sync-companion-backend'
 export { SignalTypedSourceStore, type TypedSignalType } from './signal-typed-source'
 export {
+	endLocationSharesOnMessageDelete,
 	LOCATION_OPEN_ENDED_EXPIRES_MS,
 	LocationBackend,
 	type LocationCacheRow,
@@ -92,13 +93,18 @@ export {
 	mapWebMessageStatusToAndroid,
 	mapContentTypeToMessageType,
 	mapMessageToAndroidType,
+	MessageKeptDeletedError,
 	MessageStoreBackend,
 	shouldAdvanceAndroidMessageStatus,
 	type ChatRowResolver,
+	type DeletedMessageKey,
 	type JidResolver,
+	type MessageKeptDeletedReason,
 	type MessageRow,
 	type RecordMessageInput,
-	type RecordRevokeInput
+	type RecordRevokeInput,
+	type RecordRevokeResult,
+	type RevokedTarget
 } from './message-store-backend'
 export {
 	RECEIPT_ORPHAN_REPLAY_LIMIT,

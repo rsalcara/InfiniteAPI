@@ -131,8 +131,53 @@ INFINITEAPI_SQLITE_DRIVER=node             # usa node:sqlite direto
 
 Valor inválido gera `TypeError`, nunca um fallback silencioso.
 
-Os dois backends aplicam `journal_size_limit = 67108864` (64 MiB) e executam
-`PRAGMA optimize` ao fechar, com qualquer um dos drivers.
+Os dois backends aplicam `journal_size_limit = 67108864` (64 MiB), com
+qualquer um dos drivers. A conexão de auth (`axolotl.db` no multi-db, o
+arquivo único no single-db) abre em `synchronous = NORMAL`. Todo commit
+atômico do journal de entrada roda em `synchronous = FULL`: o adapter eleva a
+conexão antes do `BEGIN IMMEDIATE` de cada tentativa, e ela fica em FULL até
+fechar. Na mesma checagem, antes de elevar o nível, ele lê o `journal_mode` e
+recusa o commit sem gravar se o modo não tiver recuperação de crash: só WAL,
+DELETE, TRUNCATE ou PERSIST valem num banco em arquivo; MEMORY vale só num banco
+sem arquivo (em memória ou temporário), que não sobrevive ao processo; OFF nunca.
+O adapter não muda o modo: um `extraPragmas` que ponha o arquivo em MEMORY faz
+todo commit atômico falhar, e os dois adapters registram um `warn` ao abrir
+nesse caso. Enquanto nenhum commit atômico roda nela (modos
+`ordered` e `false` do journal), ela fica no nível de abertura: NORMAL, ou o de `extraPragmas`. Num handle aberto pelo próprio backend, as
+estatísticas do planner (`sqlite_stat1`) são mantidas por
+`multi-db-sqlite/planner-statistics.ts`:
+
+- **Ao abrir:** as estatísticas gravadas (por um fechamento anterior ou por
+  outro build) são limitadas. A média de linhas por prefixo de índice é
+  mantida. Uma contagem abaixo da estimativa do SQLite sem estatística sobe
+  para essa estimativa: 1.048.576 linhas para tabela e índice não parcial,
+  524.288 para índice parcial (metade da tabela, o que o próprio SQLite
+  assume para índice parcial sem estatística). A contagem medida fica na
+  entrada como argumento final
+  `measured=N`, que o planner ignora. As amostras `sqlite_stat4` são apagadas.
+  Se algo mudou, a própria conexão já planeja com o valor novo: ela relê o
+  schema e as estatísticas (`PRAGMA writable_schema = RESET`).
+- **Ao fechar:** numa única transação, as contagens medidas voltam para o
+  início da entrada. Em seguida roda `PRAGMA optimize`, como num build que não
+  limita nada: ele analisa uma tabela que tem índice sem estatística e, entre
+  as tabelas que as consultas da sessão planejaram com estatística, só aquelas
+  cujo tamanho mudou dez vezes desde a medição. Por fim, as contagens são
+  limitadas de novo. Essa manutenção nunca espera outra conexão: o
+  `busy_timeout` fica em 0 desde antes do `BEGIN IMMEDIATE` até o fim da
+  transação (COMMIT ou ROLLBACK) e só então é restaurado. Qualquer
+  SQLITE_BUSY nesse intervalo pula a manutenção na hora: o `BEGIN IMMEDIATE`
+  falha enquanto outra conexão tem o lock de escrita, e, nos modos de rollback
+  journal (DELETE, TRUNCATE, PERSIST), o COMMIT também falha enquanto outra
+  conexão tem uma transação de leitura aberta no arquivo. A transação é
+  desfeita (nada é gravado) e o `close()` síncrono segue, em vez de travar por
+  até 5 s por arquivo. As estatísticas ficam como a última manutenção deixou e
+  o próximo fechamento tenta de novo.
+
+Assim, uma tabela pequena no fechamento não é planejada como pequena na
+sessão seguinte, quando já cresceu, e o fechamento não reanalisa a cada vez
+uma tabela de tamanho estável. Com um handle injetado (`database:` do
+`useSqliteAuthState`), as estatísticas são do chamador: o backend não as
+reescreve ao abrir e não roda `PRAGMA optimize` ao fechar.
 
 ---
 

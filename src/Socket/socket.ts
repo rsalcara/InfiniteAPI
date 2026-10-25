@@ -159,6 +159,35 @@ import {
  */
 
 export const makeSocket = (config: SocketConfig) => {
+	// Reject incompatible persistence before constructing transport/event timers.
+	const recoveryLimit = config.inboundDecryptJournalRecoveryLimit ?? 256
+	if (!Number.isInteger(recoveryLimit) || recoveryLimit < 0 || recoveryLimit > 4096) {
+		throw new Error('inboundDecryptJournalRecoveryLimit must be an integer from 0 to 4096')
+	}
+
+	const inboundPersistence = config.auth.keys.inboundDecryptPersistence
+	if (config.inboundDecryptJournalMode === 'atomic') {
+		if (
+			!inboundPersistence ||
+			config.inboundDecryptJournal === false ||
+			(config.inboundDecryptJournal && config.inboundDecryptJournal !== inboundPersistence.journal)
+		) {
+			throw new Error('atomic inbound journal requires the journal owned by this auth key adapter')
+		}
+	}
+
+	// The atomic journal, explicit or the default (messages-recv selects it when the journal in use
+	// is this adapter's own), cannot commit on a connection whose journal mode has no crash
+	// recovery: every encrypted stanza would be NACKed. Throw InboundDecryptDurabilityError now
+	// instead; a mode changed later on a shared handle is still refused by each commit.
+	if (
+		inboundPersistence &&
+		config.inboundDecryptJournalMode !== 'ordered' &&
+		(config.inboundDecryptJournal ?? inboundPersistence.journal) === inboundPersistence.journal
+	) {
+		inboundPersistence.assertCrashRecoverable?.()
+	}
+
 	const logContext = {
 		...(config.instanceId?.trim() ? { instanceId: config.instanceId.trim() } : {}),
 		...(config.organizationId?.trim() ? { organizationId: config.organizationId.trim() } : {})

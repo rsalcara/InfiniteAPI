@@ -40,6 +40,9 @@ export function wrapKeysWithJidMap(
 	return {
 		trustedContactTokens: inner.trustedContactTokens,
 		prekeyUploads: inner.prekeyUploads,
+		inboundDecryptPersistence: inner.inboundDecryptPersistence,
+		stageInboundDecrypt: inner.stageInboundDecrypt ? entry => inner.stageInboundDecrypt!(entry) : undefined,
+		runOutsideTransaction: inner.runOutsideTransaction ? work => inner.runOutsideTransaction!(work) : undefined,
 		isInTransaction: () => inner.isInTransaction(),
 		transaction: (exec, key) => inner.transaction(exec, key),
 		afterCommit: inner.afterCommit ? work => inner.afterCommit!(work) : undefined,

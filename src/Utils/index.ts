@@ -23,7 +23,15 @@ export * from './lt-hash'
 export { wasmBridgeReady } from './wasm-bridge'
 export * from './auth-utils'
 export * from './use-multi-file-auth-state'
-export * from './use-sqlite-auth-state'
+// Named, not `export *`: the module also exports `@internal` helpers that the
+// multi-db adapter shares (assertTopLevelSqliteCommit, ensureAtomicCommitDurability,
+// assertCrashRecoverableJournalMode, unrecoverableJournalMode).
+export {
+	InboundDecryptOuterTransactionError,
+	type SqliteAuthStateOptions,
+	sqliteDatabaseFile,
+	useSqliteAuthState
+} from './use-sqlite-auth-state'
 export * from './migrate-auth-state'
 export * from './multi-db-sqlite'
 export * from './link-preview'
@@ -43,6 +51,7 @@ export * from './phone-validation'
 export * from './phone-metadata-provider'
 export * from './message-delivery-state'
 export * from './message-ack-error'
+export { calculateNativeGroupAckRecipientCount } from './native-group-recipient-count'
 export * from './message-sender-source'
 export * from './presence-update'
 export { isExpectedSocketTeardownError } from './socket-teardown'

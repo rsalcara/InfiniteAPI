@@ -1145,6 +1145,17 @@ export const processSyncAction = (
 		}): void
 		removeStarred(plaintextHash: string): boolean
 		removeRecentByTs(lastStickerSentTs: number): boolean
+	},
+	messageRangeBackend?: {
+		/** Applies the range at once, or keeps it durably deferred (never dropped), see MessageStoreBackend. */
+		applySyncdRangeDelete(event: SyncdMessageRangeDelete): unknown
+		setStarred(chatJid: string, fromMe: boolean, keyId: string, starred: boolean, mutationTimestampMs?: number): unknown
+		applyDeleteMessageForMe?(
+			chatJid: string,
+			fromMe: boolean,
+			keyId: string,
+			options?: { mutationTimestampMs?: number }
+		): unknown
 	}
 ) => {
 	const isInitialSync = !!initialSyncOpts
@@ -1178,18 +1189,34 @@ export const processSyncAction = (
 		}
 
 		const { range } = parsed
-		ev.emit('messages.range-delete', [
-			{
-				action: rangeAction,
-				jid: id,
-				range,
-				watermarkTimestamp: Math.max(range.lastMessageTimestamp ?? 0, range.lastSystemMessageTimestamp ?? 0),
-				deleteStarred: rangeAction === 'deleteChat' ? true : syncAction.index[2] === '1',
-				deleteMedia: (rangeAction === 'deleteChat' ? syncAction.index[2] : syncAction.index[3]) === '1',
-				...(action?.timestamp != null ? { mutationTimestamp: toNumber(action.timestamp) } : {}),
-				isInitialSync
+		const event: SyncdMessageRangeDelete = {
+			action: rangeAction,
+			jid: id,
+			range,
+			watermarkTimestamp: Math.max(range.lastMessageTimestamp ?? 0, range.lastSystemMessageTimestamp ?? 0),
+			deleteStarred: rangeAction === 'deleteChat' ? true : syncAction.index[2] === '1',
+			deleteMedia: (rangeAction === 'deleteChat' ? syncAction.index[2] : syncAction.index[3]) === '1',
+			...(action?.timestamp != null ? { mutationTimestamp: toNumber(action.timestamp) } : {}),
+			isInitialSync
+		}
+		// Preserve the legacy public events; strict native validation gates only persistence.
+		const expectedLength = rangeAction === 'clearChat' ? 4 : 3
+		if (
+			messageRangeBackend &&
+			syncAction.index.length === expectedLength &&
+			type === rangeAction &&
+			syncAction.index.slice(2).every(flag => flag === '0' || flag === '1') &&
+			action?.timestamp != null &&
+			syncAction.operation !== proto.SyncdMutation.SyncdOperation.REMOVE
+		) {
+			try {
+				messageRangeBackend.applySyncdRangeDelete(event)
+			} catch (err) {
+				logger?.warn({ err, jid: id }, 'failed to mirror sync message range deletion')
 			}
-		])
+		}
+
+		ev.emit('messages.range-delete', [event])
 	}
 
 	if (action?.muteAction) {
@@ -1253,6 +1280,28 @@ export const processSyncAction = (
 			}
 		])
 	} else if (action?.deleteMessageForMeAction || type === 'deleteMessageForMe') {
+		// Optional msgstore persistence of a well-formed SET
+		// [deleteMessageForMe, chat, id, fromMe, participant] with its action value;
+		// the public event below keeps its legacy payload either way.
+		if (
+			messageRangeBackend?.applyDeleteMessageForMe &&
+			type === 'deleteMessageForMe' &&
+			syncAction.index.length === 5 &&
+			isSyncdRangeChatJid(id) &&
+			msgId &&
+			(fromMe === '0' || fromMe === '1') &&
+			action?.deleteMessageForMeAction &&
+			syncAction.operation !== proto.SyncdMutation.SyncdOperation.REMOVE
+		) {
+			try {
+				messageRangeBackend.applyDeleteMessageForMe(id, fromMe === '1', msgId, {
+					...(action.timestamp != null ? { mutationTimestampMs: toNumber(action.timestamp) } : {})
+				})
+			} catch (err) {
+				logger?.warn({ err, jid: id }, 'failed to mirror message delete-for-me')
+			}
+		}
+
 		ev.emit('messages.delete', {
 			keys: [
 				{
@@ -1299,6 +1348,34 @@ export const processSyncAction = (
 		let starred = action?.starAction?.starred
 		if (typeof starred !== 'boolean') {
 			starred = syncAction.index[syncAction.index.length - 1] === '1'
+		}
+
+		// Persist only a well-formed SET star fact ([star, chat, id, fromMe, participant]
+		// with an explicit StarAction value). The legacy index fallback above reads
+		// the participant slot, and a REMOVE carries no new star state, so neither may
+		// overwrite a durable fact; the public event below is unchanged either way.
+		const explicitStarred = action?.starAction?.starred
+		if (
+			messageRangeBackend &&
+			type === 'star' &&
+			syncAction.index.length === 5 &&
+			id &&
+			msgId &&
+			(fromMe === '0' || fromMe === '1') &&
+			typeof explicitStarred === 'boolean' &&
+			syncAction.operation !== proto.SyncdMutation.SyncdOperation.REMOVE
+		) {
+			try {
+				messageRangeBackend.setStarred(
+					id,
+					fromMe === '1',
+					msgId,
+					explicitStarred,
+					action?.timestamp != null ? toNumber(action.timestamp) : undefined
+				)
+			} catch (err) {
+				logger?.warn({ err, jid: id }, 'failed to mirror message starred state')
+			}
 		}
 
 		ev.emit('messages.update', [

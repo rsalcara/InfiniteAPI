@@ -532,8 +532,18 @@ describe('AppStateSyncKeyLifecycle — official types 38/39 recovery', () => {
 		await lifecycle.runRecovery()
 		expect(sendPeerMessage).toHaveBeenCalledTimes(1)
 
+		// Await the recovery pass the request schedules instead of a fixed 50 ms, which a loaded host
+		// can outlast while the file store is still persisting the second row.
+		const runRecovery = lifecycle.runRecovery.bind(lifecycle)
+		const scheduledPass = new Promise<void>((resolve, reject) => {
+			jest.spyOn(lifecycle, 'runRecovery').mockImplementationOnce(() => {
+				const pass = runRecovery()
+				pass.then(resolve, reject)
+				return pass
+			})
+		})
 		await lifecycle.requestMissingKey('critical_block', secondId)
-		await flushTimers(50)
+		await scheduledPass
 
 		expect(sendPeerMessage).toHaveBeenCalledTimes(1)
 		expect(await store.listPeerMessages(39)).toHaveLength(2)

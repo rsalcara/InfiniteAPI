@@ -16,6 +16,7 @@ import type {
 	PlaceholderMessageData,
 	RequestJoinAction,
 	RequestJoinMethod,
+	RevokeAuthorization,
 	SignalKeyStoreWithTransaction,
 	SignalRepositoryWithLIDStore,
 	SocketConfig,
@@ -32,12 +33,15 @@ import {
 	isHostedPnUser,
 	isJidBroadcast,
 	isJidGroup,
+	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
 	jidDecode,
 	jidEncode,
 	jidNormalizedUser
 } from '../WABinary'
+import { endLocationSharesThroughQueue } from './multi-db-sqlite/location-backend'
+import { MessageKeptDeletedError } from './multi-db-sqlite/message-store-backend'
 import { deliverPeerNonce, parsePeerNonceFetchResult } from './canonical-credentials'
 import { CONTACT_MUTATION_COLLECTION } from './companion-contact-auto-healer'
 import {
@@ -63,6 +67,7 @@ import {
 } from './message-secret-envelope'
 import { classifyMessageWithoutAuthorDevice } from './message-sender-source'
 import {
+	ANDROID_MESSAGE_TYPE,
 	ANDROID_VIEW_ONCE_STATE,
 	type AppStateBackend,
 	type ContactRefreshBackend,
@@ -77,9 +82,12 @@ import {
 	PEER_MESSAGE_TYPE_APP_STATE_SYNC_KEY_SHARE,
 	type ReceiptBackend,
 	type RecordMessageInput,
+	type RecordRevokeInput,
+	type RecordRevokeResult,
 	type StatusBackend,
 	UI_ELEMENT_TYPE
 } from './multi-db-sqlite'
+import { isNativeBotUserJid } from './native-group-recipient-count'
 import { type OrphanEntry, OrphanQueue } from './orphan-queue'
 import { isSamePlaceholderRecovery } from './pdo-recovery'
 import { metrics, recordHistorySyncMessages } from './prometheus-metrics.js'
@@ -386,9 +394,12 @@ export const mirrorHistoryMessagesToStore = async (
 	logger?: ILogger,
 	batchController = new AdaptiveHistoryBatchController(HISTORY_MIRROR_BATCH_SIZE),
 	signal?: AbortSignal
-): Promise<{ stored: number; failed: number }> => {
+): Promise<{ stored: number; failed: number; keptDeleted: number }> => {
 	let stored = 0
 	let failed = 0
+	// Inputs the mirror deliberately keeps deleted (explicit delete tombstone or
+	// revoked row): neither stored nor failed, but counted so the skip is visible.
+	let keptDeleted = 0
 	const inputs: RecordMessageInput[] = []
 
 	for (const message of messages) {
@@ -405,6 +416,17 @@ export const mirrorHistoryMessagesToStore = async (
 				: jidNormalizedUser(message.key.participant || message.key.remoteJid || '')
 			const androidMessageType = mapMessageToAndroidType(message.message)
 			const isViewOnce = isUnavailableViewOnce || isAndroidViewOnceMessageType(androidMessageType)
+			// The app's history parser leaves an own message without a server clock
+			// (its range clock is then the timestamp), except a poll-add-option
+			// message at SERVER_ACK or later, which takes the primary's
+			// messageC2STimestamp (consumer 2.26.42.2 C30292Dad.java:84-106; the
+			// generic parse hook is empty, smali_classes8/X/EtA.2.smali:241-246).
+			const c2sMs =
+				message.key.fromMe &&
+				content?.pollAddOptionMessage &&
+				(message.status ?? proto.WebMessageInfo.Status.PENDING) >= proto.WebMessageInfo.Status.SERVER_ACK
+					? toNumber(message.messageC2STimestamp ?? 0) * 1000
+					: 0
 			inputs.push({
 				chatJid: jidNormalizedUser(getChatId(message.key)),
 				fromMe: !!message.key.fromMe,
@@ -417,6 +439,12 @@ export const mirrorHistoryMessagesToStore = async (
 						? null
 						: (mapWebMessageStatusToAndroid(message.status) ?? (message.key.fromMe ? 4 : 0)),
 				timestamp,
+				nativeTimestampMs: timestamp * 1000,
+				// The companion history counter, in the chunk's order (the app inserts
+				// a chunk's messages in their listed order, C32874EeZ.java:174-214).
+				nativeSortProducer: 'companion-history',
+				...(c2sMs > 0 ? { receiptServerTimestampMs: c2sMs } : {}),
+				...(message.starred !== null && message.starred !== undefined ? { starred: message.starred } : {}),
 				receivedTimestamp: timestamp > 0 ? timestamp * 1000 : null,
 				messageType: androidMessageType,
 				textData: content?.extendedTextMessage?.text ?? content?.conversation ?? null,
@@ -442,7 +470,9 @@ export const mirrorHistoryMessagesToStore = async (
 	const persistBatch = async (batch: readonly RecordMessageInput[]): Promise<void> => {
 		try {
 			const rowIds = messageStoreBackend.recordMessages(batch)
-			stored += rowIds.length
+			const recorded = rowIds.filter(rowId => rowId !== null).length
+			stored += recorded
+			keptDeleted += rowIds.length - recorded
 		} catch (err) {
 			// A batch is atomic. Split only the failed batch until the malformed
 			// row is isolated, preserving best-effort history import without
@@ -478,7 +508,7 @@ export const mirrorHistoryMessagesToStore = async (
 
 	assertHistoryApplyActive(signal)
 
-	return { stored, failed }
+	return { stored, failed, keptDeleted }
 }
 
 /** Applies one decoded chunk. The durable coordinator checkpoints only after this resolves. */
@@ -546,7 +576,7 @@ export const applyProcessedHistorySync = async (
 			signal
 		)
 		logger?.info(
-			{ input: data.messages.length, stored: result.stored, failed: result.failed },
+			{ input: data.messages.length, stored: result.stored, failed: result.failed, keptDeleted: result.keptDeleted },
 			'multi-db-sqlite: history messages mirrored'
 		)
 		if (strictPersistence && result.failed > 0) {
@@ -807,9 +837,20 @@ export const normalizeRevokeTargetKey = (
 		fromMe = !!protocolKey.fromMe
 		targetParticipant = participant
 	} else {
-		// M36 0D8.A0m (types 1/2) || A0i (type 5); broadcast lists (type 3) are not grouped.
+		// M36 0D8.A0m (types 1/2) || A0i (type 5), plus interop.g.us (type 28):
+		// the admin-revoke decoder accepts the three group kinds and builds the
+		// target with fromMe = isMe(wire participant) (consumer 2.26.42.2
+		// `C31315Ds6.java:40-47`, `C0DS.A0m` = types 1/2 or 28, `C0DS.java:418-425`),
+		// and the revoke store checks a sender revoke against the target's sender in
+		// every chat (`C252819r.java:353`), so an interop group resolves like a group
+		// here (authorizeRevoke treats it as one). M36's 0D8.A0m leaves type 28 out.
+		// Broadcast lists (type 3) are not grouped.
 		const chat = normalizeJid(stanzaKey.remoteJid)
-		const multiAuthorChat = isJidGroup(chat) || !!chat?.endsWith('@temp') || isJidStatusBroadcast(chat ?? '')
+		const multiAuthorChat =
+			isJidGroup(chat) ||
+			!!chat?.endsWith('@temp') ||
+			!!chat?.endsWith('@interop.g.us') ||
+			isJidStatusBroadcast(chat ?? '')
 		if (protocolKey.fromMe) {
 			fromMe = false
 			// Status prefers the stanza author; groups prefer a valid wire UserJid.
@@ -837,6 +878,470 @@ export const ensureNormalizedRevokeTargetKey = (message: WAMessage, meId: string
 	const protocol = normalizeMessageContent(message.message)?.protocolMessage
 	if (protocol?.type !== proto.Message.ProtocolMessage.Type.REVOKE || !protocol.key?.id) return undefined
 	return (message.normalizedRevokeTargetKey ??= normalizeRevokeTargetKey(message.key, protocol.key, meId, meLid))
+}
+
+/** Stanza `edit` value of an admin revoke (consumer 2.26.42.2 `C31315Ds6.java:22`, the parsed `C32827Edo.A00`). */
+export const ADMIN_REVOKE_EDIT = '8'
+
+/** Server-aware user identity: a PN and a LID that share digits are different identities. */
+const revokeIdentity = (jid: string | null | undefined): string | undefined => {
+	const decoded = jidDecode(jid ?? undefined)
+	if (!decoded?.user) return undefined
+	const server = isHostedPnUser(jid!) ? 's.whatsapp.net' : isHostedLidUser(jid!) ? 'lid' : decoded.server
+	return jidNormalizedUser(jidEncode(decoded.user, server))
+}
+
+/** A user chat (PN, LID, hosted, bot or interop user), whose only authors are us and the peer. */
+const isOneToOneRevokeChat = (jid: string): boolean =>
+	/@(s\.whatsapp\.net|c\.us|lid|hosted|hosted\.lid|bot|interop)$/.test(jid)
+
+/** g.us, temp and interop.g.us: the chats the app's admin-revoke decoder accepts (2.26.42.2 `C0DS.A0m`). */
+const isAdminRevokeChat = (jid: string): boolean =>
+	isJidGroup(jid) || jid.endsWith('@temp') || jid.endsWith('@interop.g.us')
+
+/**
+ * Stanza `edit` of a REVOKE this socket sends for `targetKey`: `'8'` (admin revoke)
+ * for someone else's message in a chat {@link isAdminRevokeChat} accepts, the only
+ * form the receiving decoder takes as an admin revoke (2.26.42.2 `C31315Ds6.java:22,40`);
+ * `'7'` (sender revoke) otherwise.
+ */
+export const getRevokeStanzaEdit = (targetKey: WAMessageKey): '7' | typeof ADMIN_REVOKE_EDIT =>
+	!targetKey.fromMe && isAdminRevokeChat(targetKey.remoteJid ?? '') ? ADMIN_REVOKE_EDIT : '7'
+
+/**
+ * A bot user (`AbstractC19950u6.A03`, 2.26.42.2 `AbstractC19950u6.java:81-121`:
+ * a bot user jid, or a PN user in a PN bot range), on the jid's own server: a LID
+ * or hosted form of a bot number is no PhoneUserJid and no bot.
+ */
+const isRevokeBotAuthor = (jid: string | null | undefined): boolean =>
+	!!jid && isNativeBotUserJid(jidNormalizedUser(jid))
+
+/** The hosted form of a PN or LID user chat, and back (`X@s.whatsapp.net` and `X@hosted`, `X@lid` and `X@hosted.lid`). */
+const HOSTED_CHAT_COUNTERPART: Readonly<Record<string, string>> = {
+	's.whatsapp.net': 'hosted',
+	hosted: 's.whatsapp.net',
+	lid: 'hosted.lid',
+	'hosted.lid': 'lid'
+}
+const hostedChatCounterpart = (jid: string): string | undefined => {
+	const match = /^([^:@_]+)@(s\.whatsapp\.net|hosted|lid|hosted\.lid)$/.exec(jid)
+	return match ? `${match[1]}@${HOSTED_CHAT_COUNTERPART[match[2]!]}` : undefined
+}
+
+/**
+ * The chats the mirror may hold the target of a REVOKE under, in lookup order.
+ * The app looks the target up in the revoke's own chat (2.26.42.2
+ * `C252819r.java:261-266`), which is where the original is keyed too: a stanza
+ * of someone else from a broadcast list (any non-status broadcast) is keyed under
+ * its sender, the list jid only for our own list stanza (`AbstractC32795EdI.java:83-89`,
+ * `C32572EZd.java:61-84`), and processMessage records it the same way (getChatId).
+ * The target key keeps the list jid, so a list revoke by someone else is looked
+ * up in its author's chat (getChatId of the revoke stanza); our own device's list
+ * revoke in the list chat. A PN/LID user chat is followed by its hosted form:
+ * normalizeRevokeTargetKey and cleanMessage resolve a hosted chat to its PN/LID
+ * form, while a row recorded from a key that never went through cleanMessage
+ * (history sync, a direct processMessage call) keeps the hosted chat.
+ */
+export const revokeTargetRecordChats = (revokeKey: WAMessageKey, targetKey: WAMessageKey): string[] => {
+	const remoteJid = targetKey.remoteJid ?? ''
+	const listSender =
+		isJidBroadcast(remoteJid) && !isJidStatusBroadcast(remoteJid) && !targetKey.fromMe && !revokeKey.fromMe
+			? revokeKey.participant
+			: undefined
+	const chat = jidNormalizedUser(listSender || remoteJid)
+	if (!chat) return []
+	const hosted = hostedChatCounterpart(chat)
+	return hosted ? [chat, hosted] : [chat]
+}
+
+/** What a caller knows about the authors, beyond the keys (see {@link authorizeRevoke}). */
+export type RevokeAuthorship = {
+	/** `edit` attribute of the revoke stanza (`WAMessage.stanzaEdit`). */
+	edit?: string | null
+	/**
+	 * Identities of the target's author: the sender the mirror recorded for the
+	 * target, or the arriving target's own author at orphan replay. Absent when
+	 * the target is not known; the author the target key names is checked then.
+	 */
+	targetAuthors?: readonly (string | null | undefined)[]
+	/**
+	 * Identities of the revoke's author (its PN and LID forms by known mapping).
+	 * Defaults to the stanza key's author and the alias the stanza declared for it.
+	 */
+	revokeAuthors?: readonly (string | null | undefined)[]
+}
+
+/** Whether {@link authorizeRevoke} compares the target's author with the revoke's author for these keys. */
+export const revokeNeedsTargetAuthor = (
+	revokeKey: WAMessageKey,
+	targetKey: WAMessageKey,
+	meId: string,
+	meLid?: string,
+	edit?: string | null
+): boolean => {
+	const chat = targetKey.remoteJid ?? ''
+	const author = revokeIdentity(getKeyAuthor(revokeKey, meId))
+	const own = !!author && (author === revokeIdentity(meId) || author === revokeIdentity(meLid))
+	return (
+		!revokeKey.fromMe &&
+		!own &&
+		!isJidNewsletter(chat) &&
+		edit !== ADMIN_REVOKE_EDIT &&
+		!targetKey.fromMe &&
+		!isOneToOneRevokeChat(chat)
+	)
+}
+
+/**
+ * The verdict on a REVOKE stanza whose normalized target is `targetKey`, as the
+ * app's revoke store decides it (consumer 2.26.42.2):
+ *
+ * - One of our own identities (self-sync included) may revoke anything.
+ * - A newsletter target keeps the resolution of {@link normalizeRevokeTargetKey}
+ *   (the app looks it up in either direction, 2.26.42.2 `C252819r.java:274,298`).
+ * - An admin revoke is a stanza with `edit="8"` (`C31315Ds6.java:22`; any other
+ *   value goes to the sender-revoke decoder, `C31314Ds5.java:22`). The decoder
+ *   accepts it only with a wire key whose remoteJid is the chat (`:34`), whose
+ *   fromMe is false in a g.us, temp or interop.g.us group (`:40`, `C0DS.A0m`,
+ *   `C0DS.java:418-425`, jid types 1, 2 and 28) and which names a participant
+ *   (`:44-46`); anything else is a decoding error (`:59`, error 27) and is
+ *   refused here. An admin revoke (type 64, `C252819r.java:276`) needs no sender
+ *   check (`:353`).
+ * - Any other revoke by someone else: the store looks the target up as (chat,
+ *   wire id, the revoke stanza's own fromMe) (`C252819r.java:261-266`), so it
+ *   never reaches a message of ours, and requires the target's sender to be the
+ *   revoke's sender, a PN and a LID being equal through the jid map
+ *   (`C252819r.java:353`, `C08630ah.A0c`, `C08630ah.java:1108-1120`). In a 1:1 chat
+ *   the peer is the only other author, so the peer's own message passes. In any
+ *   other chat the target's author is `authorship.targetAuthors` when known;
+ *   without it (no mirror row, or a target not stored yet) the author the target
+ *   key names (its participant, or the revoke's author when the wire key says
+ *   fromMe=true and names none) must be the revoke's author, and a key naming
+ *   none is refused. That is the closest check possible without the target
+ *   (`claimed-author`, which only the consumer holding the original can confirm);
+ *   an orphan replay decides again against the arriving target's author.
+ * - A bot's message needs no sender check (`C252819r.java:353`, `||
+ *   AbstractC19950u6.A03(original.B5L())`, smali `19r.1.smali:2399-2428`; Business
+ *   2.26.40.73 `C250118a.java:390`, `AbstractC13030hv.java:112-120`): accepted as
+ *   `bot-target` when the target's known author (`authorship.targetAuthors[0]`, the
+ *   recorded sender or the arriving target's author) is a bot user; without the
+ *   target, as `claimed-author` when the wire key's participant is a bot user and
+ *   is the author the target key names (the sender decoder reads the same wire
+ *   participant as the bot, `C31314Ds5.java:40-43`).
+ */
+export const authorizeRevoke = (
+	revokeKey: WAMessageKey,
+	wireKey: WAMessageKey | null | undefined,
+	targetKey: WAMessageKey,
+	meId: string,
+	meLid?: string,
+	authorship: RevokeAuthorship = {}
+): RevokeAuthorization => {
+	const chat = targetKey.remoteJid ?? ''
+	const edit = authorship.edit ?? undefined
+	const author = getKeyAuthor(revokeKey, meId)
+	const adminForm =
+		edit === ADMIN_REVOKE_EDIT &&
+		isAdminRevokeChat(chat) &&
+		!wireKey?.fromMe &&
+		revokeIdentity(wireKey?.remoteJid) === revokeIdentity(chat) &&
+		isOneToOneRevokeChat(revokeIdentity(wireKey?.participant) ?? '')
+	const ownAuthor = revokeIdentity(author)
+	if (revokeKey.fromMe || (!!ownAuthor && (ownAuthor === revokeIdentity(meId) || ownAuthor === revokeIdentity(meLid))))
+		return { authorized: true, admin: adminForm, basis: 'own-identity' }
+	if (isJidNewsletter(chat)) return { authorized: true, admin: false, basis: 'newsletter' }
+	if (edit === ADMIN_REVOKE_EDIT)
+		return adminForm
+			? { authorized: true, admin: true, basis: 'admin' }
+			: { authorized: false, reason: 'invalid-admin-revoke' }
+	if (targetKey.fromMe) return { authorized: false, reason: 'own-target-other-author' }
+	if (isOneToOneRevokeChat(chat)) return { authorized: true, admin: false, basis: 'one-to-one' }
+	const revokers = new Set(
+		(authorship.revokeAuthors ?? [author, revokeKey.participantAlt ?? revokeKey.remoteJidAlt])
+			.map(revokeIdentity)
+			.filter(identity => !!identity)
+	)
+	const known = (authorship.targetAuthors ?? []).map(revokeIdentity).filter(identity => !!identity)
+	if (known.length) {
+		if (known.some(identity => revokers.has(identity)))
+			return { authorized: true, admin: false, basis: 'target-sender' }
+		return isRevokeBotAuthor(authorship.targetAuthors?.[0])
+			? { authorized: true, admin: false, basis: 'bot-target' }
+			: { authorized: false, reason: 'not-target-author' }
+	}
+
+	const claimed = revokeIdentity(targetKey.participant ?? (wireKey?.fromMe ? author : undefined))
+	if (!claimed) return { authorized: false, reason: 'unknown-target-author' }
+	return revokers.has(claimed) ||
+		(isRevokeBotAuthor(wireKey?.participant) && revokeIdentity(wireKey?.participant) === claimed)
+		? { authorized: true, admin: false, basis: 'claimed-author' }
+		: { authorized: false, reason: 'not-target-author' }
+}
+
+/** {@link authorizeRevoke}`.authorized`. */
+export const isRevokeAuthorizedForTarget = (
+	revokeKey: WAMessageKey,
+	wireKey: WAMessageKey | null | undefined,
+	targetKey: WAMessageKey,
+	meId: string,
+	meLid?: string,
+	authorship?: RevokeAuthorship
+): boolean => authorizeRevoke(revokeKey, wireKey, targetKey, meId, meLid, authorship).authorized
+
+/** What {@link attachRevokeAuthorization} reads; every source is optional. */
+export type RevokeAuthorizationContext = {
+	meId: string
+	meLid?: string
+	/** The mirror: the target's recorded senders and the jid_map alias forms. */
+	messageStoreBackend?: Pick<MessageStoreBackend, 'getMessageSenderJids' | 'aliasForms'>
+	/** Known PN/LID pairs only; never a lookup that queries the server. */
+	lidMapping?: Partial<Pick<LIDMappingStore, 'getPNForLID' | 'getKnownLIDForPN'>>
+	logger?: ILogger
+}
+
+/**
+ * The user identities of `jids` plus their other PN/LID form by known mapping:
+ * the mirror's jid_map pairs and the LID mapping store (getPNForLID and
+ * getKnownLIDForPN, which never query the server). Best-effort: a failed
+ * lookup only leaves that form out.
+ */
+export const revokeIdentityForms = async (
+	ctx: Pick<RevokeAuthorizationContext, 'messageStoreBackend' | 'lidMapping' | 'logger'>,
+	jids: readonly (string | null | undefined)[]
+): Promise<string[]> => {
+	const forms = new Set<string>()
+	for (const jid of jids) {
+		const identity = revokeIdentity(jid)
+		if (!identity) continue
+		forms.add(identity)
+		try {
+			for (const alias of ctx.messageStoreBackend?.aliasForms(identity) ?? []) forms.add(alias)
+		} catch (err) {
+			ctx.logger?.debug({ err, jid: identity }, 'revoke authorship: jid_map alias lookup failed')
+		}
+
+		try {
+			const other = isAnyLidUser(identity)
+				? await ctx.lidMapping?.getPNForLID?.(identity)
+				: isAnyPnUser(identity)
+					? await ctx.lidMapping?.getKnownLIDForPN?.(identity)
+					: undefined
+			const otherIdentity = revokeIdentity(other)
+			if (otherIdentity) forms.add(otherIdentity)
+		} catch (err) {
+			ctx.logger?.debug({ err, jid: identity }, 'revoke authorship: LID mapping lookup failed')
+		}
+	}
+
+	return [...forms]
+}
+
+/**
+ * The sender the mirror recorded for a REVOKE's target (a message of someone
+ * else) among the rows of its key under {@link revokeTargetRecordChats}, which
+ * may belong to different senders: one of the revoke author's identities
+ * (`revokeAuthors`) first, then a bot user, then any other. `undefined` when no
+ * row of the key carries a user sender (none stored, or none recorded).
+ */
+const recordedRevokeTargetSender = (
+	store: Pick<MessageStoreBackend, 'getMessageSenderJids'>,
+	revokeKey: WAMessageKey,
+	targetKey: WAMessageKey,
+	revokeAuthors: readonly string[]
+): string | undefined => {
+	const senders = revokeTargetRecordChats(revokeKey, targetKey)
+		.flatMap(chat => store.getMessageSenderJids(chat, false, targetKey.id ?? ''))
+		.filter((sender): sender is string => !!revokeIdentity(sender))
+	return (
+		senders.find(sender => revokeAuthors.includes(revokeIdentity(sender)!)) ??
+		senders.find(isRevokeBotAuthor) ??
+		senders[0]
+	)
+}
+
+/**
+ * Computes the {@link authorizeRevoke} verdict of a REVOKE with what is known
+ * now and attaches it as `message.revokeAuthorization` (normalizedRevokeTargetKey
+ * too, when absent). The authors are read only when the verdict needs them
+ * ({@link revokeNeedsTargetAuthor}): the revoke author's PN/LID forms
+ * ({@link revokeIdentityForms}) and the target's author, from `arrivedTarget`
+ * (the target being processed, at orphan replay) or else from the senders the
+ * mirror recorded for the target's key under {@link revokeTargetRecordChats}
+ * (the revoke author's own row among them first, see recordedRevokeTargetSender).
+ * Returns undefined for any other message; `targetAuthors` is what the verdict
+ * read as the target's author.
+ */
+export const attachRevokeAuthorization = async (
+	message: WAMessage,
+	ctx: RevokeAuthorizationContext,
+	arrivedTarget?: WAMessage
+): Promise<
+	| { verdict: RevokeAuthorization; revokeAuthors?: string[]; targetAuthors?: readonly (string | null | undefined)[] }
+	| undefined
+> => {
+	const targetKey = ensureNormalizedRevokeTargetKey(message, ctx.meId, ctx.meLid)
+	if (!targetKey) return undefined
+	const wireKey = normalizeMessageContent(message.message)?.protocolMessage?.key
+	const authorship: RevokeAuthorship = { edit: message.stanzaEdit }
+	let revokeAuthors: string[] | undefined
+	if (revokeNeedsTargetAuthor(message.key, targetKey, ctx.meId, ctx.meLid, message.stanzaEdit)) {
+		revokeAuthors = await revokeIdentityForms(ctx, [
+			getKeyAuthor(message.key, ctx.meId),
+			message.key.participantAlt ?? message.key.remoteJidAlt
+		])
+		authorship.revokeAuthors = revokeAuthors
+		if (arrivedTarget) {
+			authorship.targetAuthors = arrivedTarget.key.fromMe
+				? [ctx.meId]
+				: [
+						getKeyAuthor(arrivedTarget.key, ctx.meId),
+						arrivedTarget.key.participantAlt ?? arrivedTarget.key.remoteJidAlt
+					]
+		} else if (ctx.messageStoreBackend && targetKey.id) {
+			try {
+				const sender = recordedRevokeTargetSender(ctx.messageStoreBackend, message.key, targetKey, revokeAuthors)
+				if (sender) authorship.targetAuthors = [sender]
+			} catch (err) {
+				ctx.logger?.warn({ err, targetKey }, 'revoke authorship: target sender lookup failed, using the target key')
+			}
+		}
+	}
+
+	const verdict = authorizeRevoke(message.key, wireKey, targetKey, ctx.meId, ctx.meLid, authorship)
+	message.revokeAuthorization = verdict
+	return {
+		verdict,
+		...(revokeAuthors ? { revokeAuthors } : {}),
+		...(authorship.targetAuthors ? { targetAuthors: authorship.targetAuthors } : {})
+	}
+}
+
+/** {@link attachRevokeAuthorization}'s result for an authorized REVOKE. */
+type AuthorizedRevokeDecision = {
+	verdict: Extract<RevokeAuthorization, { authorized: true }>
+	revokeAuthors?: string[]
+	targetAuthors?: readonly (string | null | undefined)[]
+}
+
+/**
+ * Whether the app's revoke drop rules decide a REVOKE of `targetKey` (Business
+ * 2.26.40.73 smali `X/18a.1.smali:1761-1803`, consumer 2.26.42.2
+ * `X/19r.1.smali:2824-2897`; the jadx of both, `C250118a.java:451`,
+ * `C252819r.java:386`, reads `key.fromMe ||` where the smali enters the rules on
+ * `!key.fromMe`): someone else's message, or ours under an admin revoke (type 64)
+ * whose admin is not us (`!isMe(admin)`, Business `C08Y.Bfa`) or that reached us
+ * from another of our devices (Business `A11`, consumer `A0z`, which the stanza
+ * decoder sets for a fromMe key, Business `DJT.java:62-64`, consumer
+ * `C30561Dez.java:68-70`; this socket never sends `edit="8"` for its own
+ * message, see getRevokeStanzaEdit). Never in a newsletter (`:1803`, `:2897`).
+ * Our own device's revoke of someone else's status is handled before the rules
+ * (`:1533-1547`, `:2429-2456`) and never reaches them.
+ */
+const revokeDropRulesApply = (
+	revokeKey: WAMessageKey,
+	targetKey: WAMessageKey,
+	verdict: AuthorizedRevokeDecision['verdict']
+): boolean => {
+	const chat = targetKey.remoteJid ?? ''
+	if (isJidNewsletter(chat)) return false
+	if (isJidStatusBroadcast(chat) && !targetKey.fromMe && revokeKey.fromMe) return false
+	return !targetKey.fromMe || verdict.admin
+}
+
+/**
+ * Whether every stored row of a REVOKE's key is the one message the key names:
+ * our own message, a 1:1 chat (only the peer writes there) or a newsletter, as
+ * {@link revokeMirrorTarget} decides. Anywhere else rows of different senders
+ * may share the key id.
+ */
+const revokeTargetIsWholeKey = (targetKey: WAMessageKey): boolean => {
+	const chat = targetKey.remoteJid ?? ''
+	return !!targetKey.fromMe || isOneToOneRevokeChat(chat) || !!isJidNewsletter(chat)
+}
+
+/**
+ * The senders whose location.db share of a REVOKE's key its verdict names
+ * (`remote_resource` values), for a key the mirror holds no row of: the revoke's
+ * author when it was accepted on its author (`target-sender`, `claimed-author`),
+ * the bot whose message it is (`bot-target`, or a `claimed-author` whose key
+ * names a bot participant); undefined, every sender's share, for an admin
+ * revoke, our own revoke, a 1:1 chat and a newsletter.
+ */
+const revokeVerdictShareResources = (
+	targetKey: WAMessageKey,
+	decision: AuthorizedRevokeDecision
+): string[] | undefined => {
+	const { verdict } = decision
+	const revokeAuthors = decision.revokeAuthors ?? []
+	const botParticipant =
+		verdict.basis === 'claimed-author' && !!targetKey.participant && !revokeAuthors.includes(targetKey.participant)
+	return verdict.basis === 'bot-target'
+		? [jidNormalizedUser(decision.targetAuthors?.[0] ?? '')]
+		: botParticipant
+			? [targetKey.participant!]
+			: verdict.basis === 'target-sender' || verdict.basis === 'claimed-author'
+				? revokeAuthors
+				: undefined
+}
+
+/**
+ * The `remote_resource` forms of a share of `jids`: each user identity and its
+ * other PN/LID form ({@link revokeIdentityForms}: the mirror's jid_map pair and
+ * the known LID mapping), the jid as recorded, and the hosted form of each (a
+ * share keeps the participant its message carried).
+ */
+const revokeShareResourceForms = async (
+	ctx: Pick<RevokeAuthorizationContext, 'messageStoreBackend' | 'lidMapping' | 'logger'>,
+	jids: readonly (string | null | undefined)[]
+): Promise<string[]> => {
+	const forms = new Set(await revokeIdentityForms(ctx, jids))
+	for (const jid of jids) if (jid) forms.add(jidNormalizedUser(jid))
+	for (const form of [...forms]) {
+		const hosted = hostedChatCounterpart(form)
+		if (hosted) forms.add(hosted)
+	}
+
+	forms.delete('')
+	return [...forms]
+}
+
+/**
+ * How the mirror applies an authorized REVOKE to the stored rows of its key
+ * (MessageStoreBackend.recordRevoke). Our own message, a 1:1 chat and a
+ * newsletter: every row of the key. Anywhere else rows of different senders may
+ * share a key id, and only the rows whose recorded sender is one of the PN/LID
+ * forms ({@link revokeIdentityForms}) of the target's author are revoked. That
+ * author is the one the verdict checked (`target-sender`, `bot-target`: the
+ * recorded sender it read, or the arriving target's author at orphan replay),
+ * the one the target key claims (`claimed-author`), or the participant the
+ * target key names (`admin` and `own-identity`, which need no author; when no
+ * row is that participant's, the rows of the key if they all have one sender,
+ * see soleSenderFallback). A row recorded without a sender is therefore revoked
+ * by an admin or our own revoke through that last case only, never by a revoke
+ * accepted on its author. The app's drop rules apply as
+ * {@link revokeDropRulesApply} says.
+ */
+const revokeMirrorTarget = async (
+	ctx: RevokeAuthorizationContext,
+	revokeKey: WAMessageKey,
+	targetKey: WAMessageKey,
+	decision: AuthorizedRevokeDecision
+): Promise<Pick<RecordRevokeInput, 'isTargetSender' | 'soleSenderFallback' | 'dropOldOrTerminal'>> => {
+	const { verdict } = decision
+	const dropOldOrTerminal = revokeDropRulesApply(revokeKey, targetKey, verdict)
+	if (revokeTargetIsWholeKey(targetKey)) return { dropOldOrTerminal }
+	const authors =
+		verdict.basis === 'target-sender' || verdict.basis === 'bot-target'
+			? (decision.targetAuthors ?? [])
+			: verdict.basis === 'claimed-author'
+				? [targetKey.participant ?? getKeyAuthor(revokeKey, ctx.meId)]
+				: [targetKey.participant]
+	const forms = new Set(await revokeIdentityForms(ctx, authors))
+	return {
+		isTargetSender: sender => forms.has(revokeIdentity(sender) ?? ''),
+		soleSenderFallback: verdict.basis === 'admin' || verdict.basis === 'own-identity',
+		dropOldOrTerminal
+	}
 }
 
 /**
@@ -1333,6 +1838,14 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 
 	const meId = meUser.id
 	const { accountSettings } = creds
+	// What a REVOKE verdict reads (attachRevokeAuthorization): the mirror and the known LID mapping.
+	const revokeAuthorizationContext: RevokeAuthorizationContext = {
+		meId,
+		meLid: meUser.lid,
+		messageStoreBackend,
+		lidMapping: signalRepository?.lidMapping,
+		logger
+	}
 
 	const replayMessageSecretOrphan = async (entry: OrphanEntry): Promise<void> => {
 		try {
@@ -1347,7 +1860,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				const admission = pendingEnvelopeAdmissions.get(entry.message)
 				if (admission && processContext.admitMessage) {
 					pendingEnvelopeAdmissions.delete(entry.message)
-					ensureNormalizedRevokeTargetKey(entry.message, meId, meUser.lid)
+					await attachRevokeAuthorization(entry.message, revokeAuthorizationContext)
 					await processContext.admitMessage(entry.message, { ...admission, type: 'notify', phase: 'ready' })
 				}
 
@@ -1385,14 +1898,93 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 		}
 	}
 
+	/**
+	 * Ends the location.db shares of a REVOKE's target, as the app's live-location
+	 * observer does for each original its revoke store deleted (the original it
+	 * selected, consumer 2.26.42.2 `C252819r.java:576`, notified at :701): it
+	 * stops the share of that message's own sender only, and only when the share
+	 * is that message's (`AJJ.java:95-143`: sender `B5L()` at :134, key check at
+	 * :137, `C13W.A0A` at :138, `C13W.java:662-699`; Business 2.26.40.73
+	 * `A8O.java:81-129`, `C239313q.java:659`). `outcome` is what the mirror did
+	 * with the rows of the key:
+	 * - rows revoked (`revokedTargets`): for our own message, a 1:1 chat or a
+	 *   newsletter every share of the key; anywhere else the shares of each
+	 *   revoked row's recorded sender and of the target author the verdict names
+	 *   (the revoke's author when accepted on its author, the bot, or the
+	 *   participant an admin or our own revoke names), in their PN/LID and hosted
+	 *   forms (revokeShareResourceForms); every share of the key only when a
+	 *   revoked row has no recorded sender and the verdict names no author;
+	 * - rows of the key, none revoked (not the target's, or kept by the drop
+	 *   rules): nothing ends, as the app deletes no original;
+	 * - no row of the key, or no outcome (no mirror, a mirror failure, a target
+	 *   not stored yet, a revoke queued or dropped): the shares the verdict names
+	 *   end at once (revokeVerdictShareResources).
+	 * Queued in msgstore.db first (endLocationSharesThroughQueue): a location.db
+	 * failure leaves the cleanup queued for the next drain, and ending an ended
+	 * share again ends nothing. Never throws.
+	 */
+	const endRevokeLocationShares = async (
+		targetKey: WAMessageKey,
+		decision: AuthorizedRevokeDecision,
+		outcome?: RecordRevokeResult
+	): Promise<void> => {
+		if (!locationBackend || !targetKey.id) return
+		try {
+			let remoteResources: string[] | undefined
+			// (A backend that counts revoked rows without naming them is read as no outcome.)
+			if (!outcome || (!outcome.revoked && !outcome.kept) || outcome.revokedTargets.length < outcome.revoked) {
+				remoteResources = revokeVerdictShareResources(targetKey, decision)
+			} else if (!outcome.revokedTargets.length) {
+				return
+			} else if (!revokeTargetIsWholeKey(targetKey)) {
+				const named =
+					revokeVerdictShareResources(targetKey, decision) ?? (targetKey.participant ? [targetKey.participant] : [])
+				const senders = outcome.revokedTargets.map(target => target.senderJid)
+				remoteResources =
+					senders.some(sender => !sender) && !named.length
+						? undefined
+						: await revokeShareResourceForms(revokeAuthorizationContext, [...senders, ...named])
+			}
+
+			const chatForms = await revokeIdentityForms(revokeAuthorizationContext, [targetKey.remoteJid])
+			endLocationSharesThroughQueue(messageStoreBackend, locationBackend, {
+				chatJid: jidNormalizedUser(targetKey.remoteJid ?? ''),
+				chatForms: [...new Set(chatForms.flatMap(form => [form, hostedChatCounterpart(form) ?? form]))],
+				fromMe: !!targetKey.fromMe,
+				keyId: targetKey.id,
+				...(remoteResources ? { remoteResources } : {})
+			})
+		} catch (err) {
+			logger?.warn({ err, targetKey }, 'failed to end the location.db share of a revoked message')
+		}
+	}
+
 	/** Emits the REVOKE update once the target message is confirmed to exist —
-	 * shared by the live path (case REVOKE below) and orphan replay. */
-	const emitRevokeUpdate = (revokeStanza: WAMessage, targetKey: WAMessageKey): void => {
+	 * shared by the live path (case REVOKE below) and orphan replay. Only for an
+	 * authorized verdict; an admin revoke records its author as admin_jid, as the
+	 * app's revoke store writes admin_jid_row_id for the admin revoke class only
+	 * (consumer 2.26.42.2 `AnonymousClass844.java:27`; the admin is the revoke's
+	 * author, `C31315Ds6.java:48-50`). The target's rows (revokeMirrorTarget) are
+	 * revoked under every chat of `recordChats` that holds them (see
+	 * revokeTargetRecordChats), unless the app's drop rules keep them; the update
+	 * is emitted either way. The location.db shares then end as those rows say
+	 * (endRevokeLocationShares), on the live path and at orphan replay alike.
+	 * Returns what the mirror did with the rows of the key. */
+	const emitRevokeUpdate = async (
+		revokeStanza: WAMessage,
+		targetKey: WAMessageKey,
+		decision: AuthorizedRevokeDecision,
+		recordChats: readonly string[]
+	): Promise<RecordRevokeResult> => {
+		const { verdict } = decision
 		// revokeMessageTimestamp (WebMessageInfo field 52) carries the revoke stanza's
 		// own time, in seconds like messageTimestamp, so a consumer can apply the
 		// app's `revoke-drop-old` rule (revoke.ts - original.ts > 72 h, C24720xD.java:422;
-		// the jadx condition drops a negation, smali 0xD.2.smali:1722-1760). Added to
-		// the update; the fields that were already there are unchanged.
+		// the jadx condition drops a negation, smali 0xD.2.smali:1722-1760).
+		// revokeAuthorization is the verdict applied here, so a consumer tells a
+		// revoke checked against the target (every basis but claimed-author) from
+		// one only the target key alleges (claimed-author). Added to the update; the
+		// fields that were already there are unchanged.
 		ev.emit('messages.update', [
 			{
 				key: targetKey,
@@ -1400,6 +1992,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 					message: null,
 					messageStubType: WAMessageStubType.REVOKE,
 					key: revokeStanza.key,
+					revokeAuthorization: verdict,
 					...(revokeStanza.messageTimestamp
 						? {
 								revokeMessageTimestamp: revokeStanza.messageTimestamp,
@@ -1411,18 +2004,34 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 			}
 		])
 
+		const outcome: RecordRevokeResult = { revoked: 0, kept: 0, revokedTargets: [] }
+		let mirrorFailed = false
 		if (messageStoreBackend && targetKey.id) {
-			try {
-				messageStoreBackend.recordRevoke({
-					chatJid: jidNormalizedUser(targetKey.remoteJid ?? ''),
-					fromMe: !!targetKey.fromMe,
-					revokedKeyId: targetKey.id,
-					revokeTimestamp: toNumber(revokeStanza.messageTimestamp ?? 0)
-				})
-			} catch (err) {
-				logger?.warn({ err }, 'failed to record message_revoked row')
+			const adminJid = verdict.admin ? jidNormalizedUser(getKeyAuthor(revokeStanza.key, meId)) : undefined
+			const target = await revokeMirrorTarget(revokeAuthorizationContext, revokeStanza.key, targetKey, decision)
+			for (const chatJid of recordChats) {
+				try {
+					const result = messageStoreBackend.recordRevoke({
+						chatJid,
+						fromMe: !!targetKey.fromMe,
+						revokedKeyId: targetKey.id,
+						revokeTimestamp: toNumber(revokeStanza.messageTimestamp ?? 0),
+						...(adminJid ? { adminJid } : {}),
+						...target
+					})
+					outcome.revoked += result?.revoked ?? 0
+					outcome.kept += result?.kept ?? 0
+					outcome.revokedTargets.push(...(result?.revokedTargets ?? []))
+				} catch (err) {
+					mirrorFailed = true
+					logger?.warn({ err }, 'failed to record message_revoked row')
+				}
 			}
 		}
+
+		// A mirror that failed cannot say which rows it revoked: the verdict decides.
+		await endRevokeLocationShares(targetKey, decision, mirrorFailed ? undefined : outcome)
+		return outcome
 	}
 
 	/** Decrypts + emits an event-response once the event-creation message is known
@@ -1510,6 +2119,9 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 	// in this file. Also mirrors media metadata and poll-creation options
 	// via the same messageRowId, since both hang off the message row.
 	let canReplayOrphans = !messageStoreBackend
+	// The record outcome of this call, read by the message_location mirror below.
+	let recordedMessageRowId: number | undefined
+	let recordKeptDeleted = false
 	if (messageStoreBackend && isRealMsg && message.key.id) {
 		let messageRowId: number | undefined
 		try {
@@ -1542,6 +2154,10 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 						? null
 						: (mapWebMessageStatusToAndroid(message.status) ?? 0),
 				timestamp: toNumber(message.messageTimestamp ?? 0),
+				nativeTimestampMs: toNumber(message.messageTimestamp ?? 0) * 1000,
+				// A live row inserted here takes its own row id as sort id, as the app's insert does.
+				nativeSortProducer: 'live',
+				...(message.starred !== null && message.starred !== undefined ? { starred: message.starred } : {}),
 				receivedTimestamp: Date.now(),
 				messageType: androidMessageType,
 				textData: content?.extendedTextMessage?.text ?? content?.conversation ?? null,
@@ -1559,20 +2175,43 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				stickerPack: mapStickerPackToMirror(content?.stickerPackMessage),
 				incrementUnread: shouldIncrementChatUnread(message)
 			})
+			recordedMessageRowId = messageRowId
 			canReplayOrphans = true
 		} catch (err) {
-			logger?.warn(
-				{
-					err,
-					...classifyMessageMirrorFailure('message_record', err),
-					operation: 'message_record',
-					table: MESSAGE_MIRROR_TABLE.message_record,
-					messageId: message.key.id,
-					primary: 'multi_db_sqlite',
-					fallback: 'legacy_message_proto'
-				},
-				'multi-db-sqlite: message mirror fallback'
-			)
+			if (err instanceof MessageKeptDeletedError) {
+				recordKeptDeleted = true
+				// The mirror deliberately keeps this deleted key deleted (explicit
+				// delete tombstone or revoked row). Nothing will re-materialize it, so
+				// queued dependents follow the same public path as without a mirror.
+				// This includes an own send that reuses a tombstoned id: a WhatsApp
+				// key identifies one message, and the mirror cannot tell such a send
+				// from a self-sync re-delivery of the deleted one. Info level, so the
+				// skip is observable.
+				canReplayOrphans = true
+				logger?.info(
+					{
+						messageId: message.key.id,
+						chatJid: chat.id,
+						fromMe: !!message.key.fromMe,
+						table: MESSAGE_MIRROR_TABLE.message_record,
+						reason: err.reason
+					},
+					'multi-db-sqlite: message kept deleted in the mirror'
+				)
+			} else {
+				logger?.warn(
+					{
+						err,
+						...classifyMessageMirrorFailure('message_record', err),
+						operation: 'message_record',
+						table: MESSAGE_MIRROR_TABLE.message_record,
+						messageId: message.key.id,
+						primary: 'multi_db_sqlite',
+						fallback: 'legacy_message_proto'
+					},
+					'multi-db-sqlite: message mirror fallback'
+				)
+			}
 		}
 
 		if (messageRowId !== undefined) {
@@ -1724,8 +2363,21 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 		for (const entry of drained) {
 			const entryContent = normalizeMessageContent(entry.message.message)
 			if (entry.kind === 'revoke' && entryContent?.protocolMessage) {
-				const targetKey = ensureNormalizedRevokeTargetKey(entry.message, meId, meUser.lid)
-				if (targetKey) emitRevokeUpdate(entry.message, targetKey)
+				// Decided again now that the target is here: a revoke queued on the
+				// author its target key named must come from this target's author.
+				const decision = await attachRevokeAuthorization(entry.message, revokeAuthorizationContext, message)
+				const targetKey = entry.message.normalizedRevokeTargetKey
+				if (targetKey && decision?.verdict.authorized) {
+					// The arrived target was just recorded under this message's chat.
+					await emitRevokeUpdate(entry.message, targetKey, { ...decision, verdict: decision.verdict }, [
+						...new Set([chat.id!, ...revokeTargetRecordChats(entry.message.key, targetKey)])
+					])
+				} else {
+					logger?.info(
+						{ revokeKey: entry.message.key, targetKey, verdict: decision?.verdict },
+						'processMessage: queued REVOKE refused against the arrived target, dropping'
+					)
+				}
 			} else if (entry.kind === 'event-response' && entryContent?.encEventResponseMessage) {
 				const encEventResponse = entryContent.encEventResponseMessage
 				const creationMsgKey = encEventResponse.eventCreationMessageKey
@@ -1744,13 +2396,16 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 	// This ONLY populates the typed mirror; the decrypted vote is deliberately
 	// NOT re-emitted as a messages.update (event delivery stays a consumer
 	// responsibility, per the upstream decision). Best-effort, never throws.
+	// The poll is looked up under the chat's PN and LID forms (getMessageByKeyId).
+	// A revoked poll gets no vote, as the app's add-on store refuses an add-on
+	// for a revoked parent (consumer 2.26.42.2 `C08770ax.java:587,6557-6559`).
 	if (addOnBackend && messageStoreBackend && content?.pollUpdateMessage?.vote && message.key.id) {
 		try {
 			const pollKey = content.pollUpdateMessage.pollCreationMessageKey
 			const chatJid = jidNormalizedUser(message.key.remoteJid ?? '')
 			const pollRow = pollKey?.id ? messageStoreBackend.getMessageByKeyId(chatJid, !!pollKey.fromMe, pollKey.id) : null
 			const pollEncKey = pollRow ? messageStoreBackend.getMessageSecret(pollRow._id) : null
-			if (pollRow && pollEncKey && pollKey?.id) {
+			if (pollRow && pollRow.message_type !== ANDROID_MESSAGE_TYPE.REVOKED && pollEncKey && pollKey?.id) {
 				const meIdNorm = jidNormalizedUser(meId)
 				const addressingMode = message.key.addressingMode
 				const voterJid = await resolvePollCryptoAuthor(
@@ -1824,8 +2479,89 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 			const rawTimestamp = toNumber(message.messageTimestamp ?? 0)
 			const messageTimestampMs =
 				rawTimestamp >= 1_000_000_000_000 ? rawTimestamp : rawTimestamp > 0 ? rawTimestamp * 1000 : Date.now()
+			// What the mirror holds for this message. A record the mirror kept deleted
+			// (a revoked or tombstoned key, under either PN/LID form), or a stored row
+			// that is revoked (also by an orphan revoke replayed above, in this same
+			// call), is deleted content: it writes neither location.db state nor a
+			// message_location row, so a revoked message never regains a location
+			// and its ended share is not recreated. The message_location row is the
+			// one this call recorded; without a record in this call (no real content,
+			// or a failed record) it is the stored row found by key. Read here, in the
+			// turn that writes location.db below with no await in between: a
+			// delete-for-me or a clear committed while this call awaited (replaying
+			// queued dependents above) has left a tombstone, or removed the row this
+			// call recorded, and its location.db cleanup already ran or is queued.
+			// Rows of different senders may share a key id outside our own message, a
+			// 1:1 chat and a newsletter (revokeTargetIsWholeKey): there the message is
+			// this sender's own row (the one recorded, else the stored row of its
+			// sender), and only a revoked row that may be this sender's deletes it
+			// (MessageStoreBackend.isMessageDeleted, the record gate's rule), while an
+			// explicit-key delete tombstone deletes the key whatever its sender.
+			const recordedSender = message.key.fromMe ? null : jidNormalizedUser(senderJid)
+			const senderScoped = !revokeTargetIsWholeKey({ remoteJid: chat.id, fromMe: !!message.key.fromMe })
+			const locationTarget = ((): { rowId?: number; deleted: boolean } => {
+				if (!messageStoreBackend || !message.key.id) return { deleted: false }
+				if (recordKeptDeleted) return { deleted: true }
+				if (senderScoped) {
+					const recorded =
+						recordedMessageRowId !== undefined ? messageStoreBackend.getMessageByRowId(recordedMessageRowId) : null
+					if (recordedMessageRowId !== undefined && !recorded) return { deleted: true }
+					if (messageStoreBackend.isMessageDeleted(chat.id!, false, message.key.id, recordedSender)) {
+						return { deleted: true }
+					}
+
+					const stored =
+						recorded ?? messageStoreBackend.findMessageOfSender(chat.id!, false, message.key.id, recordedSender)
+					return { rowId: stored?._id, deleted: false }
+				}
+
+				const row = messageStoreBackend.getMessageByKeyId(chat.id!, !!message.key.fromMe, message.key.id)
+				if (row?.message_type === ANDROID_MESSAGE_TYPE.REVOKED) return { deleted: true }
+				if (recordedMessageRowId !== undefined && !row) return { deleted: true }
+				if (messageStoreBackend.isMessageKeyDeleted(chat.id!, !!message.key.fromMe, message.key.id)) {
+					return { deleted: true }
+				}
+
+				return { rowId: recordedMessageRowId ?? row?._id, deleted: false }
+			})()
+			// A deleted live location ends a share of it still in location.db: a share
+			// written after its deletion was reported (our own revoke queued before
+			// this record, the paused send then writing the share; a delete-for-me
+			// committed while a send awaited) is otherwise left active until it
+			// expires. Where rows of several senders may share the key, only this
+			// sender's share ends (its PN/LID form by the jid_map pair, and the hosted
+			// form of each), as the app stops the share of the deleted message's own
+			// sender (consumer 2.26.42.2 `AJJ.java:134-138`); elsewhere every share of
+			// the key.
+			if (locationBackend && messageStoreBackend && locationTarget.deleted && liveLocation && message.key.id) {
+				try {
+					const ownShare = senderScoped
+						? [message.key.participant, senderJid]
+								.map(jid => (jid ? jidNormalizedUser(jid) : ''))
+								.filter(jid => !!jid)
+								.flatMap(jid => [jid, hostedChatCounterpart(jid) ?? jid])
+								.flatMap(jid => messageStoreBackend.aliasForms(jid))
+								.flatMap(form => [form, hostedChatCounterpart(form) ?? form])
+						: undefined
+					endLocationSharesThroughQueue(messageStoreBackend, locationBackend, {
+						chatJid: chat.id!,
+						chatForms: [
+							...new Set(
+								messageStoreBackend.aliasForms(chat.id!).flatMap(form => [form, hostedChatCounterpart(form) ?? form])
+							)
+						],
+						fromMe: !!message.key.fromMe,
+						keyId: message.key.id,
+						...(ownShare ? { remoteResources: [...new Set(ownShare)] } : {})
+					})
+				} catch (err) {
+					logger?.warn({ err, key: message.key }, 'failed to end the location.db share of a deleted live location')
+				}
+			}
+
 			if (
 				locationBackend &&
+				!locationTarget.deleted &&
 				loc?.degreesLatitude !== undefined &&
 				loc?.degreesLatitude !== null &&
 				loc?.degreesLongitude !== undefined &&
@@ -1845,7 +2581,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				})
 			}
 
-			if (locationBackend && liveLocation && message.key.id) {
+			if (locationBackend && !locationTarget.deleted && liveLocation && message.key.id) {
 				const durationSecs =
 					typeof message.duration === 'number' && Number.isSafeInteger(message.duration) && message.duration >= 0
 						? message.duration
@@ -1875,9 +2611,9 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 			// this is the location DATA attached to this specific message,
 			// not the jid-level live-share state).
 			if (addOnBackend && messageStoreBackend && message.key.id && (content?.locationMessage || liveLocation)) {
-				const row = messageStoreBackend.getMessageByKeyId(chat.id!, !!message.key.fromMe, message.key.id)
+				const rowId = locationTarget.rowId
 				if (
-					row &&
+					rowId !== undefined &&
 					loc?.degreesLatitude !== undefined &&
 					loc?.degreesLatitude !== null &&
 					loc?.degreesLongitude !== undefined &&
@@ -1890,7 +2626,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 								? messageTimestampMs
 								: null
 					addOnBackend.recordLocation({
-						messageRowId: row._id,
+						messageRowId: rowId,
 						chatJid: chat.id!,
 						latitude: loc.degreesLatitude,
 						longitude: loc.degreesLongitude,
@@ -1909,16 +2645,16 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 
 			if (finalLiveLocation && message.key.id) {
 				if (addOnBackend && messageStoreBackend) {
-					const row = messageStoreBackend.getMessageByKeyId(chat.id!, !!message.key.fromMe, message.key.id)
+					const rowId = locationTarget.rowId
 					if (
-						row &&
+						rowId !== undefined &&
 						finalLiveLocation.degreesLatitude !== undefined &&
 						finalLiveLocation.degreesLatitude !== null &&
 						finalLiveLocation.degreesLongitude !== undefined &&
 						finalLiveLocation.degreesLongitude !== null
 					) {
 						addOnBackend.recordFinalLiveLocation({
-							messageRowId: row._id,
+							messageRowId: rowId,
 							latitude: finalLiveLocation.degreesLatitude,
 							longitude: finalLiveLocation.degreesLongitude,
 							timestampMs:
@@ -2145,6 +2881,20 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				}
 
 				const targetKey = message.normalizedRevokeTargetKey!
+				// authorizeRevoke: our own identities revoke anything, an admin revoke
+				// needs edit="8" in a group, and any other revoke must come from the
+				// target's sender (or target a bot's message) and never reaches a
+				// message of ours. A refused revoke gets no target lookup, no REVOKE
+				// update, no orphan entry and no mirror write.
+				const decision = await attachRevokeAuthorization(message, revokeAuthorizationContext)
+				const verdict = decision?.verdict
+				if (!verdict?.authorized) {
+					logger?.info(
+						{ revokeKey: message.key, targetKey, verdict },
+						'processMessage: REVOKE not authorized for its target, dropping'
+					)
+					break
+				}
 
 				let original: proto.IMessage | undefined
 				try {
@@ -2169,22 +2919,37 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				// other multi-db write in this file follows. On failure we fall
 				// back to `knownToStore = false` (relies on getMessage / orphan
 				// queue), never breaking the delete-for-everyone core path.
+				// getMessageByKeyId also reads the chat's other PN/LID form (jid_map
+				// pairs only): the target key is normalized to PN while a history row
+				// keeps its wire LID key, and recordRevoke revokes the target's rows of
+				// the key in both forms (revokeMirrorTarget).
+				// The chats are those the row can be recorded under (revokeTargetRecordChats:
+				// a broadcast-list message under its sender, a hosted chat's own form).
+				// A `claimed-author` verdict stays what it is when only the consumer's
+				// getMessage has the original: the update carries it, and the consumer
+				// that holds the original is the one that can compare its author.
+				const recordChats = revokeTargetRecordChats(message.key, targetKey)
 				let knownToStore = false
 				try {
 					knownToStore =
 						!!messageStoreBackend &&
 						!!targetKey.id &&
-						messageStoreBackend.getMessageByKeyId(
-							jidNormalizedUser(targetKey.remoteJid ?? ''),
-							!!targetKey.fromMe,
-							targetKey.id
-						) !== null
+						recordChats.some(
+							chat => messageStoreBackend.getMessageByKeyId(chat, !!targetKey.fromMe, targetKey.id!) !== null
+						)
 				} catch (err) {
 					logger?.warn({ err, targetKey }, 'processMessage: REVOKE store lookup failed, treating target as unknown')
 				}
 
+				// A revoked live location ends its share in location.db, as the app does
+				// when it deletes the original (endRevokeLocationShares): emitRevokeUpdate
+				// ends the shares of the rows the mirror revoked, and nothing when the
+				// mirror holds rows of the key and revoked none (not the target's, or kept
+				// by the app's drop rules). A revoke whose target the mirror does not hold
+				// (queued for a target not stored yet, or dropped) ends at once the shares
+				// its verdict names, also one recorded without a message row.
 				if (original || knownToStore) {
-					emitRevokeUpdate(message, targetKey)
+					await emitRevokeUpdate(message, targetKey, { ...decision, verdict }, recordChats)
 				} else if (orphanQueue) {
 					// Out-of-order arrival (common during history sync / offline catch-up):
 					// the revoke target isn't in the consumer's store yet. Queue it instead
@@ -2196,6 +2961,8 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				} else {
 					logger?.debug({ targetKey }, 'processMessage: REVOKE target not found, dropping (no orphan queue configured)')
 				}
+
+				if (!original && !knownToStore) await endRevokeLocationShares(targetKey, { ...decision, verdict })
 
 				break
 			}
@@ -2401,7 +3168,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 								continue
 							}
 
-							ensureNormalizedRevokeTargetKey(webMessageInfo as WAMessage, meId, meUser.lid)
+							await attachRevokeAuthorization(webMessageInfo as WAMessage, revokeAuthorizationContext)
 							// wait till another upsert event is available, don't want it to be part of the PDO response message
 							// TODO: parse through proper message handling utilities (to add relevant key fields)
 							ev.emit('messages.upsert', {
@@ -2513,9 +3280,14 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 		])
 
 		// Mirrors the reaction into msgstore.db's message_add_on(+_reaction)
-		// tables when configured. No-ops (does not throw) when the reacted-to
-		// message isn't locally known — same best-effort convention as
-		// MessageStoreBackend.recordRevoke.
+		// tables when configured. The parent is looked up under the chat's PN and
+		// LID forms (getMessageByKeyId), so a live reaction meets a history row
+		// stored under its wire LID key. No-ops (does not throw) when the
+		// reacted-to message isn't locally known — same best-effort convention as
+		// MessageStoreBackend.recordRevoke. A revoked parent gets no add-on, as the
+		// app's add-on store refuses one (consumer 2.26.42.2 `C08770ax.java:587`,
+		// `C1W0.A1E` = message types 15/64 at `C1W0.java:640-643`, refusal at
+		// `C08770ax.java:6557-6559`); the public messages.reaction above is kept.
 		if (addOnBackend && messageStoreBackend && message.key.id && reactionKey.remoteJid && reactionKey.id) {
 			try {
 				const parent = messageStoreBackend.getMessageByKeyId(
@@ -2523,7 +3295,7 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 					!!reactionKey.fromMe,
 					reactionKey.id
 				)
-				if (parent) {
+				if (parent && parent.message_type !== ANDROID_MESSAGE_TYPE.REVOKED) {
 					const senderJid = getKeyAuthor(message.key, meId)
 					addOnBackend.recordReaction({
 						chatJid: jidNormalizedUser(message.key.remoteJid ?? ''),

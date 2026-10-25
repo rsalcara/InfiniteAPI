@@ -287,6 +287,8 @@ describe('durable history sync store across auth backends', () => {
 		}
 	})
 
+	// Explicit timeout: it opens a single-file and an eleven-file adapter, about 1 s alone and
+	// several seconds on a loaded host.
 	it('persists post-commit completion markers in every built-in backend', async () => {
 		const root = await mkdtemp(join(tmpdir(), 'history-sync-post-commit-'))
 		const assertMarker = async (store: HistorySyncStore, id: string) => {
@@ -308,7 +310,7 @@ describe('durable history sync store across auth backends', () => {
 		} finally {
 			await rm(root, { recursive: true, force: true })
 		}
-	})
+	}, 30_000)
 
 	it('prunes only committed jobs whose post-commit work completed', async () => {
 		const root = await mkdtemp(join(tmpdir(), 'history-sync-prune-'))

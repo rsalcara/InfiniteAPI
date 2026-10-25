@@ -20,13 +20,16 @@ import {
 	jidWithoutExplicitZeroDevice
 	//	transferDevice
 } from '../WABinary'
+import { InboundDecryptDurabilityError } from './auth-utils'
 import { compactError } from './error-log-utils'
 import { unpadRandomMax16 } from './generics'
 import {
 	type InboundDecryptJournal,
+	type InboundDecryptJournalEntry,
 	InboundDecryptJournalError,
 	inboundDecryptJournalKey,
-	InboundDecryptJournalWriteError
+	InboundDecryptJournalWriteError,
+	inboundJournalSourceChat
 } from './inbound-decrypt-journal'
 import type { ILogger } from './logger'
 import { rememberMessageEcho } from './message-echo-cache'
@@ -253,12 +256,20 @@ const storeMappingFromEnvelope = async (
 	sender: string,
 	repository: SignalRepositoryWithLIDStore,
 	decryptionJid: string,
-	logger: ILogger
+	logger: ILogger,
+	meId: string,
+	meLid: string
 ): Promise<void> => {
 	// TODO: Handle hosted IDs
-	const { senderAlt } = extractAddressingContext(stanza)
+	const senderAlt = authorLidHint(stanza)
 
-	if (senderAlt && isLidUser(senderAlt) && isPnUser(sender) && decryptionJid === sender) {
+	if (
+		senderAlt &&
+		isLidUser(senderAlt) &&
+		isPnUser(sender) &&
+		decryptionJid === sender &&
+		!mixesOwnIdentity(sender, senderAlt, meId, meLid)
+	) {
 		try {
 			await repository.lidMapping.storeLIDPNMappings([{ lid: senderAlt, pn: sender }])
 			await repository.migrateSession(sender, senderAlt)
@@ -319,6 +330,11 @@ export const DECRYPTION_RETRY_OPTIONS: RetryOptions = {
 	collectMetrics: false, // No Prometheus metrics
 	operationName: 'message_decryption',
 	shouldRetry: (error: Error, attempt: number) => {
+		// The auth connection refuses every atomic journal commit the same way, so a
+		// second decrypt would only repeat it. decryptWithJournal reports it as a
+		// key-commit InboundDecryptJournalError: the stanza stays unconfirmed (NACK).
+		if (error instanceof InboundDecryptDurabilityError) return false
+
 		const errorMsg = error?.message || ''
 
 		// Always retry on session record errors (session might be syncing)
@@ -440,6 +456,42 @@ export const extractAddressingContext = (stanza: BinaryNode) => {
 }
 
 /**
+ * True when exactly one of the two JIDs is the account itself (its PN or LID).
+ * Such a pair is never a LID<->PN alias: a self-sync copy names us as sender
+ * (`from`, `sender_pn`/`sender_lid`) and its peer in `recipient` and the
+ * `peer_recipient_*` hints, fields the app parses separately
+ * (LidMessageStanzaParser, `X/DI6.java:38-47`, 2.26.36.72).
+ */
+export const mixesOwnIdentity = (a: string, b: string, meId: string, meLid: string): boolean => {
+	const isOwn = (jid: string) => areJidsSameUser(jid, meId) || (!!meLid && areJidsSameUser(jid, meLid))
+	return isOwn(a) !== isOwn(b)
+}
+
+/**
+ * Alias of the chat of a copy we sent from another device: only the
+ * recipient's own hints, in the other addressing domain. `sender_pn` and
+ * `sender_lid` describe us; when the recipient's hints are missing (the app
+ * logs "missing peer_recipient_pn / peer_recipient_username", `DI6.java:54-56`)
+ * the copy has no alias.
+ */
+const selfSyncRecipientAlt = (stanza: BinaryNode, recipient: string): string | undefined =>
+	isLidUser(recipient) || isHostedLidUser(recipient)
+		? pnHint(stanza, 'peer_recipient_pn') || pnHint(stanza, 'recipient_pn')
+		: isPnUser(recipient) || isHostedPnUser(recipient)
+			? lidHint(stanza, 'peer_recipient_lid') || lidHint(stanza, 'recipient_lid')
+			: undefined
+
+/**
+ * Alias the stanza declares for its Signal author only: the participant/sender
+ * hints, never the `peer_recipient_*` fallback `extractAddressingContext` uses
+ * for the chat of a self-sync copy.
+ */
+const authorLidHint = (stanza: BinaryNode): string | undefined =>
+	extractAddressingContext(stanza).addressingMode === 'pn'
+		? lidHint(stanza, 'participant_lid') || lidHint(stanza, 'sender_lid')
+		: undefined
+
+/**
  * Decode the received node as a message.
  * @note this will only parse the message, not decrypt it
  */
@@ -500,6 +552,7 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 				)
 			} else {
 				chatId = recipient
+				addressingContext.senderAlt = selfSyncRecipientAlt(stanza, recipient)
 			}
 		} else {
 			// Peer-routed self stanzas (history sync, app-state sync, LID
@@ -586,6 +639,11 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 				: undefined
 	const publicChatId = jidWithoutExplicitZeroDevice(chatId)!
 	const publicParticipant = jidWithoutExplicitZeroDevice(participant)
+	// The alias belongs to the participant when there is one (group, broadcast,
+	// status), otherwise to the chat; it never pairs our identity with another.
+	const altOwner = publicParticipant || publicChatId
+	const declaredAlt = jidWithoutExplicitZeroDevice(addressingContext.senderAlt)
+	const keyAlt = declaredAlt && mixesOwnIdentity(altOwner, declaredAlt, meId, meLid) ? undefined : declaredAlt
 
 	// Direct chats only (msgType === 'chat'): on broadcast/newsletter the remoteJid is not a
 	// user, and `stanza.attrs.username` there is participant-level data, not the chat identity.
@@ -602,12 +660,12 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 
 	const key: WAMessageKey = {
 		remoteJid: publicChatId,
-		remoteJidAlt: !isJidGroup(publicChatId) ? jidWithoutExplicitZeroDevice(addressingContext.senderAlt) : undefined,
+		remoteJidAlt: !isJidGroup(publicChatId) ? keyAlt : undefined,
 		remoteJidUsername,
 		fromMe,
 		id: msgId,
 		participant: publicParticipant,
-		participantAlt: isJidGroup(publicChatId) ? jidWithoutExplicitZeroDevice(addressingContext.senderAlt) : undefined,
+		participantAlt: isJidGroup(publicChatId) ? keyAlt : undefined,
 		participantUsername,
 		addressingMode: addressingContext.addressingMode,
 		...(msgType === 'newsletter' && stanza.attrs.server_id ? { server_id: stanza.attrs.server_id } : {})
@@ -620,7 +678,12 @@ export function decodeMessageNode(stanza: BinaryNode, meId: string, meLid: strin
 		pushName: pushname,
 		broadcast: isJidBroadcast(from),
 		sts,
-		reportingTag
+		reportingTag,
+		// The app tells an admin revoke from a sender revoke by this attribute
+		// only (parsed as `C32827Edo.A00`; edit="8" goes to the admin-revoke
+		// decoder, any other value to the sender-revoke one: consumer 2.26.42.2
+		// `C31315Ds6.java:22`, `C31314Ds5.java:22`).
+		...(stanza.attrs.edit ? { stanzaEdit: stanza.attrs.edit } : {})
 	}
 
 	// Receipts echo `sts` and address the sending device (A00/A06); `readMessages`
@@ -688,7 +751,14 @@ export const decryptMessageNode = (
 	 * its plaintext before the key advance commits, and a decrypt that fails is
 	 * answered from the journal when the same ciphertext was decrypted before.
 	 */
-	decryptJournal?: InboundDecryptJournal
+	decryptJournal?: InboundDecryptJournal,
+	stageInboundDecrypt?: (entry: InboundDecryptJournalEntry) => void,
+	/**
+	 * The account the journal rows are written and read for
+	 * (`inboundJournalAccountKey`), `null` when it is unknown: a row another
+	 * account wrote is never answered (see `InboundDecryptJournal.get`).
+	 */
+	journalAccountKey?: string | null
 ) => {
 	const { fullMessage, author, sender } = decodeMessageNode(stanza, meId, meLid, logger)
 	/** Journal entries written or read for this stanza; the caller deletes them once it is confirmed. */
@@ -713,19 +783,38 @@ export const decryptMessageNode = (
 	): Promise<{ plaintext: Uint8Array; isJournalReplay: boolean }> => {
 		if (!decryptJournal || !stanza.attrs.id) return { plaintext: await run(), isJournalReplay: false }
 		const key = inboundDecryptJournalKey(stanza.attrs.id, ciphertext)
+		// Only the adapter-owned atomic journal proves the key advance committed.
+		if (stageInboundDecrypt) {
+			try {
+				const stored = await decryptJournal.getCommitted?.(key, journalAccountKey)
+				if (stored) {
+					decryptJournalKeys.push(key)
+					return { plaintext: stored, isJournalReplay: true }
+				}
+			} catch (err) {
+				throw new InboundDecryptJournalError('read', err)
+			}
+		}
+
 		let plaintextProduced = false
 		try {
 			const plaintext = await run(async plaintext => {
 				plaintextProduced = true
 				try {
-					await decryptJournal.put({
+					const entry: InboundDecryptJournalEntry = {
 						key,
 						stanzaId: stanza.attrs.id!,
-						chatJid: sender,
+						// The conversation, not the Signal sender: a self-sync row names its peer,
+						// so it still holds the right chat if its envelope is ever unreadable.
+						chatJid: inboundJournalSourceChat(stanza.attrs, sender),
 						senderJid: author,
 						e2eType,
-						plaintext
-					})
+						plaintext,
+						stanza,
+						...(journalAccountKey ? { accountKey: journalAccountKey } : {})
+					}
+					if (stageInboundDecrypt) stageInboundDecrypt(entry)
+					else await decryptJournal.put(entry)
 				} catch (err) {
 					throw new InboundDecryptJournalWriteError(err)
 				}
@@ -740,7 +829,7 @@ export const decryptMessageNode = (
 			if (plaintextProduced) throw new InboundDecryptJournalError('key-commit', original)
 			let journaled: Uint8Array | undefined
 			try {
-				journaled = await decryptJournal.get(key)
+				journaled = await decryptJournal.get(key, journalAccountKey)
 			} catch (readError) {
 				throw new InboundDecryptJournalError('read', readError)
 			}
@@ -811,7 +900,7 @@ export const decryptMessageNode = (
 
 					if (tag !== 'plaintext') {
 						// TODO: Handle hosted devices
-						await storeMappingFromEnvelope(stanza, author, repository, decryptionJid, logger)
+						await storeMappingFromEnvelope(stanza, author, repository, decryptionJid, logger, meId, meLid)
 					}
 
 					try {

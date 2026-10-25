@@ -1,4 +1,5 @@
 import type { proto } from '../../WAProto/index.js'
+import type { InboundDecryptJournal, InboundDecryptJournalEntry } from '../Utils/inbound-decrypt-journal'
 import type { AppStateSyncDevice, AppStateSyncKeyStore } from './AppStateSync'
 import type { AuthStateStorageMetadata } from './AuthCapabilities'
 import type { Contact } from './Contact'
@@ -261,6 +262,19 @@ type Awaitable<T> = T | Promise<T>
 export type SignalKeyStore = {
 	get<T extends keyof SignalDataTypeMap>(type: T, ids: string[]): Awaitable<{ [id: string]: SignalDataTypeMap[T] }>
 	set(data: SignalDataSet): Awaitable<void>
+	/** Owned by this exact adapter; commits Signal state and journal on one connection. */
+	inboundDecryptPersistence?: {
+		readonly journal: InboundDecryptJournal
+		/**
+		 * Throws the `InboundDecryptDurabilityError` that `commit` would refuse with
+		 * when the connection's journal mode has no crash recovery. Only reads the
+		 * connection (`commit` still raises `synchronous`). `makeSocket` calls it when
+		 * the socket would use the atomic journal, so that configuration fails before
+		 * connecting.
+		 */
+		assertCrashRecoverable?(): void
+		commit(mutations: SignalDataSet, entries: readonly InboundDecryptJournalEntry[]): Awaitable<void>
+	}
 	/** clear all the data in the store */
 	clear?(): Awaitable<void>
 	/**
@@ -319,6 +333,8 @@ export type TransactionScope = {
 
 export type SignalKeyStoreWithTransaction = SignalKeyStore & {
 	isInTransaction: () => boolean
+	/** Stage a journal entry in the active outermost transaction; never writes independently. */
+	stageInboundDecrypt?: (entry: InboundDecryptJournalEntry) => void
 	/**
 	 * Runs work without inheriting the current AsyncLocalStorage transaction.
 	 * Required for deferred callbacks (timers/socket cleanup) that must start a

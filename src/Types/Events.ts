@@ -15,6 +15,7 @@ import type {
 import type { Label } from './Label'
 import type { LabelAssociation } from './LabelAssociation'
 import type { MessageUpsertType, MessageUserReceiptUpdate, WAMessage, WAMessageKey, WAMessageUpdate } from './Message'
+import type { GroupReceiptAggregate } from './Message'
 import type { StartChatTrustSignalsState } from './Socket'
 import type { ConnectionState, NewChatMessageCapInfo } from './State'
 import type {
@@ -102,6 +103,8 @@ export type NativeAndroidIntegrityUpdate = {
 
 // TODO: refactor this mess
 export type BaileysEventMap = {
+	/** Additive per-message audience aggregate. Null all-flags mean unproven, not false. */
+	'message.group-receipt.aggregate': GroupReceiptAggregate
 	/** connection state has been updated -- WS closed, opened, connecting etc. */
 	'connection.update': Partial<ConnectionState>
 	/** Emitted once shortly after makeWASocket() returns, independently of connection state. */

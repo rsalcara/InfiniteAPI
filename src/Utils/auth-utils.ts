@@ -17,7 +17,8 @@ import type {
 } from '../Types'
 import { safeCacheSet as sharedSafeCacheSet } from './cache-utils'
 import { Curve, signedKeyPair } from './crypto'
-import { delay, generateRegistrationId } from './generics'
+import { BufferJSON, delay, generateRegistrationId } from './generics'
+import type { InboundDecryptJournalEntry } from './inbound-decrypt-journal'
 import { makeLockManager } from './lock-manager'
 import type { ILogger } from './logger'
 import { PreKeyManager } from './pre-key-manager'
@@ -53,6 +54,7 @@ import { isExpectedSocketTeardownError } from './socket-teardown'
 interface TransactionContext {
 	cache: SignalDataSet
 	mutations: SignalDataSet
+	journalEntries: InboundDecryptJournalEntry[]
 	dbQueries: number
 	heldLocks: Map<string, number>
 	sealed: boolean
@@ -94,6 +96,44 @@ const LEGACY_NAMESPACE = '__legacy__'
  */
 const lockKeyForRef = (namespace: string, id: string): string => `${namespace}\0${id}`
 const lockKeyForRecord = (r: RecordRef): string => lockKeyForRef(r.type, r.id)
+
+/**
+ * Thrown before anything is written when a SQLite auth adapter's connection
+ * cannot make an atomic inbound journal commit crash-atomic and durable: its
+ * `journal_mode` has no crash recovery (MEMORY on a database file, or OFF), or
+ * `synchronous` did not rise to FULL. It is a property of the connection, the
+ * same on every attempt, so it is not retried: {@link addTransactionCapability}
+ * and the decrypt retry pass it on at once.
+ *
+ * `keys.inboundDecryptPersistence.commit` of `useSqliteAuthState` and
+ * `useMultiDbSqliteAuthState` throws it. `makeSocket` throws it too, before
+ * connecting, when the socket would use the atomic journal (explicitly or by
+ * default) and the connection's journal mode already has no crash recovery. A
+ * refusal while receiving leaves the stanza unconfirmed: it is NACKed (500) for
+ * the server to redeliver. Use a journal mode with crash recovery (WAL, the
+ * default; DELETE, TRUNCATE or PERSIST), or `inboundDecryptJournalMode: 'ordered'`.
+ *
+ * Defined here, with the commit retry that recognizes it: the adapters already
+ * import this module.
+ */
+export class InboundDecryptDurabilityError extends Error {
+	readonly code = 'ERR_INBOUND_DECRYPT_DURABILITY'
+
+	constructor(
+		/** What the connection lacks. */
+		readonly requirement: 'journal_mode' | 'synchronous',
+		/** The connection's journal mode when `requirement` is `'journal_mode'`. */
+		readonly journalMode?: string
+	) {
+		super(
+			requirement === 'journal_mode'
+				? 'atomic inbound journal requires a journal_mode with crash recovery (wal, delete, truncate or persist); ' +
+						`the connection uses '${journalMode}'. Use one of those modes, or inboundDecryptJournalMode: 'ordered'`
+				: 'atomic inbound journal requires synchronous=FULL, and the level did not take effect on this connection'
+		)
+		this.name = 'InboundDecryptDurabilityError'
+	}
+}
 
 /**
  * Adds caching capability to a SignalKeyStore
@@ -193,7 +233,37 @@ export function makeCacheableSignalKeyStore(
 		await sharedSafeCacheSet(cache, key, value, logger, 'signalCache')
 	}
 
+	let cacheDisabled = false
+	const publish = async (data: SignalDataSet) => {
+		for (const type in data) {
+			for (const id in data[type as keyof SignalDataTypeMap]) {
+				const value = data[type as keyof SignalDataTypeMap]![id]
+				const key = getUniqueId(type, id)
+				await cache.del(key)
+				if (value !== null && value !== undefined) await cache.set(key, value)
+			}
+		}
+	}
+
 	return {
+		inboundDecryptPersistence: store.inboundDecryptPersistence
+			? {
+					journal: store.inboundDecryptPersistence.journal,
+					...(store.inboundDecryptPersistence.assertCrashRecoverable && {
+						assertCrashRecoverable: () => store.inboundDecryptPersistence!.assertCrashRecoverable!()
+					}),
+					commit: async (data, entries) => {
+						await store.inboundDecryptPersistence!.commit(data, entries)
+						// Failure cannot cause a recommit or expose an old cached ratchet.
+						try {
+							await publish(data)
+						} catch (err) {
+							cacheDisabled = true
+							logger?.warn({ err }, 'journal commit cache publication failed; wrapper cache disabled')
+						}
+					}
+				}
+			: undefined,
 		trustedContactTokens: store.trustedContactTokens
 			? {
 					authoritative: true,
@@ -213,11 +283,14 @@ export function makeCacheableSignalKeyStore(
 			: undefined,
 		prekeyUploads: store.prekeyUploads,
 		async get(type, ids) {
+			if (cacheDisabled) return store.get(type, ids)
 			const data: { [_: string]: SignalDataTypeMap[typeof type] } = {}
 			const idsToFetch: string[] = []
 
 			for (const id of ids) {
-				const item = await cache.get<SignalDataTypeMap[typeof type] | null>(getUniqueId(type, id))
+				const item = cacheDisabled
+					? undefined
+					: await cache.get<SignalDataTypeMap[typeof type] | null>(getUniqueId(type, id))
 				// Stage 5 null tombstone fix (adapted from upstream #2575):
 				// `null` is the SignalDataSet delete sentinel. A cached `null`
 				// must be treated as a miss — `get` returns "absent" by
@@ -399,9 +472,14 @@ export const addTransactionCapability = (
 	 * `[{__type__, sender-key}, {__type__, pre-key}]` and the symmetric
 	 * `[{__type__, pre-key}, {__type__, sender-key}]` from two concurrent
 	 * commits cannot deadlock.
+	 *
+	 * An {@link InboundDecryptDurabilityError} is rethrown on the attempt that
+	 * raised it, without a warn or a wait: the connection refuses every attempt
+	 * the same way, and the transaction's record locks stay held until this
+	 * returns.
 	 */
-	async function commitWithRetry(mutations: SignalDataSet): Promise<void> {
-		if (Object.keys(mutations).length === 0) {
+	async function commitWithRetry(mutations: SignalDataSet, entries: InboundDecryptJournalEntry[]): Promise<void> {
+		if (Object.keys(mutations).length === 0 && entries.length === 0) {
 			logger.trace('no mutations in transaction')
 			return
 		}
@@ -415,10 +493,13 @@ export const addTransactionCapability = (
 
 		for (let attempt = 0; attempt < maxCommitRetries; attempt++) {
 			try {
-				await locks.withLocks(lockRefs, () => state.set(mutations))
+				await locks.withLocks(lockRefs, () =>
+					entries.length ? state.inboundDecryptPersistence!.commit(mutations, entries) : state.set(mutations)
+				)
 				logger.trace({ mutationCount: Object.keys(mutations).length }, 'committed transaction')
 				return
 			} catch (error) {
+				if (error instanceof InboundDecryptDurabilityError) throw error
 				const retriesLeft = maxCommitRetries - attempt - 1
 				logger.warn(`failed to commit mutations, retries left=${retriesLeft}`)
 
@@ -432,6 +513,20 @@ export const addTransactionCapability = (
 	}
 
 	return {
+		inboundDecryptPersistence: state.inboundDecryptPersistence,
+		stageInboundDecrypt: state.inboundDecryptPersistence
+			? entry => {
+					const ctx = txStorage.getStore()
+					if (!ctx || ctx.sealed) throw new Error('journal staging requires an active transaction')
+					ctx.journalEntries.push({
+						...entry,
+						plaintext: new Uint8Array(entry.plaintext),
+						stanza: entry.stanza
+							? JSON.parse(JSON.stringify(entry.stanza, BufferJSON.replacer), BufferJSON.reviver)
+							: undefined
+					})
+				}
+			: undefined,
 		trustedContactTokens: state.trustedContactTokens,
 		prekeyUploads: state.prekeyUploads,
 		get: async (type, ids) => {
@@ -656,6 +751,7 @@ export const addTransactionCapability = (
 				const ctx: TransactionContext = {
 					cache: {},
 					mutations: {},
+					journalEntries: [],
 					dbQueries: 0,
 					heldLocks: new Map([[lockKey, 1]]),
 					sealed: false,
@@ -668,7 +764,7 @@ export const addTransactionCapability = (
 				try {
 					const result = await txStorage.run(ctx, work)
 					ctx.sealed = true
-					await commitWithRetry(ctx.mutations)
+					await commitWithRetry(ctx.mutations, ctx.journalEntries)
 					committed = true
 					for (const afterCommit of ctx.afterCommitCallbacks) await afterCommit()
 					logger.trace({ dbQueries: ctx.dbQueries }, 'transaction completed')
@@ -775,6 +871,7 @@ export const addTransactionCapability = (
 				const ctx: TransactionContext = {
 					cache: {},
 					mutations: {},
+					journalEntries: [],
 					dbQueries: 0,
 					heldLocks: new Map(newLockKeys.map(k => [k, 1] as [string, number])),
 					sealed: false,
@@ -787,7 +884,7 @@ export const addTransactionCapability = (
 				try {
 					const result = await txStorage.run(ctx, work)
 					ctx.sealed = true
-					await commitWithRetry(ctx.mutations)
+					await commitWithRetry(ctx.mutations, ctx.journalEntries)
 					committed = true
 					for (const afterCommit of ctx.afterCommitCallbacks) await afterCommit()
 					logger.trace({ dbQueries: ctx.dbQueries }, 'transactWith completed')

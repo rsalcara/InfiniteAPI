@@ -20,6 +20,7 @@ import {
 } from '../../Utils/inbound-decrypt-journal'
 import { InboundDecryptJournalBackend } from '../../Utils/multi-db-sqlite/inbound-decrypt-journal-backend'
 import { MultiDbSqliteStore } from '../../Utils/multi-db-sqlite/store'
+import { openSqliteDatabase } from '../../Utils/sqlite-driver'
 import type { BinaryNode } from '../../WABinary'
 
 /**
@@ -310,6 +311,37 @@ describe('inbound decrypt journal (A51-01)', () => {
 		const redelivered = await decode(groupStanza('J-GROUP', ciphertext), me.repository, journal)
 		expect(redelivered.fullMessage.messageStubType).toBeUndefined()
 		expect(redelivered.fullMessage.message?.conversation).toBe('group')
+		// The staged row names its conversation (the group), the member only as author.
+		expect([...entries.values()].map(entry => [entry.chatJid, entry.senderJid])).toEqual([[GROUP, SENDER_PN]])
+	})
+
+	it('stages the peer of a self-sync copy as the row chat, never our own sender identity', async () => {
+		const plaintext = padded('self-sync')
+		const repository = {
+			decryptMessage: async ({ onDecrypted }: { onDecrypted?: (value: Uint8Array) => Promise<void> }) => {
+				await onDecrypted?.(plaintext)
+				return plaintext
+			},
+			lidMapping: { getKnownLIDForPN: async () => null }
+		} as unknown as SignalRepositoryWithLIDStore
+		const { journal, entries } = makeJournal()
+		const peerLid = '100000000000077@lid'
+		const stanza: BinaryNode = {
+			tag: 'message',
+			attrs: {
+				id: 'J-SELF-SYNC',
+				from: `${ME_LID.split('@')[0]}:4@lid`,
+				recipient: peerLid,
+				peer_recipient_pn: '5511900000077@s.whatsapp.net',
+				sender_pn: ME_PN,
+				type: 'text',
+				t: '1770000000'
+			},
+			content: [{ tag: 'enc', attrs: { type: 'msg', v: '2' }, content: Buffer.from('self-sync cipher') }]
+		}
+		const decoded = await decode(stanza, repository, journal)
+		expect(decoded.fullMessage.message?.conversation).toBe('self-sync')
+		expect([...entries.values()].map(entry => [entry.chatJid, entry.senderJid])).toEqual([[peerLid, stanza.attrs.from]])
 	})
 
 	it.each([false, true])('retains normal older SKDM repair with journal enabled=%s', async journalEnabled => {
@@ -489,6 +521,27 @@ describe('InboundDecryptJournalBackend (axolotl.db)', () => {
 		backend.delete(['A:1'])
 		expect(backend.get('A:1')).toBeUndefined()
 		expect(backend.get('B:1')).toBeDefined()
+	})
+
+	it('falls back to listPending read-only when the legacy v6 schema has no retry columns', async () => {
+		const legacy = await openSqliteDatabase(join(dir, 'legacy-v6.db'), logger)
+		legacy.exec(`CREATE TABLE inbound_decrypt_journal (
+			journal_key TEXT PRIMARY KEY, stanza_id TEXT NOT NULL, chat_jid TEXT, sender_jid TEXT,
+			e2e_type TEXT NOT NULL, plaintext BLOB NOT NULL, create_time_ms INTEGER NOT NULL,
+			stanza_json TEXT, atomic_commit INTEGER NOT NULL DEFAULT 0
+		)`)
+		const backend = new InboundDecryptJournalBackend(legacy as never)
+		expect(backend.claimPending).toBeUndefined()
+		const stanza = directStanza('LEGACY:1', 'msg', new Uint8Array([1, 2, 3]))
+		backend.putCommitted({ ...entry('LEGACY:1', 'legacy'), stanza })
+		expect(backend.listPending('', 10)).toEqual([{ key: 'LEGACY:1', stanza }])
+		// Read-only compatibility: the backend never mutates a legacy schema.
+		const columns = (legacy.prepare('PRAGMA table_info(inbound_decrypt_journal)').all() as Array<{ name: string }>).map(
+			column => column.name
+		)
+		expect(columns).not.toContain('retry_attempts')
+		expect(columns).not.toContain('last_attempt_ms')
+		legacy.close()
 	})
 
 	it('survives a store reopen (it is not a transient table)', async () => {

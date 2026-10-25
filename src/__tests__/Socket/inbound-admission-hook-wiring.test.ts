@@ -2,9 +2,14 @@ import { jest } from '@jest/globals'
 import { randomBytes } from 'crypto'
 import { proto } from '../../../WAProto/index.js'
 import { DEFAULT_CONNECTION_CONFIG, NOISE_WA_HEADER } from '../../Defaults'
-import type { MessageAdmissionInfo, SignalKeyStore, WAMessage } from '../../Types'
+import type { MessageAdmissionInfo, RevokeAuthorization, SignalKeyStore, WAMessage, WAMessageKey } from '../../Types'
 import { initAuthCreds, makeCacheableSignalKeyStore } from '../../Utils/auth-utils'
-import type { InboundDecryptJournal } from '../../Utils/inbound-decrypt-journal'
+import { BufferJSON } from '../../Utils/generics'
+import {
+	type InboundDecryptJournal,
+	type InboundDecryptJournalEntry,
+	inboundDecryptJournalKey
+} from '../../Utils/inbound-decrypt-journal'
 import { deriveMessageSecretKey, encryptWithMessageSecretKey } from '../../Utils/message-secret-envelope'
 import type { BinaryNode } from '../../WABinary'
 import { decodeBinaryNode } from '../../WABinary'
@@ -530,102 +535,153 @@ describe('admitMessage: peer decrypt failure', () => {
 describe('admitMessage: raw REVOKE keys are normalized before durable snapshots', () => {
 	const GROUP = '120363000000000005@g.us'
 	const THIRD = '5511333333333@s.whatsapp.net'
-	const cases = [
+	// R13-R4-05: the admitted snapshot also carries the verdict processMessage reaches
+	// (revokeAuthorization). R13-R3-01: an admin revoke is an edit="8" stanza.
+	const cases: Array<{
+		name: string
+		chat: string
+		wire: WAMessageKey
+		expected: WAMessageKey
+		own?: boolean
+		edit?: string
+		verdict: RevokeAuthorization
+	}> = [
 		{
 			name: 'DM peer own',
 			chat: PEER_PN,
 			wire: { remoteJid: ME_PN, fromMe: true },
-			expected: { remoteJid: PEER_PN, fromMe: false }
+			expected: { remoteJid: PEER_PN, fromMe: false },
+			verdict: { authorized: true, admin: false, basis: 'one-to-one' }
 		},
 		{
+			// R11-R3-03: refused, a 1:1 revoke by the other party never reaches a
+			// message of ours; the snapshot still carries the resolved key.
 			name: 'DM peer false sparse',
 			chat: PEER_PN,
 			wire: { remoteJid: ME_PN, fromMe: false },
-			expected: { remoteJid: PEER_PN, fromMe: true }
+			expected: { remoteJid: PEER_PN, fromMe: true },
+			verdict: { authorized: false, reason: 'own-target-other-author' }
 		},
 		{
 			name: 'group peer own',
 			chat: GROUP,
 			wire: { remoteJid: GROUP, fromMe: true },
-			expected: { remoteJid: GROUP, fromMe: false, participant: PEER_PN }
+			expected: { remoteJid: GROUP, fromMe: false, participant: PEER_PN },
+			verdict: { authorized: true, admin: false, basis: 'claimed-author' }
 		},
 		{
 			name: 'admin on own PN',
 			chat: GROUP,
+			edit: '8',
 			wire: { remoteJid: GROUP, fromMe: false, participant: ME_PN },
-			expected: { remoteJid: GROUP, fromMe: true }
+			expected: { remoteJid: GROUP, fromMe: true },
+			verdict: { authorized: true, admin: true, basis: 'admin' }
 		},
 		{
 			name: 'admin on own LID',
 			chat: GROUP,
+			edit: '8',
 			wire: { remoteJid: GROUP, fromMe: false, participant: ME_LID },
-			expected: { remoteJid: GROUP, fromMe: true }
+			expected: { remoteJid: GROUP, fromMe: true },
+			verdict: { authorized: true, admin: true, basis: 'admin' }
 		},
 		{
 			name: 'admin on third',
 			chat: GROUP,
+			edit: '8',
 			wire: { remoteJid: GROUP, fromMe: false, participant: THIRD },
-			expected: { remoteJid: GROUP, fromMe: false, participant: THIRD }
+			expected: { remoteJid: GROUP, fromMe: false, participant: THIRD },
+			verdict: { authorized: true, admin: true, basis: 'admin' }
+		},
+		{
+			// R13-R3-01: the admin-shaped wire key alone is no admin revoke.
+			name: 'admin-shaped on own PN without edit',
+			chat: GROUP,
+			wire: { remoteJid: GROUP, fromMe: false, participant: ME_PN },
+			expected: { remoteJid: GROUP, fromMe: true },
+			verdict: { authorized: false, reason: 'own-target-other-author' }
+		},
+		{
+			// R13-R3-01: a member's revoke of another member's message.
+			name: 'member on third without edit',
+			chat: GROUP,
+			wire: { remoteJid: GROUP, fromMe: false, participant: THIRD },
+			expected: { remoteJid: GROUP, fromMe: false, participant: THIRD },
+			verdict: { authorized: false, reason: 'not-target-author' }
 		},
 		{
 			name: 'companion DM',
 			chat: PEER_PN,
 			own: true,
 			wire: { remoteJid: ME_PN, fromMe: true },
-			expected: { remoteJid: PEER_PN, fromMe: true }
+			expected: { remoteJid: PEER_PN, fromMe: true },
+			verdict: { authorized: true, admin: false, basis: 'own-identity' }
 		},
 		{
 			name: 'status special',
 			chat: PEER_PN,
 			wire: { remoteJid: 'status@broadcast', fromMe: true, participant: PEER_PN },
-			expected: { remoteJid: 'status@broadcast', fromMe: false, participant: PEER_PN }
+			expected: { remoteJid: 'status@broadcast', fromMe: false, participant: PEER_PN },
+			verdict: { authorized: true, admin: false, basis: 'claimed-author' }
 		}
 	]
 
-	it.each(cases)('$name: hook sees local target and untouched raw wire key', async ({ chat, wire, expected, own }) => {
-		const snapshots: WAMessage[] = []
-		const lookups: unknown[] = []
-		const { socket } = await makeSocket({
-			admitMessage: async (message: WAMessage) => {
-				snapshots.push(JSON.parse(JSON.stringify(message)))
-			},
-			getMessage: async (key: unknown) => {
-				lookups.push(key)
-				return { conversation: 'target' }
+	it.each(cases)(
+		'$name: hook sees local target, the verdict and untouched raw wire key',
+		async ({ chat, wire, expected, own, edit, verdict }) => {
+			const snapshots: WAMessage[] = []
+			const lookups: unknown[] = []
+			const { socket } = await makeSocket({
+				admitMessage: async (message: WAMessage) => {
+					snapshots.push(JSON.parse(JSON.stringify(message)))
+				},
+				getMessage: async (key: unknown) => {
+					lookups.push(key)
+					return { conversation: 'target' }
+				}
+			})
+			const client = latestClient()
+			const rawKey = { ...wire, id: 'WIRE-REVOKE-TARGET' }
+			const payload = Buffer.concat([
+				proto.Message.encode({
+					protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: rawKey }
+				}).finish(),
+				Buffer.from([1])
+			])
+			socket.signalRepository.decryptMessage = async () => payload
+			socket.signalRepository.decryptGroupMessage = async () => payload
+			const updates: unknown[] = []
+			socket.ev.on('messages.update', batch => updates.push(...batch))
+			client.emit('CB:message', {
+				tag: 'message',
+				attrs: {
+					id: 'WIRE-REVOKE',
+					from: own ? ME_PN : chat,
+					...(own ? { recipient: chat } : {}),
+					...(chat === GROUP ? { participant: PEER_PN } : {}),
+					...(edit ? { edit } : {}),
+					type: 'text',
+					t: '1789500001'
+				},
+				content: [{ tag: 'enc', attrs: { type: chat === GROUP ? 'skmsg' : 'msg' }, content: Buffer.from([1]) }]
+			})
+			await waitFor(() => successAcks(client).some(node => node.attrs.id === 'WIRE-REVOKE'))
+			expect(snapshots).toHaveLength(1)
+			expect(snapshots[0]!.normalizedRevokeTargetKey).toEqual({ ...expected, id: rawKey.id })
+			expect(snapshots[0]!.revokeAuthorization).toEqual(verdict)
+			expect(snapshots[0]!.stanzaEdit).toBe(edit)
+			expect(snapshots[0]!.message?.protocolMessage?.key).toEqual(rawKey)
+			if (!verdict.authorized) {
+				expect(lookups).not.toContainEqual({ ...expected, id: rawKey.id })
+				expect(updates).not.toContainEqual(expect.objectContaining({ key: { ...expected, id: rawKey.id } }))
+			} else {
+				expect(lookups).toContainEqual({ ...expected, id: rawKey.id })
+				expect(updates).toContainEqual(expect.objectContaining({ key: { ...expected, id: rawKey.id } }))
 			}
-		})
-		const client = latestClient()
-		const rawKey = { ...wire, id: 'WIRE-REVOKE-TARGET' }
-		const payload = Buffer.concat([
-			proto.Message.encode({
-				protocolMessage: { type: proto.Message.ProtocolMessage.Type.REVOKE, key: rawKey }
-			}).finish(),
-			Buffer.from([1])
-		])
-		socket.signalRepository.decryptMessage = async () => payload
-		socket.signalRepository.decryptGroupMessage = async () => payload
-		const updates: unknown[] = []
-		socket.ev.on('messages.update', batch => updates.push(...batch))
-		client.emit('CB:message', {
-			tag: 'message',
-			attrs: {
-				id: 'WIRE-REVOKE',
-				from: own ? ME_PN : chat,
-				...(own ? { recipient: chat } : {}),
-				...(chat === GROUP ? { participant: PEER_PN } : {}),
-				type: 'text',
-				t: '1789500001'
-			},
-			content: [{ tag: 'enc', attrs: { type: chat === GROUP ? 'skmsg' : 'msg' }, content: Buffer.from([1]) }]
-		})
-		await waitFor(() => successAcks(client).some(node => node.attrs.id === 'WIRE-REVOKE'))
-		expect(snapshots).toHaveLength(1)
-		expect(snapshots[0]!.normalizedRevokeTargetKey).toEqual({ ...expected, id: rawKey.id })
-		expect(snapshots[0]!.message?.protocolMessage?.key).toEqual(rawKey)
-		expect(lookups).toContainEqual({ ...expected, id: rawKey.id })
-		expect(updates).toContainEqual(expect.objectContaining({ key: { ...expected, id: rawKey.id } }))
-		await endSocket(socket)
-	})
+
+			await endSocket(socket)
+		}
+	)
 })
 
 describe('admitMessage: message-secret envelopes (encrypted comments/reactions)', () => {
@@ -1030,4 +1086,1095 @@ describe('inbound decrypt journal wiring (A51-01)', () => {
 
 		await endSocket(socket)
 	})
+})
+
+describe('atomic inbound journal configuration and local recovery', () => {
+	it('fails closed before allocating a socket when strict atomic mode has no capability', async () => {
+		const before = clients.length
+		await expect(makeSocket({ inboundDecryptJournalMode: 'atomic' })).rejects.toThrow('requires the journal owned')
+		expect(clients.length).toBe(before)
+	})
+
+	it.each([NaN, Infinity, -1, 4097, 1.5])(
+		'rejects invalid recovery budget %s before allocating a socket',
+		async limit => {
+			const before = clients.length
+			await expect(makeSocket({ inboundDecryptJournalRecoveryLimit: limit })).rejects.toThrow('integer from 0 to 4096')
+			expect(clients.length).toBe(before)
+		}
+	)
+
+	it('replays a persisted envelope on connection open without server redelivery or Signal decrypt', async () => {
+		const stanza = makeInboundDmLidStanza()
+		const { inboundDecryptJournalKey } = await import('../../Utils/inbound-decrypt-journal')
+		const child = (stanza.content as BinaryNode[]).find(node => node.tag === 'enc')!
+		const key = inboundDecryptJournalKey(stanza.attrs.id!, child.content as Uint8Array)
+		const entries = new Map([[key, makeEncryptedPayload()]])
+		const journal: InboundDecryptJournal = {
+			put: entry => {
+				entries.set(entry.key, entry.plaintext)
+			},
+			get: key => entries.get(key),
+			getCommitted: key => entries.get(key),
+			delete: keys => {
+				for (const key of keys) entries.delete(key)
+			},
+			listPending: (after, limit) =>
+				[...entries.keys()]
+					.filter(key => key > after)
+					.slice(0, limit)
+					.map(key => ({ key, stanza }))
+		}
+		const keys: SignalKeyStore = {
+			get: async () => ({}),
+			set: async () => {},
+			inboundDecryptPersistence: { journal, commit: async () => {} }
+		}
+		const creds = { ...initAuthCreds(), me: { id: ME_PN, name: 'recovery', lid: ME_LID } }
+		const admitMessage = jest.fn(async () => {})
+		const { socket } = await makeSocket({ auth: { creds, keys }, inboundDecryptJournalMode: 'atomic', admitMessage })
+		const decrypt = jest.fn(async () => {
+			throw new Error('must not decrypt trusted committed plaintext')
+		})
+		socket.signalRepository.decryptMessage = decrypt as never
+		socket.ev.emit('connection.update', { connection: 'open' })
+		await waitFor(() => successAcks(latestClient()).length > 0)
+		expect(admitMessage).toHaveBeenCalledTimes(1)
+		expect(decrypt).not.toHaveBeenCalled()
+		// Journal entry must be retired after ACK (delete-after-ack contract).
+		await waitFor(() => entries.size === 0)
+		expect(entries.size).toBe(0)
+	})
+
+	const waitForTrue = async (predicate: () => boolean, timeoutMs = 15000) => {
+		const startedAt = Date.now()
+		while (!predicate()) {
+			if (Date.now() - startedAt > timeoutMs) throw new Error('timed out waiting for recovery state')
+			await new Promise(resolve => setTimeout(resolve, 10))
+		}
+	}
+
+	const recoveryStanza = (id: string, from = PEER_LID, senderPn = PEER_PN): BinaryNode => {
+		const stanza = makeInboundDmLidStanza()
+		stanza.attrs = { ...stanza.attrs, id, from, sender_pn: senderPn }
+		return stanza
+	}
+
+	const makeRetryJournal = () => {
+		const rows = new Map<
+			string,
+			{ plaintext: Uint8Array; stanza: BinaryNode; attempts: number; lastAttemptMs: number }
+		>()
+		const claimOrders: string[][] = []
+		const journal: InboundDecryptJournal = {
+			hasPendingForChat: (chats, excluded) =>
+				[...rows].some(([key, row]) => !excluded.includes(key) && chats.includes(row.stanza.attrs.from!)),
+			claimPending: limit => {
+				const now = Date.now()
+				const claimed = [...rows.entries()]
+					.sort(
+						(a, b) =>
+							a[1].attempts - b[1].attempts ||
+							a[1].lastAttemptMs - b[1].lastAttemptMs ||
+							(a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+					)
+					.slice(0, limit)
+					.map(([key, row]) => {
+						// Durable claim before parse/handle, exactly like the backend.
+						row.attempts++
+						row.lastAttemptMs = now
+						return { key, stanza: row.stanza }
+					})
+				claimOrders.push(claimed.map(row => row.key))
+				return claimed
+			},
+			put: entry => {
+				const previous = rows.get(entry.key)
+				rows.set(entry.key, {
+					plaintext: entry.plaintext,
+					stanza: entry.stanza!,
+					attempts: previous?.attempts ?? 0,
+					lastAttemptMs: previous?.lastAttemptMs ?? 0
+				})
+			},
+			get: key => rows.get(key)?.plaintext,
+			getCommitted: key => rows.get(key)?.plaintext,
+			delete: keys => {
+				for (const key of keys) rows.delete(key)
+			}
+		}
+		return { journal, rows, claimOrders }
+	}
+
+	const addRow = (
+		{ journal }: ReturnType<typeof makeRetryJournal>,
+		stanza: BinaryNode,
+		ciphertext = makeEncryptedPayload()
+	) => {
+		const key = inboundDecryptJournalKey(stanza.attrs.id!, ciphertext)
+		journal.put({ key, stanzaId: stanza.attrs.id!, e2eType: 'msg', plaintext: makeEncryptedPayload(), stanza })
+		return key
+	}
+
+	const rowFor = (rows: ReturnType<typeof makeRetryJournal>['rows'], stanzaId: string) =>
+		[...rows.keys()].some(key => key.startsWith(stanzaId + ':'))
+
+	const atomicKeys = (journal: InboundDecryptJournal): SignalKeyStore =>
+		({
+			get: async () => ({}),
+			set: async () => {},
+			inboundDecryptPersistence: { journal, commit: async () => {} }
+		}) as unknown as SignalKeyStore
+
+	const recoverySocket = async (journal: InboundDecryptJournal, admitMessage: jest.Mock) => {
+		const creds = { ...initAuthCreds(), me: { id: ME_PN, name: 'recovery', lid: ME_LID } }
+		const { socket } = await makeSocket({
+			auth: { creds, keys: atomicKeys(journal) },
+			inboundDecryptJournalMode: 'atomic',
+			admitMessage
+		})
+		return { socket, client: latestClient() }
+	}
+
+	it('rotates a poisoned old key past the recovery quota while preserving pending evidence', async () => {
+		const retry = makeRetryJournal()
+		for (let index = 0; index < 256; index++) addRow(retry, recoveryStanza(`A:${String(index).padStart(3, '0')}`))
+		addRow(retry, recoveryStanza('Z:newer'))
+		const firstAdmitted: string[] = []
+		const poison = jest.fn(async (msg: { key: { id?: string | null } }) => {
+			const id = msg.key.id!
+			if (id.startsWith('A:')) throw new Error('poisoned payload')
+			firstAdmitted.push(id)
+		})
+		const { socket } = await recoverySocket(retry.journal, poison as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		// The old lexicographic head fills the whole first budget and every entry fails.
+		await waitForTrue(() => retry.claimOrders.length > 0 && retry.claimOrders[0]!.length === 256)
+		await waitForTrue(() => retry.rows.size === 257)
+		expect(retry.claimOrders[0]!.every(key => key.startsWith('A:'))).toBe(true)
+		expect(firstAdmitted).toEqual([])
+		expect(rowFor(retry.rows, 'A:000')).toBe(true) // no TTL/plain-text deletion on failure
+		await endSocket(socket)
+
+		// A fresh connection claims the fresh key before the retried poison backlog;
+		// the poison payloads keep failing so their rows stay pending evidence.
+		const secondAdmitted: string[] = []
+		const accept = jest.fn(async (msg: { key: { id?: string | null } }) => {
+			const id = msg.key.id!
+			if (id.startsWith('A:')) throw new Error('poisoned payload')
+			secondAdmitted.push(id)
+		})
+		const { socket: reopened } = await recoverySocket(retry.journal, accept as never)
+		reopened.ev.emit('connection.update', { connection: 'open' })
+		await waitForTrue(() => secondAdmitted.includes('Z:newer'))
+		expect(retry.claimOrders[1]![0]!.startsWith('Z:newer:')).toBe(true)
+		expect(rowFor(retry.rows, 'Z:newer')).toBe(false)
+		expect(rowFor(retry.rows, 'A:000')).toBe(true)
+		expect(rowFor(retry.rows, 'A:255')).toBe(true)
+		await endSocket(reopened)
+	}, 30000)
+
+	it('processes one split-stanza envelope once even when sibling child rows share the claim', async () => {
+		const retry = makeRetryJournal()
+		const firstChild = makeEncryptedPayload()
+		const secondChild = makeEncryptedPayload()
+		secondChild[0] = secondChild[0]! ^ 0x01
+		const split = recoveryStanza('SPLIT:1')
+		split.content = [
+			{ tag: 'enc', attrs: { type: 'msg' }, content: firstChild },
+			{ tag: 'enc', attrs: { type: 'msg' }, content: secondChild }
+		]
+		addRow(retry, split, firstChild)
+		addRow(retry, split, secondChild)
+		addRow(retry, recoveryStanza('SINGLE:1'))
+		const admitted: string[] = []
+		const admitMessage = jest.fn(async (msg: { key: { id?: string | null } }) => {
+			admitted.push(msg.key.id!)
+		})
+		const { socket, client } = await recoverySocket(retry.journal, admitMessage as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		await waitForTrue(() => admitted.length >= 2)
+		expect([...admitted].sort()).toEqual(['SINGLE:1', 'SPLIT:1'])
+		await waitForTrue(() => retry.rows.size === 0)
+		expect(admitted).toHaveLength(2)
+		// Both handlers finished past ACK/journal retirement before teardown.
+		await waitForTrue(() => successAcks(client).length === 2)
+		await endSocket(socket)
+	}, 30000)
+
+	it('admits unrelated live messages while a journal recovery admission is stuck', async () => {
+		const retry = makeRetryJournal()
+		addRow(retry, recoveryStanza('STUCK:1'))
+		let releaseStuck!: () => void
+		const admitted: string[] = []
+		const admitMessage = jest.fn(async (msg: { key: { id?: string | null } }) => {
+			admitted.push(msg.key.id!)
+			if (msg.key.id === 'STUCK:1') await new Promise<void>(resolve => (releaseStuck = resolve))
+		})
+		const { socket, client } = await recoverySocket(retry.journal, admitMessage as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		await waitForTrue(() => admitted.includes('STUCK:1'))
+		// Unrelated chat: it must not queue behind the stuck recovery entry.
+		client.emit('CB:message', recoveryStanza('LIVE:1', '207421150646275@lid', '5515991426668@s.whatsapp.net'))
+		await waitForTrue(() => admitted.includes('LIVE:1'))
+		expect(successAcks(client).map(node => node.attrs.id)).toContain('LIVE:1')
+		releaseStuck()
+		await endSocket(socket)
+	}, 30000)
+
+	it('orders pending X before newer live X while blocked Y and unrelated live Z progress independently', async () => {
+		const retry = makeRetryJournal()
+		const Y = '207421150646275@lid'
+		const Z = '207421150646276@lid'
+		addRow(retry, recoveryStanza('A:Y', Y, '5515991426668@s.whatsapp.net'))
+		addRow(retry, recoveryStanza('B:X'))
+		let releaseY!: () => void
+		let releaseX!: () => void
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+			if (msg.key.id === 'A:Y') await new Promise<void>(resolve => (releaseY = resolve))
+			if (msg.key.id === 'B:X') await new Promise<void>(resolve => (releaseX = resolve))
+		})
+		const { socket, client } = await recoverySocket(retry.journal, admit as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		// Dispatch immediately, including the async claim/preparation window.
+		client.emit('CB:message', recoveryStanza('C:X'))
+		client.emit('CB:message', recoveryStanza('D:Z', Z, '5515991426669@s.whatsapp.net'))
+		await waitForTrue(() => admitted.includes('A:Y') && admitted.includes('B:X') && admitted.includes('D:Z'))
+		expect(admitted).not.toContain('C:X')
+		releaseX()
+		await waitForTrue(() => admitted.includes('C:X'))
+		expect(admitted.indexOf('B:X')).toBeLessThan(admitted.indexOf('C:X'))
+		expect(rowFor(retry.rows, 'A:Y')).toBe(true)
+		releaseY()
+		await endSocket(socket)
+	}, 30000)
+
+	it('retains later recovered X after a failed recovered head while unrelated recovered Z progresses', async () => {
+		const retry = makeRetryJournal()
+		addRow(retry, recoveryStanza('A:failed-head'))
+		addRow(retry, recoveryStanza('B:later-recovered'))
+		addRow(retry, recoveryStanza('C:unrelated-recovered', '207421150646275@lid', '5515991426668@s.whatsapp.net'))
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+			if (msg.key.id === 'A:failed-head') throw new Error('head admission failed')
+		})
+		const { socket } = await recoverySocket(retry.journal, admit as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		await waitForTrue(() => admitted.includes('C:unrelated-recovered'))
+		await endSocket(socket)
+		expect(admitted).toEqual(expect.arrayContaining(['A:failed-head', 'C:unrelated-recovered']))
+		expect(admitted).not.toContain('B:later-recovered')
+		expect(rowFor(retry.rows, 'A:failed-head')).toBe(true)
+		expect(rowFor(retry.rows, 'B:later-recovered')).toBe(true)
+	})
+
+	it('retains recovered X behind a corrupt head with persisted source identity', async () => {
+		const retry = makeRetryJournal()
+		const bad = addRow(retry, recoveryStanza('A:corrupt-head'))
+		addRow(retry, recoveryStanza('B:later-recovered'))
+		addRow(retry, recoveryStanza('C:unrelated-recovered', '207421150646275@lid', '5515991426668@s.whatsapp.net'))
+		const claim = retry.journal.claimPending!
+		retry.journal.claimPending = async limit =>
+			(await claim(limit)).map(entry =>
+				entry.key === bad ? { key: bad, error: new Error('corrupt JSON'), chatJid: PEER_LID } : entry
+			)
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+		})
+		const { socket } = await recoverySocket(retry.journal, admit as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		await waitForTrue(() => admitted.includes('C:unrelated-recovered'))
+		await endSocket(socket)
+		expect(admitted).toEqual(['C:unrelated-recovered'])
+		expect(rowFor(retry.rows, 'A:corrupt-head')).toBe(true)
+		expect(rowFor(retry.rows, 'B:later-recovered')).toBe(true)
+	})
+
+	it('NACKs newer X after failed old X but admits unrelated Z and retains old evidence', async () => {
+		const retry = makeRetryJournal()
+		addRow(retry, recoveryStanza('B:failed'))
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+			if (msg.key.id === 'B:failed') throw new Error('old admission failed')
+		})
+		const { socket, client } = await recoverySocket(retry.journal, admit as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		client.emit('CB:message', recoveryStanza('C:blocked'))
+		client.emit('CB:message', recoveryStanza('D:other', '207421150646275@lid', '5515991426668@s.whatsapp.net'))
+		await waitForTrue(() => client.sentNodes.some(node => node.tag === 'ack' && node.attrs.id === 'C:blocked'))
+		await waitForTrue(() => admitted.includes('D:other'))
+		expect(admitted).toEqual(expect.arrayContaining(['B:failed', 'D:other']))
+		expect(admitted).not.toContain('C:blocked')
+		expect(client.sentNodes.find(node => node.tag === 'ack' && node.attrs.id === 'C:blocked')?.attrs.error).toBe('500')
+		expect(rowFor(retry.rows, 'B:failed')).toBe(true)
+		await endSocket(socket)
+	}, 30000)
+
+	it('fails closed for pending X outside the 256-row claim without blocking live Z', async () => {
+		const retry = makeRetryJournal()
+		for (let index = 0; index < 256; index++) {
+			addRow(
+				retry,
+				recoveryStanza(`A:${String(index).padStart(3, '0')}`, '207421150646275@lid', '5515991426668@s.whatsapp.net')
+			)
+		}
+
+		addRow(retry, recoveryStanza('B:outside'))
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+		})
+		const { socket, client } = await recoverySocket(retry.journal, admit as never)
+		socket.ev.emit('connection.update', { connection: 'open' })
+		client.emit('CB:message', recoveryStanza('C:blocked'))
+		client.emit('CB:message', recoveryStanza('D:other', '207421150646276@lid', '5515991426669@s.whatsapp.net'))
+		await waitForTrue(() => client.sentNodes.some(node => node.tag === 'ack' && node.attrs.id === 'C:blocked'))
+		await waitForTrue(() => admitted.includes('D:other'))
+		expect(retry.claimOrders[0]).toHaveLength(256)
+		expect(admitted).not.toContain('C:blocked')
+		expect(admitted).not.toContain('B:outside')
+		expect(client.sentNodes.find(node => node.tag === 'ack' && node.attrs.id === 'C:blocked')?.attrs.error).toBe('500')
+		expect(rowFor(retry.rows, 'B:outside')).toBe(true)
+		await endSocket(socket)
+	}, 30000)
+
+	it('defers incoming live X when a real SQLite self-sync row for X is outside the recovery claim', async () => {
+		const { openSqliteDatabase } = await import('../../Utils/sqlite-driver')
+		const { InboundDecryptJournalBackend, upgradeInboundJournalChatGuard } =
+			await import('../../Utils/multi-db-sqlite/inbound-decrypt-journal-backend')
+		const db = await openSqliteDatabase(':memory:', undefined, { driver: 'better-sqlite3' })
+		db.exec(`CREATE TABLE inbound_decrypt_journal (
+			journal_key TEXT PRIMARY KEY, stanza_id TEXT NOT NULL, chat_jid TEXT, sender_jid TEXT,
+			e2e_type TEXT NOT NULL, plaintext BLOB NOT NULL, create_time_ms INTEGER NOT NULL,
+			stanza_json TEXT, atomic_commit INTEGER NOT NULL DEFAULT 0,
+			retry_attempts INTEGER NOT NULL DEFAULT 0, last_attempt_ms INTEGER NOT NULL DEFAULT 0
+		)`)
+		upgradeInboundJournalChatGuard(db as never)
+		const journal = new InboundDecryptJournalBackend(db as never)
+		const claim = jest.spyOn(journal, 'claimPending')
+		for (let index = 0; index < 256; index++) {
+			const stanza = recoveryStanza(
+				`A:${String(index).padStart(3, '0')}`,
+				'207421150646275@lid',
+				'5515991426668@s.whatsapp.net'
+			)
+			journal.putCommitted({
+				key: inboundDecryptJournalKey(stanza.attrs.id!, makeEncryptedPayload()),
+				stanzaId: stanza.attrs.id!,
+				chatJid: stanza.attrs.from,
+				e2eType: 'msg',
+				plaintext: makeEncryptedPayload(),
+				stanza
+			})
+		}
+
+		const self = makeSelfSyncStanza()
+		self.attrs.id = 'Z:self-sync-outside'
+		const key = inboundDecryptJournalKey(self.attrs.id, makeEncryptedPayload())
+		journal.putCommitted({
+			key,
+			stanzaId: self.attrs.id,
+			chatJid: ME_LID,
+			e2eType: 'msg',
+			plaintext: makeEncryptedPayload(),
+			stanza: self
+		})
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+		})
+		const { socket, client } = await recoverySocket(journal, admit as never)
+		try {
+			socket.ev.emit('connection.update', { connection: 'open' })
+			client.emit('CB:message', recoveryStanza('LIVE:X'))
+			await waitForTrue(() => client.sentNodes.some(node => node.tag === 'ack' && node.attrs.id === 'LIVE:X'))
+			expect(claim.mock.results[0]!.value).toHaveLength(256)
+			expect(admitted).not.toContain('LIVE:X')
+			expect(client.sentNodes.find(node => node.tag === 'ack' && node.attrs.id === 'LIVE:X')?.attrs.error).toBe('500')
+			expect(journal.getCommitted(key)).toBeDefined()
+		} finally {
+			await endSocket(socket)
+			db.close()
+		}
+	}, 30000)
+
+	it('admits a live DM while the same member has a pending group row in real SQLite', async () => {
+		const { openSqliteDatabase } = await import('../../Utils/sqlite-driver')
+		const { InboundDecryptJournalBackend, upgradeInboundJournalChatGuard } =
+			await import('../../Utils/multi-db-sqlite/inbound-decrypt-journal-backend')
+		const db = await openSqliteDatabase(':memory:', undefined, { driver: 'better-sqlite3' })
+		db.exec(`CREATE TABLE inbound_decrypt_journal (
+			journal_key TEXT PRIMARY KEY, stanza_id TEXT NOT NULL, chat_jid TEXT, sender_jid TEXT,
+			e2e_type TEXT NOT NULL, plaintext BLOB NOT NULL, create_time_ms INTEGER NOT NULL,
+			stanza_json TEXT, atomic_commit INTEGER NOT NULL DEFAULT 0,
+			retry_attempts INTEGER NOT NULL DEFAULT 0, last_attempt_ms INTEGER NOT NULL DEFAULT 0
+		)`)
+		upgradeInboundJournalChatGuard(db as never)
+		const journal = new InboundDecryptJournalBackend(db as never)
+		// A pending group row whose stored chat_jid is the member. decodeMessageNode stores the
+		// group as chatJid, so the engine never writes this shape; the row only checks that the
+		// guard keys a group envelope by its `from`, not by the stored column.
+		const group: BinaryNode = {
+			tag: 'message',
+			attrs: { id: 'G:pending', from: '120363000000000088@g.us', participant: PEER_LID, type: 'text' },
+			content: []
+		}
+		const groupKey = inboundDecryptJournalKey(group.attrs.id!, makeEncryptedPayload())
+		journal.putCommitted({
+			key: groupKey,
+			stanzaId: group.attrs.id!,
+			chatJid: PEER_LID,
+			senderJid: PEER_LID,
+			e2eType: 'pkmsg',
+			plaintext: makeEncryptedPayload(),
+			stanza: group
+		})
+		expect(journal.hasPendingForChat(['120363000000000088@g.us'], [])).toBe(true)
+		const admitted: string[] = []
+		const admit = jest.fn(async (msg: WAMessage) => {
+			admitted.push(msg.key.id!)
+		})
+		const { socket, client } = await recoverySocket(journal, admit as never)
+		try {
+			client.emit('CB:message', recoveryStanza('LIVE:DM'))
+			await waitForTrue(() => client.sentNodes.some(node => node.tag === 'ack' && node.attrs.id === 'LIVE:DM'))
+			expect(
+				client.sentNodes.find(node => node.tag === 'ack' && node.attrs.id === 'LIVE:DM')?.attrs.error
+			).toBeUndefined()
+			expect(admitted).toContain('LIVE:DM')
+			// The group evidence is untouched.
+			expect(journal.getCommitted(groupKey)).toBeDefined()
+		} finally {
+			await endSocket(socket)
+			db.close()
+		}
+	}, 30000)
+
+	it('serializes a live redelivery of the same cipher with its journal replay through one admission gate', async () => {
+		const retry = makeRetryJournal()
+		addRow(retry, recoveryStanza('SAME:1'))
+		let active = 0
+		let maxActive = 0
+		const admitted: string[] = []
+		let release!: () => void
+		const admitMessage = jest.fn(async (msg: { key: { id?: string | null } }) => {
+			active++
+			maxActive = Math.max(maxActive, active)
+			admitted.push(msg.key.id!)
+			if (admitted.length === 1) {
+				// The recovery pass fails after holding the chat gate: the row stays
+				// pending and the live redelivery must answer it from the journal.
+				await new Promise<void>(resolve => (release = resolve))
+				active--
+				throw new Error('poisoned replay')
+			}
+
+			active--
+		})
+		const { socket, client } = await recoverySocket(retry.journal, admitMessage as never)
+		const decrypt = jest.fn(async () => {
+			throw new Error('same committed cipher must never re-enter the Signal ratchet')
+		})
+		socket.signalRepository.decryptMessage = decrypt as never
+		socket.ev.emit('connection.update', { connection: 'open' })
+		await waitForTrue(() => admitted.length === 1)
+		client.emit('CB:message', recoveryStanza('SAME:1'))
+		for (let index = 0; index < 100; index++) await new Promise(resolve => setImmediate(resolve))
+		expect(admitted).toHaveLength(1) // live waits on the same chat order gate
+		expect(retry.rows.size).toBe(1) // pending evidence preserved until a confirmed run
+		release()
+		await waitForTrue(() => admitted.length === 2)
+		expect(maxActive).toBe(1)
+		expect(decrypt).not.toHaveBeenCalled()
+		await waitForTrue(() => retry.rows.size === 0)
+		await endSocket(socket)
+	}, 30000)
+
+	// -------------------------------------------------------------------------
+	// Default SQLite journal behind the real socket pipeline, in every driver.
+	// Rows written by a "writer" socket go through the real decode staging and
+	// transaction capability, so they carry exactly the production row shape.
+	// -------------------------------------------------------------------------
+	const sqliteDrivers: Array<'better-sqlite3' | 'node:sqlite'> =
+		Number(process.versions.node.split('.')[0]) >= 22 ? ['better-sqlite3', 'node:sqlite'] : ['better-sqlite3']
+
+	const openRealJournal = async (driver: 'better-sqlite3' | 'node:sqlite') => {
+		const { openSqliteDatabase } = await import('../../Utils/sqlite-driver')
+		const { InboundDecryptJournalBackend, upgradeInboundJournalChatGuard } =
+			await import('../../Utils/multi-db-sqlite/inbound-decrypt-journal-backend')
+		const db = await openSqliteDatabase(':memory:', undefined, { driver })
+		db.exec(`CREATE TABLE inbound_decrypt_journal (
+			journal_key TEXT PRIMARY KEY, stanza_id TEXT NOT NULL, chat_jid TEXT, sender_jid TEXT,
+			e2e_type TEXT NOT NULL, plaintext BLOB NOT NULL, create_time_ms INTEGER NOT NULL,
+			stanza_json TEXT, atomic_commit INTEGER NOT NULL DEFAULT 0,
+			retry_attempts INTEGER NOT NULL DEFAULT 0, last_attempt_ms INTEGER NOT NULL DEFAULT 0
+		)`)
+		upgradeInboundJournalChatGuard(db as never)
+		return { db, journal: new InboundDecryptJournalBackend(db as never) }
+	}
+
+	type RealJournal = Awaited<ReturnType<typeof openRealJournal>>['journal']
+
+	/** lid-mapping rows exactly as LIDMappingStore persists them. */
+	const lidPair = (lid: string, pn: string): Record<string, string> => {
+		const lidUser = lid.split('@')[0]!
+		const pnUser = pn.split('@')[0]!
+		return { [pnUser]: lidUser, [`${lidUser}_reverse`]: pnUser }
+	}
+
+	const ackFor = (client: FakeSocketClient, id: string) =>
+		client.sentNodes.filter(node => node.tag === 'ack' && node.attrs.id === id)
+
+	type DecryptArgs = { ciphertext?: Uint8Array; msg?: Uint8Array; onDecrypted?: (value: Uint8Array) => Promise<void> }
+
+	/**
+	 * Atomic socket over a real SQLite journal: adapter commits land in the
+	 * backend (as both SQLite adapters do), decrypts stage through the real
+	 * transaction capability, and LID mappings come from the key store.
+	 */
+	const journalSocket = async (
+		journal: RealJournal,
+		admitMessage: jest.Mock,
+		lidMappings: Record<string, string> = {},
+		failCipher: (ciphertext: Uint8Array) => string | undefined = () => undefined
+	) => {
+		const keys = {
+			get: async (type: string, ids: string[]) =>
+				type === 'lid-mapping'
+					? Object.fromEntries(ids.filter(id => id in lidMappings).map(id => [id, lidMappings[id]]))
+					: {},
+			set: async () => {},
+			inboundDecryptPersistence: {
+				journal,
+				commit: async (_data: unknown, entries: readonly InboundDecryptJournalEntry[]) => {
+					for (const entry of entries) journal.putCommitted(entry)
+				}
+			}
+		} as unknown as SignalKeyStore
+		const creds = { ...initAuthCreds(), me: { id: ME_PN, name: 'journal', lid: ME_LID } }
+		const { socket, logger } = await makeSocket({
+			auth: { creds, keys },
+			inboundDecryptJournalMode: 'atomic',
+			admitMessage
+		})
+		const decrypt = async ({ ciphertext, msg, onDecrypted }: DecryptArgs) => {
+			const failure = failCipher((ciphertext ?? msg)!)
+			if (failure) throw new Error(failure)
+			return socket.authState.keys.transaction(async () => {
+				const plaintext = makeEncryptedPayload()
+				await onDecrypted?.(plaintext)
+				return plaintext
+			}, 'journal-wiring-decrypt')
+		}
+
+		socket.signalRepository.decryptMessage = decrypt as never
+		socket.signalRepository.decryptGroupMessage = decrypt as never
+		return { socket, client: latestClient(), logger }
+	}
+
+	const putRow = (journal: RealJournal, stanza: BinaryNode, child = 0) => {
+		const enc = (stanza.content as BinaryNode[]).filter(node => node.tag === 'enc')[child]!
+		const key = inboundDecryptJournalKey(stanza.attrs.id!, enc.content as Uint8Array)
+		// The shape decode-wa-message stages for a DM: chat = sender = envelope `from`.
+		journal.putCommitted({
+			key,
+			stanzaId: stanza.attrs.id!,
+			chatJid: stanza.attrs.from,
+			senderJid: stanza.attrs.participant ?? stanza.attrs.from,
+			e2eType: 'msg',
+			plaintext: makeEncryptedPayload(),
+			stanza
+		})
+		return key
+	}
+
+	const encChild = (content: Uint8Array = makeEncryptedPayload(), type = 'msg'): BinaryNode => ({
+		tag: 'enc',
+		attrs: { type },
+		content
+	})
+
+	const B_LID = '207421150646299@lid'
+	const B_PN = '5515991426699@s.whatsapp.net'
+	const selfSyncTo = (id: string, recipient: string, recipientPn: string): BinaryNode => ({
+		tag: 'message',
+		attrs: {
+			id,
+			from: ME_LID,
+			recipient,
+			peer_recipient_pn: recipientPn,
+			// The account's own number: an alias of the sender, never of the chat.
+			sender_pn: ME_PN,
+			addressing_mode: 'lid',
+			type: 'chat',
+			t: '1789500000'
+		},
+		content: [encChild()]
+	})
+	const selfSyncMappings = { ...lidPair(ME_LID, ME_PN), ...lidPair(PEER_LID, PEER_PN), ...lidPair(B_LID, B_PN) }
+
+	/** Writer socket: a real live decrypt commits the row, then admission rejects it. */
+	const commitThroughRejectedAdmission = async (
+		journal: RealJournal,
+		stanzas: BinaryNode[],
+		lidMappings: Record<string, string> = {},
+		failCipher?: (ciphertext: Uint8Array) => string | undefined
+	) => {
+		const reject = jest.fn(async () => {
+			throw new Error('consumer spool unavailable')
+		})
+		const writer = await journalSocket(journal, reject as never, lidMappings, failCipher)
+		for (const stanza of stanzas) {
+			writer.client.emit('CB:message', stanza)
+			await waitForTrue(() => ackFor(writer.client, stanza.attrs.id!).length > 0)
+		}
+
+		await endSocket(writer.socket)
+		return writer.client
+	}
+
+	it.each(sqliteDrivers)(
+		'%s: a stuck recovered self-sync chat never holds a different self-sync chat (F03)',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let releaseA: (() => void) | undefined
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				await commitThroughRejectedAdmission(journal, [selfSyncTo('SS:A', PEER_LID, PEER_PN)], selfSyncMappings)
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+					if (msg.key.id === 'SS:A') await new Promise<void>(resolve => (releaseA = resolve))
+				})
+				const opened = await journalSocket(journal, admit as never, selfSyncMappings)
+				socket = opened.socket
+				const { client } = opened
+				socket.ev.emit('connection.update', { connection: 'open' })
+				await waitForTrue(() => admitted.includes('SS:A'))
+				// Chat B: same sender (us) and same sender_pn, different conversation.
+				client.emit('CB:message', selfSyncTo('SS:B', B_LID, B_PN))
+				// Chat A again, PN-addressed and carrying our own LID as sender alias.
+				client.emit('CB:message', {
+					tag: 'message',
+					attrs: {
+						id: 'SS:A2',
+						from: ME_PN,
+						recipient: PEER_PN,
+						sender_lid: ME_LID,
+						addressing_mode: 'pn',
+						type: 'chat',
+						t: '1789500001'
+					},
+					content: [encChild()]
+				})
+				await waitForTrue(() => admitted.includes('SS:B'))
+				await waitForTrue(() => ackFor(client, 'SS:B').length > 0)
+				expect(ackFor(client, 'SS:B')[0]!.attrs.error).toBeUndefined()
+				for (let index = 0; index < 100; index++) await new Promise(resolve => setImmediate(resolve))
+				// The same conversation (known PN<->LID mapping) still waits for its older row.
+				expect(admitted).not.toContain('SS:A2')
+				releaseA!()
+				await waitForTrue(() => admitted.includes('SS:A2'))
+				expect(admitted.indexOf('SS:A')).toBeLessThan(admitted.indexOf('SS:A2'))
+				await waitForTrue(() => journal.claimPending!(10).length === 0)
+			} finally {
+				releaseA?.()
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a corrupt self-sync head holds only its own conversation, never other self-sync chats (F03/F04)',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				await commitThroughRejectedAdmission(journal, [selfSyncTo('SS:A', PEER_LID, PEER_PN)], selfSyncMappings)
+				db.prepare("UPDATE inbound_decrypt_journal SET stanza_json = '{broken' WHERE stanza_id = 'SS:A'").run()
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never, selfSyncMappings)
+				socket = opened.socket
+				const { client } = opened
+				socket.ev.emit('connection.update', { connection: 'open' })
+				client.emit('CB:message', selfSyncTo('SS:B', B_LID, B_PN))
+				client.emit('CB:message', selfSyncTo('SS:A2', PEER_LID, PEER_PN))
+				await waitForTrue(() => ackFor(client, 'SS:B').length > 0 && ackFor(client, 'SS:A2').length > 0)
+				expect(ackFor(client, 'SS:B')[0]!.attrs.error).toBeUndefined()
+				expect(admitted).toEqual(['SS:B'])
+				// Its own conversation stays behind the retained corrupt evidence.
+				expect(ackFor(client, 'SS:A2')[0]!.attrs.error).toBe('500')
+				await endSocket(socket)
+				socket = undefined
+				const [head] = journal.claimPending!(10)
+				expect(head?.error).toBeDefined()
+				// The persisted identity is the conversation, not our own sender identity.
+				expect(head?.chatJid).toBe(PEER_LID)
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a stuck broadcast-list row never holds the DM chat of its member',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let releaseList: (() => void) | undefined
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				const list: BinaryNode = {
+					tag: 'message',
+					attrs: {
+						id: 'L:broadcast-list',
+						from: '1789500000@broadcast',
+						participant: PEER_LID,
+						participant_pn: PEER_PN,
+						addressing_mode: 'lid',
+						type: 'text',
+						t: '1789500000'
+					},
+					content: [encChild(makeEncryptedPayload(), 'skmsg')]
+				}
+				putRow(journal, list)
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+					if (msg.key.id === 'L:broadcast-list') await new Promise<void>(resolve => (releaseList = resolve))
+				})
+				const opened = await journalSocket(journal, admit as never, lidPair(PEER_LID, PEER_PN))
+				socket = opened.socket
+				const { client } = opened
+				socket.ev.emit('connection.update', { connection: 'open' })
+				await waitForTrue(() => admitted.includes('L:broadcast-list'))
+				// A DM from the same member is another conversation.
+				client.emit('CB:message', recoveryStanza('D:member-dm'))
+				await waitForTrue(() => admitted.includes('D:member-dm'))
+				await waitForTrue(() => ackFor(client, 'D:member-dm').length > 0)
+				expect(ackFor(client, 'D:member-dm')[0]!.attrs.error).toBeUndefined()
+			} finally {
+				releaseList?.()
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: recovery replays one chat in persisted write order, not stanza-id order',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				// Fresh rows tie on retry state, so the claim falls back to journal_key order.
+				const older = putRow(journal, recoveryStanza('Z:written-first'))
+				const newer = putRow(journal, recoveryStanza('A:written-second'))
+				db.prepare('UPDATE inbound_decrypt_journal SET create_time_ms = ? WHERE journal_key = ?').run(1_000, older)
+				db.prepare('UPDATE inbound_decrypt_journal SET create_time_ms = ? WHERE journal_key = ?').run(2_000, newer)
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never)
+				socket = opened.socket
+				socket.ev.emit('connection.update', { connection: 'open' })
+				await waitForTrue(() => admitted.length === 2)
+				expect(admitted).toEqual(['Z:written-first', 'A:written-second'])
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	const malformedEnvelopes: Array<[string, (stanza: BinaryNode) => string]> = [
+		['an empty object', () => '{}'],
+		['JSON null', () => 'null'],
+		['an array', () => '[]'],
+		['another tag', stanza => JSON.stringify({ ...stanza, tag: 'receipt' }, BufferJSON.replacer)],
+		[
+			'no stanza id',
+			stanza => JSON.stringify({ ...stanza, attrs: { ...stanza.attrs, id: undefined } }, BufferJSON.replacer)
+		],
+		[
+			'the id of another stanza',
+			stanza => JSON.stringify({ ...stanza, attrs: { ...stanza.attrs, id: 'A:other' } }, BufferJSON.replacer)
+		],
+		[
+			'an invalid sender',
+			stanza => JSON.stringify({ ...stanza, attrs: { ...stanza.attrs, from: 'not-a-jid' } }, BufferJSON.replacer)
+		],
+		['no cipher child for its row', stanza => JSON.stringify({ ...stanza, content: [] }, BufferJSON.replacer)]
+	]
+
+	it.each(sqliteDrivers.flatMap(driver => malformedEnvelopes.map(([name, make]) => [driver, name, make] as const)))(
+		'%s: a JSON-valid envelope with %s holds its chat exactly like corrupt JSON (F04)',
+		async (driver, _name, make) => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			const OTHER_LID = '207421150646275@lid'
+			try {
+				const bad = putRow(journal, recoveryStanza('A:bad'))
+				const later = putRow(journal, recoveryStanza('B:later'))
+				putRow(journal, recoveryStanza('C:other', OTHER_LID, '5515991426668@s.whatsapp.net'))
+				db.prepare('UPDATE inbound_decrypt_journal SET stanza_json = ? WHERE journal_key = ?').run(
+					make(recoveryStanza('A:bad')),
+					bad
+				)
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never)
+				socket = opened.socket
+				const { client } = opened
+				socket.ev.emit('connection.update', { connection: 'open' })
+				client.emit('CB:message', recoveryStanza('D:live-same-chat'))
+				client.emit('CB:message', recoveryStanza('E:live-other', '207421150646276@lid', '5515991426669@s.whatsapp.net'))
+				await waitForTrue(() => admitted.includes('C:other') && admitted.includes('E:live-other'))
+				await waitForTrue(() => ackFor(client, 'D:live-same-chat').length > 0)
+				// Newer live work of the held chat is deferred; nothing of it is admitted.
+				expect(ackFor(client, 'D:live-same-chat')[0]!.attrs.error).toBe('500')
+				expect([...admitted].sort()).toEqual(['C:other', 'E:live-other'])
+				// The malformed envelope is never interpreted: no ACK/NACK under its id or a forged one.
+				expect(ackFor(client, 'A:bad')).toEqual([])
+				expect(ackFor(client, 'A:other')).toEqual([])
+				await endSocket(socket)
+				socket = undefined
+				// Evidence retained; every claimed row carries its persisted chat identity.
+				expect(journal.getCommitted(bad)).toBeDefined()
+				expect(journal.getCommitted(later)).toBeDefined()
+				const claimed = journal.claimPending!(10)
+				expect(claimed.map(row => [row.key, row.chatJid]).sort()).toEqual(
+					[
+						[bad, PEER_LID],
+						[later, PEER_LID]
+					].sort()
+				)
+				const head = claimed.find(row => row.key === bad)!
+				expect(head.error).toBeDefined()
+				expect(head.stanza).toBeUndefined()
+				expect(claimed.find(row => row.key === later)!.stanza?.attrs.id).toBe('B:later')
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a corrupt status row holds only later rows of its own poster',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			const status = (id: string, poster: string, posterPn: string): BinaryNode => ({
+				tag: 'message',
+				attrs: {
+					id,
+					from: 'status@broadcast',
+					participant: poster,
+					participant_pn: posterPn,
+					addressing_mode: 'lid',
+					type: 'text',
+					t: String(Math.floor(Date.now() / 1000))
+				},
+				content: [encChild(makeEncryptedPayload(), 'skmsg')]
+			})
+			try {
+				const QUEUE = [
+					status('S:1-corrupt', PEER_LID, PEER_PN),
+					status('S:2-same-poster', PEER_LID, PEER_PN),
+					status('S:3-other-poster', B_LID, B_PN)
+				]
+				// decode-wa-message stages status children with chat = status@broadcast, sender = poster.
+				const keys = QUEUE.map(stanza => putRow(journal, stanza))
+				db.prepare("UPDATE inbound_decrypt_journal SET stanza_json = '{broken' WHERE journal_key = ?").run(keys[0])
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never)
+				socket = opened.socket
+				socket.ev.emit('connection.update', { connection: 'open' })
+				await waitForTrue(() => admitted.includes('S:3-other-poster'))
+				for (let index = 0; index < 100; index++) await new Promise(resolve => setImmediate(resolve))
+				expect(admitted).toEqual(['S:3-other-poster'])
+				expect(journal.getCommitted(keys[1]!)).toBeDefined()
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a redelivery of an envelope recovery already confirmed is acknowledged, not NACKed',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				putRow(journal, recoveryStanza('R:dup'))
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				// The ratchet already consumed this cipher in the previous process.
+				const opened = await journalSocket(journal, admit as never, {}, () => 'Key used already or never filled')
+				socket = opened.socket
+				const { client } = opened
+				socket.ev.emit('connection.update', { connection: 'open' })
+				// The server still holds the unacknowledged stanza and redelivers it.
+				client.emit('CB:message', recoveryStanza('R:dup'))
+				await waitForTrue(() => ackFor(client, 'R:dup').length === 2)
+				expect(ackFor(client, 'R:dup').map(node => node.attrs.error)).toEqual([undefined, undefined])
+				expect(admitted).toEqual(['R:dup'])
+				expect(journal.claimPending!(10)).toEqual([])
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a partial decrypt answered with a NACK releases its chat guard and keeps the decrypted child',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			const GROUP = '120363000000000099@g.us'
+			const groupStanza = (id: string, children: BinaryNode[]): BinaryNode => ({
+				tag: 'message',
+				attrs: { id, from: GROUP, participant: PEER_LID, addressing_mode: 'lid', type: 'text', t: '1789500003' },
+				content: children
+			})
+			const consumedSkdm = Buffer.from([0xee, 0x01])
+			try {
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never, {}, cipher =>
+					cipher[0] === 0xee ? 'Key used already or never filled' : undefined
+				)
+				socket = opened.socket
+				const { client } = opened
+				// The pkmsg was already consumed; the skmsg decrypts and is committed.
+				client.emit(
+					'CB:message',
+					groupStanza('G:partial', [encChild(consumedSkdm, 'pkmsg'), encChild(makeEncryptedPayload(), 'skmsg')])
+				)
+				await waitForTrue(() => ackFor(client, 'G:partial').length > 0)
+				expect(ackFor(client, 'G:partial')[0]!.attrs.error).toBe('487')
+				const kept = inboundDecryptJournalKey('G:partial', makeEncryptedPayload())
+				expect(journal.getCommitted(kept)).toBeDefined()
+				// The group is not held hostage by evidence no redelivery will retire.
+				client.emit('CB:message', groupStanza('G:next', [encChild(makeEncryptedPayload(), 'skmsg')]))
+				await waitForTrue(() => ackFor(client, 'G:next').length > 0)
+				expect(ackFor(client, 'G:next')[0]!.attrs.error).toBeUndefined()
+				expect(admitted).toEqual(['G:next'])
+				expect(journal.getCommitted(kept)).toBeDefined()
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a released partial envelope is not replayed by recovery while later rows of its chat progress',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				const partial = recoveryStanza('P:partial')
+				partial.content = [encChild(), encChild(Buffer.from([0xbd, 0x01]))]
+				const writerClient = await commitThroughRejectedAdmission(
+					journal,
+					[partial, recoveryStanza('C:after-partial')],
+					{},
+					cipher => (cipher[0] === 0xbd ? 'Bad MAC' : undefined)
+				)
+				// The partial stanza ended as a CIPHERTEXT placeholder with a retry request.
+				expect(ackFor(writerClient, 'P:partial')[0]!.attrs.error).toBe('500')
+				const kept = inboundDecryptJournalKey('P:partial', makeEncryptedPayload())
+				expect(journal.getCommitted(kept)).toBeDefined()
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never, {}, cipher =>
+					cipher[0] === 0xbd ? 'Bad MAC' : undefined
+				)
+				socket = opened.socket
+				const { client } = opened
+				const upserts: WAMessage[] = []
+				socket.ev.on('messages.upsert', ({ messages }) => upserts.push(...messages))
+				socket.ev.emit('connection.update', { connection: 'open' })
+				await waitForTrue(() => admitted.includes('C:after-partial'))
+				for (let index = 0; index < 100; index++) await new Promise(resolve => setImmediate(resolve))
+				// No second placeholder, retry request or NACK for the already-settled envelope.
+				expect(ackFor(client, 'P:partial')).toEqual([])
+				expect(client.sentNodes.filter(node => node.tag === 'receipt' && node.attrs.type === 'retry')).toEqual([])
+				expect(upserts.filter(message => message.key.id === 'P:partial')).toEqual([])
+				// Its decrypted child stays available for an exact-cipher redelivery.
+				expect(journal.getCommitted(kept)).toBeDefined()
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
+
+	it.each(sqliteDrivers)(
+		'%s: a failed recovery claim keeps the per-chat guard instead of NACKing every live chat',
+		async driver => {
+			const { db, journal } = await openRealJournal(driver)
+			let socket: Awaited<ReturnType<typeof journalSocket>>['socket'] | undefined
+			try {
+				const pending = putRow(journal, recoveryStanza('P:pending'))
+				db.exec(
+					"CREATE TRIGGER fail_claim BEFORE UPDATE OF retry_attempts ON inbound_decrypt_journal BEGIN SELECT RAISE(ABORT, 'claim busy'); END"
+				)
+				const admitted: string[] = []
+				const admit = jest.fn(async (msg: WAMessage) => {
+					admitted.push(msg.key.id!)
+				})
+				const opened = await journalSocket(journal, admit as never)
+				socket = opened.socket
+				const { client } = opened
+				socket.ev.emit('connection.update', { connection: 'open' })
+				client.emit('CB:message', recoveryStanza('X:same-chat'))
+				client.emit('CB:message', recoveryStanza('Y:other-chat', '207421150646276@lid', '5515991426669@s.whatsapp.net'))
+				await waitForTrue(() => ackFor(client, 'X:same-chat').length > 0 && ackFor(client, 'Y:other-chat').length > 0)
+				expect(ackFor(client, 'X:same-chat')[0]!.attrs.error).toBe('500')
+				expect(ackFor(client, 'Y:other-chat')[0]!.attrs.error).toBeUndefined()
+				expect(admitted).toEqual(['Y:other-chat'])
+				expect(journal.getCommitted(pending)).toBeDefined()
+				expect(db.prepare('SELECT retry_attempts FROM inbound_decrypt_journal').get()).toEqual({ retry_attempts: 0 })
+			} finally {
+				if (socket) await endSocket(socket)
+				db.close()
+			}
+		},
+		60000
+	)
 })

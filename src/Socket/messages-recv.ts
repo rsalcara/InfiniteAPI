@@ -1,7 +1,7 @@
 /* eslint-disable max-depth, @typescript-eslint/no-unused-vars */
 import NodeCache from '@cacheable/node-cache'
 import { Boom } from '@hapi/boom'
-import { randomBytes } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import Long from 'long'
 import { proto } from '../../WAProto/index.js'
 import {
@@ -91,11 +91,22 @@ import {
 } from '../Utils'
 import { logMessageReceived, logTcToken } from '../Utils/baileys-logger'
 import { makeBlocklistStore } from '../Utils/blocklist-dhash'
-import { isRecoverableLidSelfSyncStanza } from '../Utils/decode-wa-message'
+import { isRecoverableLidSelfSyncStanza, mixesOwnIdentity } from '../Utils/decode-wa-message'
 import { applyDeviceListDelta } from '../Utils/device-list-delta'
+import { socketGroupAggregateQueues } from '../Utils/group-aggregate-queue'
+import { socketGroupReceiptAggregates } from '../Utils/group-receipt-aggregate'
 import {
 	DEFAULT_INBOUND_DECRYPT_JOURNAL_RETENTION_MS,
-	type InboundDecryptJournal
+	type InboundDecryptJournal,
+	type InboundDecryptJournalConversationDetach,
+	type InboundDecryptJournalEntry,
+	inboundDecryptJournalKey,
+	type InboundDecryptJournalPending,
+	inboundJournalAccountKey,
+	inboundJournalDeclaredLid,
+	inboundJournalInFlight,
+	inboundJournalSourceChat,
+	parseInboundJournalEnvelope
 } from '../Utils/inbound-decrypt-journal'
 import { makeLockManager } from '../Utils/lock-manager'
 import { makeKeyedOrderGate, makeMutex } from '../Utils/make-mutex'
@@ -136,7 +147,7 @@ import {
 	recordMessageReceived,
 	recordMessageRetry
 } from '../Utils/prometheus-metrics.js'
-import { isExpectedSocketTeardownError } from '../Utils/socket-teardown'
+import { createExpectedSocketTeardownError, isExpectedSocketTeardownError } from '../Utils/socket-teardown'
 import { buildAckStanza } from '../Utils/stanza-ack'
 import {
 	isRegularUser,
@@ -217,7 +228,7 @@ const summarizeInboundNode = (node: BinaryNode) => ({
 		: []
 })
 import { extractGroupMetadata } from './groups'
-import { createInboundTaskAdmission } from './inbound-task-admission'
+import { createInboundTaskAdmission, DEFAULT_INBOUND_TASK_DRAIN_TIMEOUT_MS } from './inbound-task-admission'
 import { makeMessagesSocket } from './messages-send'
 
 // Set imutável de valores válidos do enum (port de upstream `c89d97b13b`,
@@ -411,18 +422,41 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		() => new SignalTypedBackend((config.multiDbStore as MultiDbSqliteStore).handle('axolotl.db'))
 	)
 
-	// A51-01: plaintext journal for inbound Signal decrypts. Defaults to the
-	// axolotl.db table next to the Signal state when the multi-db store is wired;
-	// `inboundDecryptJournal: false` turns it off, a custom one replaces it.
+	// A51-01: plaintext journal for inbound Signal decrypts. Defaults to the auth key
+	// adapter's own journal (`keys.inboundDecryptPersistence`; committed with the
+	// Signal state unless `inboundDecryptJournalMode: 'ordered'`) when it has one,
+	// otherwise to the axolotl.db table when the multi-db store is wired;
+	// `inboundDecryptJournal: false` turns it off and a custom one replaces it
+	// (ordered journal-before-key persistence).
+	const journalRecoveryLimit = config.inboundDecryptJournalRecoveryLimit ?? 256
+	if (!Number.isInteger(journalRecoveryLimit) || journalRecoveryLimit < 0 || journalRecoveryLimit > 4096) {
+		throw new Error('inboundDecryptJournalRecoveryLimit must be an integer from 0 to 4096')
+	}
+
+	const ownedInboundPersistence = authState.keys.inboundDecryptPersistence
 	const inboundDecryptJournal: InboundDecryptJournal | undefined =
 		config.inboundDecryptJournal === false
 			? undefined
 			: (config.inboundDecryptJournal ??
+				ownedInboundPersistence?.journal ??
 				initOptionalMirror(
 					'axolotl.db.inbound_decrypt_journal',
 					'no_inbound_decrypt_journal',
 					() => new InboundDecryptJournalBackend((config.multiDbStore as MultiDbSqliteStore).handle('axolotl.db'))
 				))
+	const atomicInboundJournal =
+		config.inboundDecryptJournalMode !== 'ordered' &&
+		!!ownedInboundPersistence &&
+		inboundDecryptJournal === ownedInboundPersistence.journal &&
+		typeof authState.keys.stageInboundDecrypt === 'function'
+	if (config.inboundDecryptJournalMode === 'atomic' && !atomicInboundJournal) {
+		throw new Error('atomic inbound journal requires the journal owned by this auth key adapter')
+	}
+
+	// Every mode: prune() only drops rows no local replay can use (no envelope,
+	// ordered rather than committed with the Signal state, released after a
+	// confirmed outcome, or excluded by the account binding); pending atomic
+	// envelopes are kept.
 	if (inboundDecryptJournal?.prune) {
 		const retentionMs = config.inboundDecryptJournalRetentionMs ?? DEFAULT_INBOUND_DECRYPT_JOURNAL_RETENTION_MS
 		Promise.resolve()
@@ -431,6 +465,56 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				if (pruned) logger.info({ pruned }, 'pruned stale inbound decrypt journal entries')
 			})
 			.catch(err => logger.warn({ err }, 'failed to prune inbound decrypt journal'))
+	}
+
+	// Rows are bound to the account that decrypted them (its Signal identity key).
+	let journalAccountMemo: { identity?: Uint8Array; key?: string } = {}
+	const journalAccountKey = () => {
+		const identity = authState.creds.signedIdentityKey?.public
+		if (journalAccountMemo.identity !== identity) {
+			journalAccountMemo = { identity, key: inboundJournalAccountKey(identity) }
+		}
+
+		return journalAccountMemo.key
+	}
+
+	// The claim conversation a row is written with: the LID its envelope declares
+	// for its own chat, never the account's own LID for another chat.
+	const journalConversationOf = (entry: InboundDecryptJournalEntry) => {
+		const attrs = entry.stanza?.attrs
+		if (!attrs) return null
+		const source = entry.chatJid ?? inboundJournalSourceChat(attrs, attrs.from)
+		return inboundJournalDeclaredLid(attrs, source, [authState.creds.me?.id, authState.creds.me?.lid]) ?? null
+	}
+
+	const stageInboundDecrypt =
+		atomicInboundJournal && authState.keys.stageInboundDecrypt
+			? (entry: InboundDecryptJournalEntry) =>
+					authState.keys.stageInboundDecrypt!({
+						...entry,
+						accountKey: entry.accountKey ?? journalAccountKey(),
+						conversationJid: entry.conversationJid === undefined ? journalConversationOf(entry) : entry.conversationJid
+					})
+			: undefined
+	// Rows of a previous account (or written before the binding) are excluded once,
+	// durably, before this socket claims or guards anything. Recovery awaits it.
+	// Journal reads do not depend on it: decrypts and recovery pass this account
+	// (null when unknown) with every read, so the SQLite journals never answer a
+	// row bound to another account, also before or without the binding (rows
+	// without an account keep develop's reads, and only after a failed decrypt).
+	let journalAccountBinding: Promise<void> | undefined
+	if (atomicInboundJournal && config.admitMessage && inboundDecryptJournal?.bindAccount) {
+		const accountKey = journalAccountKey()
+		if (accountKey) {
+			journalAccountBinding = Promise.resolve()
+				.then(() => inboundDecryptJournal.bindAccount!(accountKey))
+				.then(excluded => {
+					if (excluded) {
+						logger.warn({ excluded }, 'inbound journal rows of another account excluded from recovery; rows retained')
+					}
+				})
+			journalAccountBinding.catch(err => logger.warn({ err }, 'failed to bind the inbound journal to this account'))
+		}
 	}
 
 	// Per-socket cache of Meta AI / FBID bot message secrets (msmsg). Bounded by
@@ -3908,6 +3992,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 								const resolvedReceiptUserJid =
 									(await resolveLidToPn(attrs.participant, lidMapping, logger)) || jidNormalizedUser(attrs.participant)
 								const normalizedReceiptUserJid = jidNormalizedUser(resolvedReceiptUserJid)
+
 								ev.emit(
 									'message-receipt.update',
 									ids.map(id => ({
@@ -3918,6 +4003,37 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 										}
 									}))
 								)
+
+								// Preserve legacy publication before optional aggregate work. Ingest is constant-size;
+								// only targeted reconciliation/publication runs on later event-loop turns.
+								if (isJidGroup(remoteJid) && key.fromMe && attrs.type !== 'read-self' && attrs.type !== 'played-self') {
+									const ledger = socketGroupReceiptAggregates.get(sock)
+									const queue = socketGroupAggregateQueues.get(sock)
+									for (const id of ids) {
+										try {
+											ledger?.ingestReceipt({ ...key, id }, attrs.participant, receiptKindFromReceiptType(attrs.type))
+										} catch (error) {
+											logger.warn({ error }, 'group receipt evidence unavailable')
+										}
+
+										// Always publish after ingest, even if ingest threw (cap → unknown transition).
+										try {
+											queue?.publication({ ...key, id })
+										} catch (error) {
+											logger.warn({ error }, 'group receipt publication unavailable')
+										}
+									}
+
+									// The resolved pair heals mappings the ledger never received (e.g. learned before
+									// it existed); the queue keeps only pairs that can still change alias state.
+									if (isAnyLidUser(attrs.participant) && isAnyPnUser(normalizedReceiptUserJid)) {
+										try {
+											queue?.aliases([{ lid: attrs.participant, pn: normalizedReceiptUserJid }])
+										} catch (error) {
+											logger.warn({ error }, 'group receipt alias reconciliation unavailable')
+										}
+									}
+								}
 
 								// Mirrors status-view receipts into status.db. Never allowed
 								// to affect receipt processing: best-effort side channel,
@@ -4061,12 +4177,28 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const handleNotification = async (node: BinaryNode) => {
+	const handleNotification = async (node: BinaryNode, parked = false) => {
 		const rawRemoteJid = node.attrs.from
 		const remoteJid = jidWithoutExplicitZeroDevice(rawRemoteJid)
 		if (shouldIgnoreJid(remoteJid!) && remoteJid !== S_WHATSAPP_NET) {
 			logger.trace({ remoteJid }, 'ignored notification')
 			await sendMessageAck(node)
+			return
+		}
+
+		try {
+			const journalGroup = !parked && isJidGroup(remoteJid) && atomicInboundJournal && !!config.admitMessage
+			if (journalGroup && node.attrs.offline && (await parkOfflineGroupNotification(node))) return
+			// A live notification of a group follows the group's recovered or parked work,
+			// the same wait its live messages take.
+			if (journalGroup && !node.attrs.offline) await (await journalGroupTask(node)).task
+		} catch (err) {
+			if (!isExpectedSocketTeardownError(err)) throw err
+			// Not processed and not acknowledged: the server redelivers it.
+			logger.debug(
+				{ id: node.attrs.id },
+				'socket closed before inbound journal recovery; notification left for redelivery'
+			)
 			return
 		}
 
@@ -4115,14 +4247,226 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const handleMessage = async (node: BinaryNode) => {
+	const journalRecoveryEnabled =
+		atomicInboundJournal && !!inboundDecryptJournal && !!config.admitMessage && journalRecoveryLimit > 0
+	let startJournalPreparation: ((preparation: Promise<void>) => void) | undefined
+	let abortJournalPreparation: ((err: Error) => void) | undefined
+	/**
+	 * Settles once this socket's recovery snapshot is prepared. It is armed on
+	 * `connection: open`, or already at login success for a registration-seeded
+	 * primary (which waits for its active-mode IQ before `open`), so stanzas the
+	 * server sends in that window also wait for it. Teardown rejects it with the
+	 * expected teardown error, so that work stops without confirming anything and
+	 * stays eligible for redelivery.
+	 */
+	let journalPreparation: Promise<void> | undefined
+	const armJournalPreparation = () => {
+		if (!journalRecoveryEnabled || journalPreparation) return
+		journalPreparation = new Promise<void>((resolve, reject) => {
+			startJournalPreparation = preparation => preparation.then(resolve, reject)
+			abortJournalPreparation = reject
+		})
+		journalPreparation.catch(() => {})
+	}
+
+	const journalFailedChats = new Set<string>()
+	const journalChatTasks = new Map<string, Promise<void>>()
+	/** Cipher keys of envelopes this socket's recovery admitted, confirmed and retired. */
+	const journalRecoveredKeys = new Set<string>()
+	/** Cipher keys whose recovered envelope settled as a confirmed CIPHERTEXT placeholder. */
+	const journalSettledKeys = new Set<string>()
+	/**
+	 * Cipher keys this socket confirmed whose row deletion failed. They no longer
+	 * defer live work of their chat; bounded, so a failing store degrades to the
+	 * SQL guard (NACK 500 inside its window) instead of growing without limit.
+	 */
+	const journalConfirmedKeys = new Set<string>()
+	const JOURNAL_CONFIRMED_KEYS_MAX = 1024
+	/** Live stanzas of one chat take their turn here on arrival, before any alias lookup. */
+	const journalArrivalGate = makeKeyedOrderGate()
+	const journalInFlight = inboundDecryptJournal ? inboundJournalInFlight(inboundDecryptJournal) : undefined
+
+	/** Publishes a chat task under every key and forgets it once it settles. */
+	const setJournalChatTask = (keys: readonly string[], task: Promise<void>) => {
+		for (const key of keys) journalChatTasks.set(key, task)
+		void task.then(() => {
+			for (const key of keys) if (journalChatTasks.get(key) === task) journalChatTasks.delete(key)
+		})
+	}
+
+	/**
+	 * Normalized identities of one conversation: the chat plus, for a user chat,
+	 * the PN/LID aliases the envelope declares for it and the known local
+	 * mappings. A local mapping outranks an envelope hint it contradicts: a hint is
+	 * dropped when this chat maps to another identity, or when the hinted identity
+	 * maps to another chat, so a stanza that names another peer's identity never
+	 * couples that peer. Without a mapping the hint is taken as declared. Our own
+	 * account joins only our own self chat: a self-sync copy names us as sender
+	 * (from/sender_pn/sender_lid), and keying on that would chain every self-sync
+	 * conversation behind one another.
+	 */
+	const journalChatAliases = async (chat: string | undefined, wireAliases: ReadonlyArray<string | undefined>) => {
+		const target = jidNormalizedUser(chat)
+		const aliases = new Set<string>(target ? [target] : [])
+		const targetIsLid = isAnyLidUser(target)
+		if (!targetIsLid && !isAnyPnUser(target)) return aliases
+		const own = [authState.creds.me?.id, authState.creds.me?.lid].map(jid => jidNormalizedUser(jid)).filter(Boolean)
+		const ownChat = own.includes(target)
+		const admissible = (jid: string | null | undefined) => {
+			const alias = jidNormalizedUser(jid ?? undefined)
+			if (!alias || (!isAnyLidUser(alias) && !isAnyPnUser(alias))) return undefined
+			return ownChat || !own.includes(alias) ? alias : undefined
+		}
+
+		const knownAliasOf = async (jid: string) =>
+			jidNormalizedUser((isAnyLidUser(jid) ? await getKnownPNForLID(jid) : await getKnownLIDForPN(jid)) ?? undefined)
+		const mapped = await knownAliasOf(target)
+		// The envelope's hints for this chat are in the other addressing domain.
+		for (const hint of new Set(wireAliases)) {
+			const alias = admissible(hint)
+			if (!alias || isAnyLidUser(alias) === targetIsLid || aliases.has(alias)) continue
+			if (mapped && mapped !== alias) continue
+			const reverse = await knownAliasOf(alias)
+			if (reverse && reverse !== target) continue
+			aliases.add(alias)
+		}
+
+		const mappedAlias = admissible(mapped)
+		if (mappedAlias) aliases.add(mappedAlias)
+		return aliases
+	}
+
+	/**
+	 * Recovery-task keys and live-guard identities of an envelope. The source chat
+	 * follows `inboundJournalSourceChat` (the SQL guard's rule): the recipient of a
+	 * self-sync copy with that recipient's hints, the group/broadcast of a member's
+	 * stanza, otherwise the sender with its hint. Status shares one chat across
+	 * posters, so its tasks are keyed per poster and its aliases.
+	 */
+	const journalSourceChat = async (node: BinaryNode) => {
+		const { attrs } = node
+		const chat = inboundJournalSourceChat(attrs, attrs.from)
+		const senderAlt = extractAddressingContext(node).senderAlt
+		const journalJids = [
+			...(await journalChatAliases(
+				chat,
+				chat === attrs.recipient
+					? [attrs.peer_recipient_pn, attrs.peer_recipient_lid, attrs.recipient_pn, attrs.recipient_lid]
+					: [senderAlt]
+			))
+		]
+		const statusChat = journalJids.find(jid => isJidStatusBroadcast(jid))
+		if (!statusChat) return { keys: journalJids, journalJids }
+		const posters = await journalChatAliases(attrs.participant, [senderAlt])
+		const keys = [...posters].map(poster => `${statusChat}:${poster}`)
+		return { keys: keys.length ? keys : [`${statusChat}:unknown`], journalJids }
+	}
+
+	/**
+	 * Task keys a recovery row holds when its envelope cannot be used: its
+	 * persisted chat identity (and the persisted poster for status). Never throws,
+	 * so one unreadable row cannot fail the whole preparation.
+	 */
+	const persistedJournalSourceKeys = async (entry: InboundDecryptJournalPending): Promise<string[]> => {
+		const chat = jidNormalizedUser(entry.chatJid)
+		if (!chat) return []
+		const poster = jidNormalizedUser(entry.senderJid)
+		try {
+			if (!isJidStatusBroadcast(chat)) return [...(await journalChatAliases(chat, []))]
+			const posters = await journalChatAliases(poster, [])
+			return posters.size ? [...posters].map(alias => `${chat}:${alias}`) : [`${chat}:unknown`]
+		} catch {
+			return [isJidStatusBroadcast(chat) ? `${chat}:${poster || 'unknown'}` : chat]
+		}
+	}
+
+	type JournalOrdering = Awaited<ReturnType<typeof journalSourceChat>>
+
+	/**
+	 * An offline node whose chat still has an earlier task (a recovered row or an
+	 * earlier parked node) continues outside the sequential offline drain, chained
+	 * behind that task, so it never stalls offline work of other chats. Later work
+	 * of the same chat chains behind it. Teardown starts nothing new: the node is
+	 * not confirmed and the server redelivers it.
+	 */
+	const parkOfflineNode = (
+		label: string,
+		keys: readonly string[],
+		previous: ReadonlyArray<Promise<void>>,
+		run: () => Promise<void>
+	): void => {
+		let start!: (run: boolean) => void
+		const decision = new Promise<boolean>(resolve => (start = resolve))
+		const parked = decision.then(async go => {
+			if (!go) return
+			await Promise.all(previous)
+			// Same error boundary as the offline drain itself.
+			await run().catch(err => onUnexpectedError(err instanceof Error ? err : new Error(String(err)), label))
+		})
+		setJournalChatTask(keys, parked)
+		const tracked = inboundTaskAdmission.track(label, () => {
+			start(true)
+			return parked
+		})
+		if (!tracked) start(false)
+	}
+
+	const parkOfflineMessage = (node: BinaryNode, ordering: JournalOrdering, previous: ReadonlyArray<Promise<void>>) =>
+		parkOfflineNode('processing parked offline message', ordering.keys, previous, () =>
+			handleMessage(node, false, ordering)
+		)
+
+	/**
+	 * The group's latest recovery or parked task, once this socket's preparation
+	 * settled (recovery tasks exist only then); wrapped, so awaiting this lookup
+	 * never waits for the task itself. Teardown rejects with the expected teardown
+	 * error: the notification is neither processed nor acknowledged.
+	 */
+	const journalGroupTask = async (node: BinaryNode): Promise<{ task?: Promise<void> }> => {
+		await journalPreparation?.catch(err => {
+			if (isExpectedSocketTeardownError(err)) throw err
+		})
+		return { task: journalChatTasks.get(jidNormalizedUser(node.attrs.from)) }
+	}
+
+	/**
+	 * The sequential offline drain keeps the server's order between a group's
+	 * messages and its notifications. An offline notification of a group whose
+	 * messages are still parked behind a recovered row (or an earlier parked
+	 * node) is parked the same way, behind them. Returns whether it was parked.
+	 */
+	const parkOfflineGroupNotification = async (node: BinaryNode): Promise<boolean> => {
+		const { task: previous } = await journalGroupTask(node)
+		if (!previous) return false
+		parkOfflineNode('processing parked offline notification', [jidNormalizedUser(node.attrs.from)], [previous], () =>
+			handleNotification(node, true)
+		)
+		return true
+	}
+
+	const handleMessage = async (node: BinaryNode, recoveringJournal = false, parkedOrdering?: JournalOrdering) => {
 		const canonicalRemoteJid = jidWithoutExplicitZeroDevice(node.attrs.from)
 		if (shouldIgnoreJid(canonicalRemoteJid!) && canonicalRemoteJid !== S_WHATSAPP_NET) {
 			logger.trace({ from: node.attrs.from }, 'ignored message')
 			// Send a clean ACK (no error code) so the server considers the
 			// message delivered. Using error 500 (UnhandledError) previously
 			// caused the server to retry delivery, generating duplicate traffic.
-			await sendMessageAck(node)
+			const ignoredAck = await sendMessageAck(node)
+			// A recovered envelope of a chat the consumer now ignores is confirmed and
+			// nothing will admit it: release its rows (kept until the retention prune,
+			// never claimed or guarding again) instead of replaying it on every pass.
+			if (recoveringJournal && ignoredAck && inboundDecryptJournal?.releasePendingGuard && node.attrs.id) {
+				const ignoredKeys = getBinaryNodeChildren(node, 'enc')
+					.filter(child => child.content instanceof Uint8Array)
+					.map(child => inboundDecryptJournalKey(node.attrs.id!, child.content as Uint8Array))
+				try {
+					await inboundDecryptJournal.releasePendingGuard(ignoredKeys)
+					for (const key of ignoredKeys) journalSettledKeys.add(key)
+				} catch (err) {
+					logger.warn({ err, msgId: node.attrs.id }, 'failed to release inbound journal rows of an ignored chat')
+				}
+			}
+
 			return
 		}
 
@@ -4147,6 +4491,50 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					? `${liveChatOrderTarget}:${jidNormalizedUser(canonicalStatusParticipant) || 'unknown'}`
 					: jidNormalizedUser(liveChatOrderTarget)
 				: undefined
+
+		let pendingJournalChat: JournalOrdering | undefined = parkedOrdering
+		let releaseJournalArrival: (() => void) | undefined
+		if (!recoveringJournal && !parkedOrdering && atomicInboundJournal && inboundDecryptJournal && config.admitMessage) {
+			// The arrival turn is taken synchronously, before any await, so the async
+			// alias lookups below cannot reorder two live stanzas of one chat. It is a
+			// separate gate: recovery tasks never take it, so waiting for one here
+			// cannot deadlock with the live order gate they use.
+			const arrival = liveChatOrderKey ? journalArrivalGate.acquire(liveChatOrderKey) : undefined
+			try {
+				releaseJournalArrival = await arrival
+				await journalPreparation?.catch(err => {
+					// No recovery tasks exist for this socket. The bounded per-chat lookup
+					// below still defers live work behind pending rows of its own chat;
+					// without that lookup there is no per-chat barrier, so stay deferred.
+					if (isExpectedSocketTeardownError(err) || !inboundDecryptJournal.hasPendingForChat) throw err
+				})
+				if (!inboundDecryptJournal.hasPendingForChat) await journalRecovery
+				pendingJournalChat = await journalSourceChat(node)
+				const previous = pendingJournalChat.keys
+					.map(key => journalChatTasks.get(key))
+					.filter((task): task is Promise<void> => !!task)
+				if (node.attrs.offline && previous.length) {
+					parkOfflineMessage(node, pendingJournalChat, previous)
+					return
+				}
+
+				await Promise.all(previous)
+			} catch (err) {
+				releaseJournalArrival?.()
+				if (isExpectedSocketTeardownError(err)) {
+					logger.debug(
+						{ msgId: node.attrs.id },
+						'socket closed before inbound journal recovery; stanza left for redelivery'
+					)
+					return
+				}
+
+				logger.warn({ err }, 'inbound journal ordering unavailable; deferring live stanza')
+				await sendMessageAck(node, NACK_REASONS.UnhandledError)
+				return
+			}
+		}
+
 		let releaseLiveChatOrder: (() => void) | undefined
 		if (liveChatOrderKey) {
 			const liveChatOrderWaitStartedAt = Date.now()
@@ -4166,8 +4554,13 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				)
 			}, LIVE_CHAT_ORDER_GATE_WAIT_LOG_INTERVAL_MS)
 			liveChatOrderWaitTimer.unref?.()
+			// acquire() registers the live order turn synchronously; from here on that
+			// turn, not the arrival turn, keeps this stanza ahead of the next one.
+			const liveChatOrderTurn = liveChatOrderGate.acquire(liveChatOrderKey)
+			releaseJournalArrival?.()
+			releaseJournalArrival = undefined
 			try {
-				releaseLiveChatOrder = await liveChatOrderGate.acquire(liveChatOrderKey)
+				releaseLiveChatOrder = await liveChatOrderTurn
 			} finally {
 				clearInterval(liveChatOrderWaitTimer)
 			}
@@ -4191,6 +4584,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		// setup / alt-mapping / migrateSession / normalizeMessageJids / the mutex body
 		// previously left the message un-acked and the server retrying forever.
 		let acked = false
+		let releaseJournalInFlight: (() => void) | undefined
 
 		try {
 			// decryptMessageNode runs decodeMessageNode, which can throw synchronously on a
@@ -4210,7 +4604,9 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				logger,
 				msmsgSecretCache,
 				config.onMessageQuarantine,
-				inboundDecryptJournal
+				inboundDecryptJournal,
+				stageInboundDecrypt,
+				journalAccountKey() ?? null
 			)
 			// Retry/PDO state is staged from the raw decoded key and must be completed
 			// with that same identity. normalizeMessageJids can rewrite remoteJid and
@@ -4241,9 +4637,18 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			// and each fired the migration. The lock serializes the whole
 			// read-then-write so only one branch runs through the migration
 			// and the others see the post-mapping state.
-			if (!!alt) {
+			const aliasOwner = msg.key.participant || msg.key.remoteJid!
+			// A pair mixing our own identity with another one is never an alias: it is
+			// neither stored nor handed to session migration (decodeMessageNode already
+			// drops it; this keeps the store safe from any other key producer).
+			if (alt && mixesOwnIdentity(aliasOwner, alt, authState.creds.me!.id, authState.creds.me!.lid || '')) {
+				logger.warn(
+					{ msgId: msg.key.id, alt, primaryJid: aliasOwner },
+					'ignored LID/PN pair that mixes our own identity'
+				)
+			} else if (alt) {
 				const altServer = jidDecode(alt)?.server
-				const primaryJid = msg.key.participant || msg.key.remoteJid!
+				const primaryJid = aliasOwner
 
 				// PR #461 review (Copilot): double-underscore prefix on the namespace
 				// avoids future collisions with any real `SignalDataType` value.
@@ -4326,13 +4731,69 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				mutexKey = msg.key.id || 'unknown'
 			}
 
-			await messageMutex.mutex(mutexKey, async () => {
+			// A CIPHERTEXT outcome the server has received (ACK or NACK) keeps its
+			// decrypted children as evidence for an exact-cipher redelivery, but neither
+			// a sender re-send (new ciphertexts) nor a local replay can complete it:
+			// release its chat guard on every exit of the decrypt-failure handling.
+			const releaseSettledJournalGuard = async () => {
+				if (
+					!acked ||
+					!decryptJournalKeys.length ||
+					msg.messageStubType !== proto.WebMessageInfo.StubType.CIPHERTEXT ||
+					!inboundDecryptJournal?.releasePendingGuard
+				) {
+					return
+				}
+
+				try {
+					await inboundDecryptJournal.releasePendingGuard(decryptJournalKeys)
+					if (recoveringJournal) for (const key of decryptJournalKeys) journalSettledKeys.add(key)
+				} catch (err) {
+					logger.warn({ err, msgId: msg.key.id }, 'failed to release inbound journal chat guard')
+				}
+			}
+
+			const processLocked = async () => {
 				// A now owns the normalized chat mutex. Release the admission gate so
 				// B can perform LID/PN setup concurrently while A decrypts/processes;
 				// B still waits on messageMutex, preserving delivery order.
 				releaseLiveChatOrder?.()
 				releaseLiveChatOrder = undefined
+				const cipherKeys = pendingJournalChat
+					? getBinaryNodeChildren(node, 'enc')
+							.filter(child => child.content instanceof Uint8Array)
+							.map(child => inboundDecryptJournalKey(node.attrs.id!, child.content as Uint8Array))
+					: []
+				// This socket's recovery already admitted, confirmed and retired this exact
+				// envelope; the server is redelivering the copy it still held. The cipher
+				// is consumed and its row is gone, so a decrypt could only fail: confirm it.
+				if (cipherKeys.length && cipherKeys.every(key => journalRecoveredKeys.has(key))) {
+					acked = await sendMessageAck(node)
+					return
+				}
+
+				// Status rows share one source chat across every poster; their per-poster
+				// order is kept by the recovery task keys above, not by this chat barrier.
+				if (
+					pendingJournalChat &&
+					inboundDecryptJournal?.hasPendingForChat &&
+					!isJidStatusBroadcast(node.attrs.from || '')
+				) {
+					const ownKeys = journalConfirmedKeys.size ? [...cipherKeys, ...journalConfirmedKeys] : cipherKeys
+					if (await inboundDecryptJournal.hasPendingForChat(pendingJournalChat.journalJids, ownKeys)) {
+						// A failed or unclaimed older envelope must not be overtaken.
+						acked = await sendMessageAck(node, NACK_REASONS.UnhandledError)
+						return
+					}
+				}
+
 				await decrypt()
+				// A later socket over this journal must not replay these rows while this
+				// handler can still admit them (its teardown drain may expire first).
+				if (journalInFlight && decryptJournalKeys.length) {
+					releaseJournalInFlight = journalInFlight.hold([...decryptJournalKeys])
+				}
+
 				// 3a: holds the non-newsletter delivery receipt so it is sent AFTER the
 				// message is persisted (receiptAfterPersist). Stays undefined on the
 				// decrypt-failure and newsletter paths, which keep their original acks.
@@ -4780,7 +5241,11 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				if (!acked && !(acked = await sendMessageAck(node))) return
 
 				// Confirmed: the journaled plaintext is no longer needed for a redelivery.
-				// Best-effort; a leftover entry is dropped by the retention prune.
+				// Best-effort. If the delete fails the rows are released instead (kept for
+				// an exact-cipher redelivery until the retention prune, never replayed); if
+				// that fails too they stay pending and a later pass may replay them
+				// (at-least-once). A confirmed CIPHERTEXT outcome keeps its rows (see
+				// releaseSettledJournalGuard).
 				if (
 					inboundDecryptJournal &&
 					decryptJournalKeys.length &&
@@ -4788,8 +5253,29 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				) {
 					try {
 						await inboundDecryptJournal.delete(decryptJournalKeys)
+						// The server may still redeliver the envelope recovery just confirmed.
+						if (recoveringJournal) for (const key of decryptJournalKeys) journalRecoveredKeys.add(key)
 					} catch (err) {
 						logger.warn({ err, msgId: msg.key.id }, 'failed to delete inbound decrypt journal entries')
+						// The stanza is confirmed: its leftover rows must neither defer newer
+						// stanzas of this chat nor fail this recovery pass. Releasing them keeps
+						// them for an exact-cipher redelivery and out of later recovery passes.
+						for (const key of decryptJournalKeys) {
+							if (journalConfirmedKeys.size < JOURNAL_CONFIRMED_KEYS_MAX) journalConfirmedKeys.add(key)
+							if (recoveringJournal) {
+								journalRecoveredKeys.add(key)
+								journalSettledKeys.add(key)
+							}
+						}
+
+						try {
+							await inboundDecryptJournal.releasePendingGuard?.(decryptJournalKeys)
+						} catch (releaseErr) {
+							logger.warn(
+								{ err: releaseErr, msgId: msg.key.id },
+								'failed to release confirmed inbound journal rows; a later pass may replay them'
+							)
+						}
 					}
 				}
 
@@ -4824,6 +5310,15 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					if (msg.key.participant) {
 						sessionActivityTracker.recordActivity(msg.key.participant)
 					}
+				}
+			}
+
+			await messageMutex.mutex(mutexKey, async () => {
+				try {
+					await processLocked()
+				} finally {
+					// Still inside the chat mutex: the next stanza of this chat sees the release.
+					await releaseSettledJournalGuard()
 				}
 			})
 		} catch (error) {
@@ -4865,6 +5360,8 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 			}
 		} finally {
 			releaseLiveChatOrder?.()
+			releaseJournalArrival?.()
+			releaseJournalInFlight?.()
 		}
 	}
 
@@ -5152,11 +5649,24 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		if (!attrs.error) {
 			if (attrs.id) {
 				const ackId = attrs.id
+				const serverTimestamp =
+					attrs.t && /^\d+$/.test(attrs.t) && Number.isSafeInteger(Number(attrs.t) * 1000) && Number(attrs.t) > 0
+						? Number(attrs.t) * 1000
+						: undefined
+				if (serverTimestamp && key.remoteJid && receiptChatResolver) {
+					try {
+						receiptChatResolver.recordServerAckTimestamp(key.remoteJid, true, ackId, serverTimestamp)
+					} catch (error) {
+						logger.warn({ error }, 'server ack clock persistence unavailable')
+					}
+				}
+
 				emitMessageDeliveryState(
 					ev,
 					{
 						key,
 						state: 'server_ack',
+						...(serverTimestamp ? { serverTimestamp } : {}),
 						requestedJid: recentMessage?.requestedJid,
 						canonicalJid: recentMessage?.canonicalJid ?? key.remoteJid ?? undefined,
 						wireJid: recentMessage?.to ?? wireJid,
@@ -5165,6 +5675,22 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 					},
 					logger
 				)
+
+				// Optional aggregate work only after the legacy server_ack, like receipts.
+				if (isJidGroup(key.remoteJid || '') && isServerRecipientCount(attrs.count)) {
+					try {
+						sock.observeGroupRecipientEvidence(key, {
+							source: 'server_ack_count',
+							recipientCount: null,
+							authoritative: false,
+							rawServerCount: Number(attrs.count),
+							observedAt: Date.now(),
+							reason: 'raw_ack_count_requires_native_adjustments'
+						})
+					} catch (error) {
+						logger.warn({ error }, 'group ack evidence unavailable')
+					}
+				}
 
 				// Android schedules GeneratePrivacyTokenJob only after the
 				// server confirms a normal 1:1 message. The outbound payload is
@@ -5402,10 +5928,20 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	)
 
 	registerSocketDrainHandler(async () => {
+		// Live work still waiting for this socket's recovery stops without confirming anything.
+		abortJournalPreparation?.(createExpectedSocketTeardownError())
 		const admittedTasks = inboundTaskAdmission.close()
 		logger.debug({ admittedTasks }, 'socket teardown: inbound admission closed; draining work accepted before shutdown')
-		await offlineNodeProcessor.stopAndDrain()
-		const drainResult = await inboundTaskAdmission.drain()
+		// One shared bound: a hung handler in the offline drain cannot hold teardown
+		// (and so `connection: close` and the reconnect) past the inbound drain bound.
+		const [offlineDrain, drainResult] = await Promise.all([
+			offlineNodeProcessor.stopAndDrain(DEFAULT_INBOUND_TASK_DRAIN_TIMEOUT_MS),
+			inboundTaskAdmission.drain()
+		])
+		if (offlineDrain.timedOut) {
+			logger.warn({ waitedMs: offlineDrain.waitedMs }, 'socket teardown: offline node drain timed out')
+		}
+
 		if (drainResult.timedOut) {
 			logger.warn(
 				{ pendingTasks: drainResult.pendingTasks, waitedMs: drainResult.waitedMs },
@@ -5472,7 +6008,440 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 		}
 	}
 
-	// recv a message
+	let journalRecovery: Promise<void> | undefined
+	let journalRecoveryStarted = false
+
+	type PreparedJournalRow = {
+		entry: InboundDecryptJournalPending
+		stanza: BinaryNode
+		chat: JournalOrdering
+		/** Why this row and the later rows of its chat are held for the pass. */
+		held?: string
+		/** Held by the older-row rule below, or behind such a row: never attempted. */
+		heldForOrder?: boolean
+		/** Insertion order of the older pending row, outside the claim, that holds this row. */
+		blockedBy?: number
+		/** The identity of this row whose source chat that older row belongs to. */
+		blockedVia?: string
+	}
+
+	/**
+	 * The claim keeps each conversation a prefix of its pending rows in insertion
+	 * order, but one peer can still have rows in more than one conversation: a PN
+	 * row whose envelope declares no LID, a PN/LID link known only from local
+	 * mappings, rows written before the conversation column existed. Hold a
+	 * claimed row while its own source chat or one of its PN/LID aliases has a
+	 * pending row, outside this claim, inserted before it. Returns the rows held
+	 * here, the ones that start a hold, each with the older row that holds it.
+	 */
+	const holdBehindOlderRows = async (
+		journal: InboundDecryptJournal,
+		entries: readonly InboundDecryptJournalPending[],
+		prepared: ReadonlyArray<PreparedJournalRow | undefined>
+	) => {
+		const held: PreparedJournalRow[] = []
+		const oldestPending = journal.oldestPendingSequenceForChat
+		if (!oldestPending) return held
+		const claimedByChat = new Map<string, string[]>()
+		for (const entry of entries) {
+			if (!entry.chatJid) continue
+			const claimed = claimedByChat.get(entry.chatJid) ?? []
+			claimed.push(entry.key)
+			claimedByChat.set(entry.chatJid, claimed)
+		}
+
+		const oldestByChat = new Map<string, Promise<number | undefined>>()
+		for (const item of prepared) {
+			// Status rows share one source chat; its prefix already orders every poster.
+			if (!item || item.chat.journalJids.some(jid => isJidStatusBroadcast(jid))) continue
+			const identities = new Set([item.entry.chatJid, ...item.chat.journalJids].filter((jid): jid is string => !!jid))
+			for (const identity of identities) {
+				let oldest = oldestByChat.get(identity)
+				if (!oldest) {
+					oldest = Promise.resolve(oldestPending.call(journal, identity, claimedByChat.get(identity) ?? []))
+					oldestByChat.set(identity, oldest)
+				}
+
+				try {
+					const sequence = await oldest
+					if (sequence !== undefined && sequence < (item.entry.sequence ?? Number.POSITIVE_INFINITY)) {
+						item.held = 'an older row of its conversation is pending outside this claim'
+						item.blockedBy = sequence
+						item.blockedVia = identity
+						break
+					}
+				} catch (err) {
+					logger.warn({ err, key: item.entry.key }, 'inbound journal older-row lookup failed; row held')
+					item.held = 'older-row lookup failed'
+					break
+				}
+			}
+
+			if (item.held) {
+				item.heldForOrder = true
+				held.push(item)
+			}
+		}
+
+		return held
+	}
+
+	/**
+	 * The LID a claimed row's envelope declares for its own chat that recovery
+	 * did not accept as an alias of that chat: the local mapping contradicts it,
+	 * or it is our own LID named by another chat. Such a row is never joined
+	 * through its stored conversation.
+	 */
+	const rejectedJournalDeclaration = (item: PreparedJournalRow) => {
+		const { attrs } = item.stanza
+		const declared = inboundJournalDeclaredLid(attrs, item.entry.chatJid ?? inboundJournalSourceChat(attrs, attrs.from))
+		return declared && !item.chat.journalJids.includes(declared) ? declared : undefined
+	}
+
+	/** Normalized identities recovery accepts for a claimed row: its persisted source chat and its aliases. */
+	const journalRowIdentities = (item: PreparedJournalRow) =>
+		new Set([item.entry.chatJid, ...item.chat.journalJids].filter((jid): jid is string => !!jid))
+
+	/**
+	 * At most 16 distinct keys recovery accepts for a row's own chat, for a detach
+	 * to separate that chat from a rejected LID's group. Never a claim
+	 * conversation: for a row stored under the rejected LID that is the root of
+	 * the LID's group, which can be a key of the peer the LID belongs to.
+	 */
+	const journalChatKeysOf = (...keys: ReadonlyArray<string | undefined>) =>
+		[...new Set(keys.filter((key): key is string => !!key))].slice(0, 16)
+
+	/**
+	 * Detaches rows from a LID that recovery rejects for their chat, and separates
+	 * their chat from that LID's group (a join made while no mapping contradicted
+	 * the LID, or by an earlier pass), keeping the joins of the LID's own keys
+	 * (`detachPendingConversation`). Never throws.
+	 */
+	const detachJournalRows = async (
+		journal: InboundDecryptJournal,
+		rows: readonly InboundDecryptJournalConversationDetach[]
+	) => {
+		if (!journal.detachPendingConversation || !rows.length) return
+		try {
+			const detached = await journal.detachPendingConversation(rows)
+			if (detached) logger.info({ detached }, 'inbound journal rows left a conversation their chat does not map to')
+		} catch (err) {
+			logger.warn({ err, rows: rows.length }, 'failed to detach inbound journal rows from a rejected conversation')
+		}
+	}
+
+	/**
+	 * A claimed row stored under a LID that recovery rejects for its chat leaves
+	 * that conversation, so it no longer rotates with the rows of the peer it
+	 * named, and the row's chat (its source chat and accepted identities, not the
+	 * claim conversation) is separated from that LID's group. Bounded by the claim.
+	 */
+	const detachRejectedDeclarations = async (
+		journal: InboundDecryptJournal,
+		prepared: ReadonlyArray<PreparedJournalRow | undefined>
+	) => {
+		const rows: InboundDecryptJournalConversationDetach[] = []
+		for (const item of prepared) {
+			if (item?.entry.sequence === undefined || item.entry.conversation === undefined) continue
+			const declared = rejectedJournalDeclaration(item)
+			if (!declared) continue
+			const keys = journalChatKeysOf(...journalRowIdentities(item))
+			rows.push({ sequence: item.entry.sequence, conversation: declared, keys })
+		}
+
+		await detachJournalRows(journal, rows)
+	}
+
+	/**
+	 * Whether the stored conversation key of an older row, outside the claim, is
+	 * one recovery accepts for that row's source chat: the chat itself, or a LID
+	 * that no local mapping contradicts (the rule of {@link journalChatAliases}).
+	 * `undefined` when the mapping lookup failed.
+	 */
+	const journalBlockerKeyAccepted = async (source: string, key: string) => {
+		const normalized = jidNormalizedUser(key)
+		if (normalized === source) return true
+		try {
+			return (await journalChatAliases(source, [key])).has(normalized)
+		} catch (err) {
+			logger.warn({ err, source }, 'inbound journal mapping lookup for an older row failed; not joined')
+			return undefined
+		}
+	}
+
+	/**
+	 * Rows held by the older-row rule were never attempted. Join the conversation
+	 * key of each such row with the conversation key of the older row that holds
+	 * it, so the next claim takes them as one insertion-order prefix, and give
+	 * back the retry charge of exactly the rows whose hold that join resolved (the
+	 * held row and the later rows of its chat held behind it). Both keys are read
+	 * from the journal and checked first: the held row's key must be one of its
+	 * accepted identities, and the older row's key its own source chat or a LID
+	 * that no local mapping contradicts for that chat. An older row stored under a
+	 * LID the mapping rejects (it named another peer) is detached from it and
+	 * never joined through it, so the other peer's rows are not grouped with this
+	 * chat. A hold that no join resolves (the journal cannot join or read keys,
+	 * the joined conversation would exceed its key bound, a lookup failed, a key
+	 * was rejected or changed) keeps its charge, so that conversation rotates
+	 * behind the others instead of taking the quota again on the next pass. Each
+	 * refund therefore follows a join of two conversations that were separate,
+	 * and a pending row has finitely many older rows to be joined with.
+	 */
+	const settleOrderHolds = async (
+		journal: InboundDecryptJournal,
+		prepared: ReadonlyArray<PreparedJournalRow | undefined>,
+		held: readonly PreparedJournalRow[]
+	) => {
+		if (!held.length) return
+		// Which direct hold every held row waits behind.
+		const causeByKey = new Map<string, PreparedJournalRow>()
+		const causeOf = new Map<PreparedJournalRow, PreparedJournalRow>()
+		for (const item of prepared) {
+			if (!item) continue
+			let cause = item.heldForOrder ? item : undefined
+			if (!cause) {
+				const key = item.chat.keys.find(chatKey => causeByKey.has(chatKey))
+				if (!key) continue
+				cause = causeByKey.get(key)!
+				item.held = 'behind a row held for an older row of its conversation'
+				item.heldForOrder = true
+			}
+
+			causeOf.set(item, cause)
+			for (const key of item.chat.keys) if (!causeByKey.has(key)) causeByKey.set(key, cause)
+		}
+
+		// Holds by an older row outside the claim (SQLite claims carry conversation and sequence).
+		const blocked = held.filter(
+			item =>
+				item.entry.conversation !== undefined &&
+				item.entry.sequence !== undefined &&
+				item.blockedBy !== undefined &&
+				item.blockedVia !== undefined
+		)
+		if (!journal.pendingConversationKeys || !blocked.length) return
+		const sequences = [...new Set(blocked.flatMap(item => [item.entry.sequence!, item.blockedBy!]))]
+		const keyOf = new Map<number, string>()
+		try {
+			const keys = await journal.pendingConversationKeys(sequences)
+			sequences.forEach((sequence, index) => {
+				if (keys[index]) keyOf.set(sequence, keys[index])
+			})
+		} catch (err) {
+			logger.warn({ err, rows: sequences.length }, 'failed to read inbound journal conversation keys; not joined')
+		}
+
+		// The checked key of each older row; the key each joinable held row joins under.
+		const verdicts = new Map<number, boolean | undefined>()
+		const rejected: InboundDecryptJournalConversationDetach[] = []
+		const ownKeyOf = new Map<PreparedJournalRow, string>()
+		const blockerKeys = new Map<number, string>()
+		for (const item of blocked) {
+			const blocker = keyOf.get(item.blockedBy!)
+			if (!blocker) continue
+			const own = keyOf.get(item.entry.sequence!)
+			const identities = journalRowIdentities(item)
+			if (!verdicts.has(item.blockedBy!)) {
+				const verdict = await journalBlockerKeyAccepted(item.blockedVia!, blocker)
+				verdicts.set(item.blockedBy!, verdict)
+				if (verdict === false) {
+					// The held row's accepted identities (the older row's source chat among them),
+					// never its claim conversation or a stored key it was not accepted under.
+					const keys = journalChatKeysOf(item.blockedVia, ...identities)
+					rejected.push({ sequence: item.blockedBy!, conversation: blocker, keys })
+				}
+			}
+
+			const joinable =
+				verdicts.get(item.blockedBy!) === true &&
+				!!own &&
+				identities.has(jidNormalizedUser(own)) &&
+				!rejectedJournalDeclaration(item)
+			if (!joinable) continue
+			ownKeyOf.set(item, own)
+			blockerKeys.set(item.blockedBy!, blocker)
+		}
+
+		// The older row named another peer: it leaves that LID and is never joined through it.
+		await detachJournalRows(journal, rejected)
+		if (!journal.mergePendingConversation) return
+		// One request per held conversation key, with the older rows that hold it (at most 16).
+		const requests = new Map<string, Set<number>>()
+		for (const [item, own] of ownKeyOf) {
+			const blockers = requests.get(own) ?? new Set<number>()
+			if (blockers.size < 16) blockers.add(item.blockedBy!)
+			requests.set(own, blockers)
+		}
+
+		const joined = new Set<string>()
+		if (requests.size) {
+			const batch = [...requests].map(([conversation, blockers]) => ({
+				conversation,
+				sequences: [...blockers],
+				keys: [...blockers].map(sequence => blockerKeys.get(sequence)!)
+			}))
+			try {
+				const results = await journal.mergePendingConversation(batch)
+				batch.forEach((request, index) => {
+					if (results[index]) joined.add(request.conversation)
+				})
+			} catch (err) {
+				logger.warn({ err, conversations: batch.length }, 'failed to join inbound journal conversations')
+			}
+		}
+
+		if (!journal.refundClaimAttempts) return
+		const refunds = [...causeOf]
+			.filter(([, cause]) => {
+				const own = ownKeyOf.get(cause)
+				return own !== undefined && joined.has(own) && !!requests.get(own)?.has(cause.blockedBy!)
+			})
+			.map(([item]) => item.entry)
+		if (!refunds.length) return
+		try {
+			await journal.refundClaimAttempts(refunds)
+		} catch (err) {
+			logger.warn({ err, rows: refunds.length }, 'failed to refund the retry charge of held inbound journal rows')
+		}
+	}
+
+	const prepareInboundJournal = async () => {
+		if (!journalRecoveryEnabled || !inboundDecryptJournal) return
+		// Rows of another account are excluded before anything is claimed.
+		await journalAccountBinding
+		const limit = journalRecoveryLimit
+		const entries: InboundDecryptJournalPending[] = []
+		if (inboundDecryptJournal.claimPending) {
+			entries.push(...(await inboundDecryptJournal.claimPending(limit)).slice(0, limit))
+		} else if (inboundDecryptJournal.listPending) {
+			let afterKey = ''
+			while (entries.length < limit && ws.isOpen) {
+				const page = await inboundDecryptJournal.listPending(afterKey, Math.min(64, limit - entries.length))
+				if (!page.length) break
+				entries.push(...page.slice(0, limit - entries.length))
+				afterKey = entries[entries.length - 1]!.key
+			}
+		}
+
+		const seen = new Set<string>()
+		// Rows run in persisted insertion order (claims without it: write time), not in
+		// the claim's fairness order.
+		const orderOf = (entry: InboundDecryptJournalPending) => entry.sequence ?? entry.createTimeMs ?? 0
+		entries.sort((a, b) => orderOf(a) - orderOf(b))
+		// Resolve all source identities before dispatch: preparation never awaits admission.
+		const prepared = await Promise.all(
+			entries.map(async (entry): Promise<PreparedJournalRow | undefined> => {
+				try {
+					if (entry.error) throw entry.error
+					// Validate before relying on any field: a JSON-valid but malformed envelope
+					// is as unusable as corrupt JSON and must hold its chat the same way.
+					const stanza = parseInboundJournalEnvelope(entry.key, entry.stanza)
+					return { entry, stanza, chat: await journalSourceChat(stanza) }
+				} catch (err) {
+					for (const key of await persistedJournalSourceKeys(entry)) journalFailedChats.add(key)
+					logger.warn(
+						{ err, key: entry.key, chatJid: entry.chatJid },
+						'inbound journal entry recovery failed; pending evidence retained'
+					)
+					return undefined
+				}
+			})
+		)
+		// The claim path keeps per-conversation prefixes; the legacy keyset scan gives no such order.
+		if (inboundDecryptJournal.claimPending) {
+			await detachRejectedDeclarations(inboundDecryptJournal, prepared)
+			const held = await holdBehindOlderRows(inboundDecryptJournal, entries, prepared)
+			await settleOrderHolds(inboundDecryptJournal, prepared, held)
+		}
+
+		for (const item of prepared) {
+			if (!item) continue
+			const { entry, stanza, chat } = item
+			const identity = createHash('sha256').update(JSON.stringify(stanza)).digest('hex')
+			if (seen.has(identity)) continue
+			seen.add(identity)
+			const cipherKeys = getBinaryNodeChildren(stanza, 'enc')
+				.filter(child => child.content instanceof Uint8Array)
+				.map(child => inboundDecryptJournalKey(stanza.attrs.id!, child.content as Uint8Array))
+			const previous = chat.keys.map(key => journalChatTasks.get(key))
+			const task = Promise.all(previous).then(async () => {
+				if (!ws.isOpen) return
+				if (chat.keys.some(key => journalFailedChats.has(key))) {
+					// A row skipped behind a held or failed one holds its other identities too:
+					// a row sharing only those must not overtake it.
+					for (const key of chat.keys) journalFailedChats.add(key)
+					logger.debug({ key: entry.key }, 'inbound journal row skipped behind a held or failed row of its chat')
+					return
+				}
+
+				// Another socket over this journal (one whose teardown drain expired) is
+				// still handling this envelope: never replay it concurrently.
+				const held = item.held ?? (cipherKeys.some(key => journalInFlight?.has(key)) ? 'still in flight' : undefined)
+				if (held) {
+					for (const key of chat.keys) journalFailedChats.add(key)
+					logger.info(
+						{ key: entry.key, reason: held },
+						'inbound journal row held for this pass; pending evidence retained'
+					)
+					return
+				}
+
+				const releaseInFlight = journalInFlight?.hold(cipherKeys)
+				try {
+					const read = inboundDecryptJournal.getCommitted ?? inboundDecryptJournal.get
+					const account = journalAccountKey() ?? null
+					if (!(await read.call(inboundDecryptJournal, entry.key, account))) return
+					await processNodeWithBuffer(stanza, 'recovering inbound journal', node => handleMessage(node, true))
+					// The handler catches admission/confirmation failures; retirement (or a
+					// confirmed CIPHERTEXT placeholder that released the row) is the witness.
+					if (!journalSettledKeys.has(entry.key) && (await read.call(inboundDecryptJournal, entry.key, account))) {
+						for (const key of chat.keys) journalFailedChats.add(key)
+					}
+				} catch (err) {
+					for (const key of chat.keys) journalFailedChats.add(key)
+					logger.warn({ err, key: entry.key }, 'inbound journal entry recovery failed; pending evidence retained')
+				} finally {
+					releaseInFlight?.()
+				}
+			})
+			setJournalChatTask(chat.keys, task)
+		}
+
+		if (entries.length === limit)
+			logger.info({ limit }, 'inbound journal recovery budget reached; remaining rows retained')
+	}
+
+	// A registration-seeded primary emits `open` only after its active-mode IQ is
+	// answered (socket.ts), and the server can deliver stanzas meanwhile: arm the
+	// gate at login success so they wait for this socket's recovery. Other logins
+	// emit `open` synchronously inside the transport's own success handler, which
+	// runs before this one.
+	ws.on('CB:success', () => {
+		const seededPrimary =
+			(config.transportProfile ?? 'web') === 'native_android' && isRegistrationSeededPrimary(authState.creds)
+		if (seededPrimary && !journalRecoveryStarted) armJournalPreparation()
+	})
+
+	ev.on('connection.update', ({ connection }) => {
+		if (connection !== 'open' || journalRecoveryStarted) return
+		journalRecoveryStarted = true
+		armJournalPreparation()
+		trackInboundTask('recovering inbound journal', () => {
+			const preparation = prepareInboundJournal()
+			// Live work waiting on journalPreparation is released by this outcome.
+			startJournalPreparation?.(preparation)
+			journalRecovery = preparation
+				.then(async () => {
+					await Promise.all(new Set(journalChatTasks.values()))
+				})
+				.catch(err => {
+					logger.error({ err }, 'inbound journal recovery failed; pending rows retained')
+				})
+			return journalRecovery
+		})
+	})
+
+	// Independent chat recovery tasks precede live work only for their source chat.
 	ws.on('CB:message', (node: BinaryNode) => {
 		trackInboundTask('processing message', () => processNode('message', node, 'processing message', handleMessage))
 	})

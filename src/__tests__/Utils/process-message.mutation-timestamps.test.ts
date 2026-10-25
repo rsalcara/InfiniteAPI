@@ -80,6 +80,8 @@ describe('revoke update carries the revoke stanza timestamp', () => {
 			message: null,
 			messageStubType: proto.WebMessageInfo.StubType.REVOKE,
 			key: revoke.key,
+			// R15-R3-02: the verdict the REVOKE was emitted on (a peer's own message in a 1:1 chat).
+			revokeAuthorization: { authorized: true, admin: false, basis: 'one-to-one' },
 			revokeMessageTimestamp: 1_770_259_300,
 			revokeTimestampMs: 1_770_259_300_000
 		})

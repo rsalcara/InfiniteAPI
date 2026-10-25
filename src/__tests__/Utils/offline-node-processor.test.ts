@@ -314,6 +314,34 @@ describe('makeOfflineNodeProcessor', () => {
 
 			expect(processed).toEqual(['msg-1'])
 		})
+
+		it('stopAndDrain with a bound returns when the active handler never settles', async () => {
+			const processed: string[] = []
+			const handler = jest.fn<(node: BinaryNode) => Promise<void>>().mockImplementation(async node => {
+				processed.push(node.attrs.id!)
+				await new Promise<void>(() => {})
+			})
+			const processor = createProcessor(new Map([['message', handler]]))
+			processor.enqueue('message', makeNode('msg-1'))
+			processor.enqueue('message', makeNode('msg-2'))
+
+			await new Promise(r => setTimeout(r, 5))
+			const startedAt = Date.now()
+			const result = await processor.stopAndDrain(50)
+
+			expect(result.timedOut).toBe(true)
+			expect(Date.now() - startedAt).toBeLessThan(2000)
+			// The queued node never starts after teardown began.
+			expect(processed).toEqual(['msg-1'])
+			expect(await processor.stopAndDrain(50)).toMatchObject({ timedOut: true })
+		})
+
+		it('stopAndDrain with a bound reports a drained processor', async () => {
+			const processor = createProcessor(new Map([['message', jest.fn<(node: BinaryNode) => Promise<void>>()]]))
+			expect(await processor.stopAndDrain(50)).toEqual({ timedOut: false, waitedMs: 0 })
+			processor.enqueue('message', makeNode('ignored'))
+			expect(await processor.stopAndDrain(50)).toEqual({ timedOut: false, waitedMs: 0 })
+		})
 	})
 
 	describe('mixed error types', () => {

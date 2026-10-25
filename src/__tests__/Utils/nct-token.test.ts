@@ -257,13 +257,10 @@ describe('applyAbPropsResponse (ABPropsManager semantics)', () => {
 		})
 	})
 
-	it('tracks 24915 (new-chat capping) too, defaulting it like the app', () => {
-		// The primary creates the account salt only with 24915 on (X/C2JP.java:29).
+	it('tracks 24915 and native gate 37766 without inventing a server value', () => {
 		const response = readAbPropsResponse({ abProps: undefined }, fullResponse, { requestedHash: false })
-		expect(response.update?.abProps).toEqual({
-			tracked: ['24941', '24915'],
-			values: { '24941': 'true', '24915': 'false' }
-		})
+		expect(response.update?.abProps?.tracked).toEqual(['24941', '24915', '37766'])
+		expect(response.update?.abProps?.values).toEqual({ '24941': 'true', '24915': 'false' })
 	})
 
 	it('persists the hash and only the tracked props of a full response', () => {

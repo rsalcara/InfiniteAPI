@@ -111,6 +111,7 @@ import {
 	type ChatSettingsRow,
 	CompanionDevicesBackend,
 	ContactRefreshBackend,
+	endLocationSharesOnMessageDelete,
 	JidMapBackend,
 	LocationBackend,
 	type LocationCacheRow,
@@ -127,6 +128,7 @@ import {
 	type StoredStarredStickerRow,
 	WaContactsBackend
 } from '../Utils/multi-db-sqlite'
+import { reconcileTombstonesOnLearnedPairs } from '../Utils/multi-db-sqlite/message-store-backend'
 import { initOptionalMirror as initOptionalMirrorBase } from '../Utils/multi-db-sqlite/optional-mirror'
 import { resolveStoredContact } from '../Utils/multi-db-sqlite/wa-contacts-backend'
 import { isRegistrationSeededPrimary } from '../Utils/native-android-transport'
@@ -140,8 +142,8 @@ import {
 } from '../Utils/nct-token'
 import processMessage, {
 	applyProcessedHistorySync,
+	attachRevokeAuthorization,
 	emitProcessedHistorySync,
-	ensureNormalizedRevokeTargetKey,
 	hydrateMessageSecretEnvelopeOutcome,
 	rememberPendingEnvelopeAdmission
 } from '../Utils/process-message'
@@ -634,6 +636,20 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					)
 			)
 		: undefined
+	// A message a delete-for-me or a clear/delete of its chat removes ends its
+	// live-location share in location.db, as the app's live-location observer does.
+	// The deletion queues that cleanup in msgstore.db; the queue left by an earlier
+	// failure or process is drained here, at each socket open.
+	if (messageStoreBackend && locationBackend) {
+		endLocationSharesOnMessageDelete(messageStoreBackend, locationBackend, logger)
+	}
+
+	// A PN/LID pair learned after a delete tombstone removes the copy of the
+	// tombstoned key stored under the other form (after the deletion observers
+	// above are registered, so they hear it too).
+	if (messageStoreBackend) {
+		reconcileTombstonesOnLearnedPairs(messageStoreBackend, ev, logger)
+	}
 
 	// Mirrors media metadata (message_media/message_thumbnail/audio_data/
 	// message_streaming_sidecar) into msgstore.db. Same boundary-cast
@@ -1418,7 +1434,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 					isInitialSync ? { accountSettings: authState.creds.accountSettings } : undefined,
 					logger,
 					chatSettingsBackend,
-					stickersBackend
+					stickersBackend,
+					messageStoreBackend
 				)
 			}
 		}
@@ -2376,7 +2393,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		let flow: KnownFlow
 		if (storedUsable) {
 			try {
-				flow = await createFlowGraph(input, { accessToken: stored!.accessToken, fetchImpl })
+				flow = await createFlowGraph(input, { accessToken: stored.accessToken, fetchImpl })
 			} catch (err) {
 				if (!isCreateFlowTokenRejection(err)) throw err
 				logger.warn('stored BP access token rejected by create_flow — refreshing')
@@ -2467,8 +2484,16 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				getMessage,
 				orphanQueue
 			})
+			// A REVOKE carries its resolved target and the verdict processMessage will
+			// reach (revokeAuthorization) before the admission hook sees it.
 			if (authState.creds.me) {
-				ensureNormalizedRevokeTargetKey(msg, authState.creds.me.id, authState.creds.me.lid)
+				await attachRevokeAuthorization(msg, {
+					meId: authState.creds.me.id,
+					meLid: authState.creds.me.lid,
+					messageStoreBackend,
+					lidMapping: signalRepository.lidMapping,
+					logger
+				})
 			}
 			// Durable admission must snapshot the same attribution as the public upsert.
 

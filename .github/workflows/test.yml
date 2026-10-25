@@ -10,6 +10,11 @@ jobs:
   run-tests:
     runs-on: ubuntu-latest
     strategy:
+      # Each leg tests a different Node/driver pair. With fail-fast, the first
+      # failed leg cancels the others before they report: on dc7631a5a2 the
+      # 22.x better-sqlite3 leg failed the same suite as the 22.x node leg and
+      # was then cancelled with its remaining suites unreported.
+      fail-fast: false
       matrix:
         include:
           - node-version: 20.x
@@ -20,7 +25,12 @@ jobs:
             sqlite-driver: better-sqlite3
           - node-version: 22.x
             sqlite-driver: auto-fallback
-    timeout-minutes: 10
+    # Measured on PR #53 (a74e083797): the 22.x node job took 9m37s (Jest
+    # 553 s, 265 suites) and the 22.x better-sqlite3 job was cancelled at the
+    # old 10-minute limit with 229 of 268 suites done and none failed (about
+    # 11 minutes projected); the 20.x job took 6m28s. 20 minutes leaves about
+    # 80% over the slowest job instead of none.
+    timeout-minutes: 20
 
     steps:
       - name: Checkout code

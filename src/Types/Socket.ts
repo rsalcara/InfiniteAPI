@@ -304,13 +304,42 @@ export type SocketConfig = {
 	 * rejected `ready` admission of a replayed child is logged and the child is not
 	 * emitted. While the hook is pending, later messages of the same chat wait.
 	 *
-	 * This runs after the Signal session has advanced. With `inboundDecryptJournal`
-	 * active (the default with `multiDbStore`), the plaintext was journaled before
-	 * that advance committed, so a stanza NACKed here is answered from the journal
-	 * when the server redelivers it. Without a journal, it may not decrypt again.
+	 * This runs after the Signal session has advanced. With an inbound decrypt
+	 * journal active (see `inboundDecryptJournal` for the default), the plaintext was
+	 * journaled no later than that advance committed, so a stanza NACKed here is
+	 * answered from the journal when the server redelivers it. Without a journal, it
+	 * may not decrypt again.
+	 *
+	 * The same message can be admitted more than once: besides server redeliveries,
+	 * with the atomic journal (the default with a SQLite auth state's own journal,
+	 * see `inboundDecryptJournalMode`) a row not yet retired, for example because the
+	 * process stopped between admission and the success ACK, is replayed locally
+	 * through this hook when a later connection opens (up to
+	 * `inboundDecryptJournalRecoveryLimit` rows). Admission must be idempotent per
+	 * key and phase.
 	 *
 	 * When set, the delivery receipt always waits for admission, even with
 	 * `receiptAfterPersist: false`.
+	 *
+	 * A REVOKE is admitted before processMessage applies it, and whether or not
+	 * the engine will apply it: `msg.normalizedRevokeTargetKey` is only the
+	 * resolved target, also on a revoke the engine refuses (another author's
+	 * revoke of a message of ours, of someone else's message that is not a bot's,
+	 * or an admin revoke without `edit="8"`). `msg.revokeAuthorization` carries the
+	 * engine's verdict, computed before this hook with the same rule processMessage
+	 * applies; derive a revoke from an admitted message only when it says
+	 * `authorized: true`. A verdict with `basis: 'claimed-author'` was reached
+	 * without a stored target, on the author the target key names: it is
+	 * provisional. When the consumer's `getMessage` returns the original,
+	 * processMessage emits the REVOKE update at once with that same verdict, and
+	 * only the consumer, which holds the original, can confirm the author: apply it
+	 * only if the author it stored for that message is the claimed one (the target
+	 * key's `participant`, or the revoke's own author when the target key names
+	 * none; see `RevokeAuthorization`). Otherwise the revoke waits as an orphan, and
+	 * the engine decides again when the target arrives, emitting the update (with
+	 * the new verdict) only if that target's author is the revoke's author or a
+	 * bot. The REVOKE update carries the verdict it was emitted on
+	 * (`update.revokeAuthorization`).
 	 *
 	 * Not called for decrypt failures (CIPHERTEXT stubs, peer included), malformed
 	 * or undecryptable message-secret envelopes (dropped, as before), stanzas
@@ -324,11 +353,33 @@ export type SocketConfig = {
 	 * ciphertext no longer decrypts (the advance committed, the stanza was never
 	 * confirmed) is answered from it; entries are deleted after the success ACK.
 	 *
-	 * Defaults to `axolotl.db.inbound_decrypt_journal` when `multiDbStore` is set,
-	 * and to none otherwise. `false` disables it.
+	 * Defaults to the auth key adapter's own journal when its atomic capability is
+	 * available, otherwise the multiDbStore journal or none. Custom journals use
+	 * ordered-before-key persistence. `false` disables it.
 	 */
 	inboundDecryptJournal?: InboundDecryptJournal | false
-	/** Unconfirmed journal entries older than this are dropped at socket start (default 30 days). */
+	/**
+	 * Atomic requires this key adapter's journal capability; incompatible settings fail closed.
+	 *
+	 * The atomic journal (explicit, or the default with the adapter's own journal) also needs a
+	 * connection whose `journal_mode` has crash recovery: with MEMORY on a database file, or OFF,
+	 * `makeSocket` throws `InboundDecryptDurabilityError` before connecting. If a caller sharing
+	 * the handle changes the mode later, each atomic commit is refused with that error at once,
+	 * without retries, and the stanza is NACKed (500) for the server to redeliver, unconfirmed.
+	 * `'ordered'` does not need it.
+	 */
+	inboundDecryptJournalMode?: 'ordered' | 'atomic'
+	/** Maximum pending journal rows recovered on connection open (default 256, maximum 4096). Zero disables local recovery. */
+	inboundDecryptJournalRecoveryLimit?: number
+	/**
+	 * Age after which the journal's `prune`, run on socket start in every journal
+	 * mode, drops the rows no local replay can use (default 30 days): rows without
+	 * a restart envelope (written by older builds), rows written by the ordered
+	 * path (not committed with the Signal state, never replayed locally) and rows
+	 * released after a confirmed outcome, kept until then for an exact-cipher
+	 * server redelivery. Unreleased atomic rows with an envelope, pending or
+	 * excluded by the account binding, are never age-pruned.
+	 */
 	inboundDecryptJournalRetentionMs?: number
 	/** alphanumeric country code (USA -> US) for the number used */
 	countryCode: string

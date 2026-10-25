@@ -488,14 +488,19 @@ describe('LIDMappingStore', () => {
 		it('should drain active operations before destroy resolves', async () => {
 			const pn = '12345@s.whatsapp.net'
 
-			// Mock slow DB operation (simulates long-running operation)
+			// Mock slow DB operation (simulates long-running operation). It stays in flight until the
+			// test releases it, not for a fixed delay a stalled host could outlast before the checks below.
 			let operationStarted = false
 			let operationCompleted = false
+			let releaseOperation!: () => void
+			const operationBlocked = new Promise<void>(resolve => {
+				releaseOperation = resolve
+			})
 
 			// @ts-ignore
 			mockKeys.get.mockImplementation(async () => {
 				operationStarted = true
-				await new Promise(resolve => setTimeout(resolve, 100)) // 100ms delay
+				await operationBlocked
 				operationCompleted = true
 				return { '12345': 'aaaaa' } as unknown as SignalDataTypeMap['lid-mapping']
 			})
@@ -519,6 +524,7 @@ describe('LIDMappingStore', () => {
 			expect(destroyResolved).toBe(false)
 
 			// Operation should still complete successfully (graceful degradation)
+			releaseOperation()
 			const result = await operationPromise
 			expect(result).toBe('aaaaa@lid')
 			expect(operationCompleted).toBe(true)

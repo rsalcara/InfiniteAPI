@@ -81,6 +81,51 @@ export type MetaAiPromptRequest = {
 		| 'ask_meta_ai_context_menu_thread'
 }
 
+/**
+ * Inputs of the consumer 2.26.42.2 server-ACK recipient count (`X/C233411t.java:2809-2897`;
+ * see docs/pr53nativeproof.md). Each field is a native predicate result, not inferred from today's roster.
+ */
+export type NativeGroupAckCountContext = {
+	/** `C1WY.A04(message)` (Business 2.26.40.73: `1fw.A03`). */
+	specialMessage: boolean | null
+	/** `C0DS.A0l(chat)` (group/temp-group JID); read only for a non-special message. */
+	group: boolean | null
+	/** `C0DS.A0k(chat)` (user-chat JID); read only for a special message with raw count 0. Never infer it from `group`. */
+	userJid?: boolean | null
+	/** A0J participants (0-2) of the LID participant map (`C1Y6.A08`): `867051314767696@bot`, plus `1273596044787272@bot` only when a message device belongs to it. Always 0 in a PN-addressed group (`C1Y6.A00 == 0` keeps no bot participant). Read only when `group` is true. */
+	fixedBotParticipantCount: number | null
+	/** Distinct message-device users with `1Rv.A00 && !A0J` (bot users or PN bot-range users, minus the native exclusions); no participant-membership filter. Read only when `group` is true. */
+	additionalBotUserJids: string[] | null
+	/** AB 37766; read only when `additionalBotUserJids` is non-empty. */
+	botCountGate: boolean | null
+}
+
+export type GroupRecipientEvidence = {
+	source: 'sender_snapshot' | 'server_ack_count' | 'message_recipient_count'
+	recipientCount: number | null
+	/** True only for a proven message-scoped audience, never today's group metadata. */
+	authoritative: boolean
+	observedAt: number
+	recipientJids?: string[]
+	rawServerCount?: number
+	reason?: string
+}
+
+export type GroupReceiptAggregate = {
+	key: WAMessageKey
+	recipientCount: number | null
+	deliveredCount: number
+	readCount: number
+	playedCount: number
+	allDelivered: boolean | null
+	allRead: boolean | null
+	allPlayed: boolean | null
+	evidenceState: 'authoritative' | 'unknown' | 'conflict'
+	evidence: GroupRecipientEvidence[]
+	/** Whether the ledger is persisted across socket restarts. */
+	durable: boolean
+}
+
 export type WAMessage = proto.IWebMessageInfo & {
 	key: WAMessageKey
 	messageStubParameters?: unknown[]
@@ -119,8 +164,34 @@ export type WAMessage = proto.IWebMessageInfo & {
 	 * protocolMessage.key remains RAW sender-perspective data. Consume this field
 	 * directly; never normalize it again. Preserve it in object/JSON durable
 	 * snapshots (WebMessageInfo protobuf encoding omits engine-only fields).
+	 * This is identity resolution only, attached to refused revokes too: apply
+	 * the revoke only when {@link revokeAuthorization} says `authorized: true`.
 	 */
 	normalizedRevokeTargetKey?: WAMessageKey
+	/**
+	 * On a REVOKE: whether the engine applies it, attached with
+	 * {@link normalizedRevokeTargetKey} before admitMessage and set again by
+	 * processMessage (orphan replay included) with what it knows then. The engine
+	 * emits the `messages.update` REVOKE, and mirrors it, only for `authorized:
+	 * true`. Preserve it in object/JSON durable snapshots like
+	 * normalizedRevokeTargetKey.
+	 *
+	 * Also in that `messages.update` REVOKE (of the target's key): the verdict the
+	 * engine applied, the replay verdict for an orphan. With `basis:
+	 * 'claimed-author'` the author was not checked against a stored target; see
+	 * {@link RevokeAuthorization} for what a consumer does then.
+	 */
+	revokeAuthorization?: RevokeAuthorization
+	/**
+	 * Raw `edit` attribute of the `<message>` stanza (`'1'` edit, `'2'` pin, `'7'`
+	 * sender revoke, `'8'` admin revoke, ...): set when an inbound stanza is
+	 * decoded, and on a message this socket sends with one (the `sendMessage`
+	 * result and its own-event `messages.upsert`). Absent when the stanza carried
+	 * none and on messages that are not a stanza (history sync, PDO responses). A
+	 * REVOKE is an admin revoke only with `'8'`. Preserve it in object/JSON durable
+	 * snapshots (WebMessageInfo protobuf encoding omits it).
+	 */
+	stanzaEdit?: string
 	/**
 	 * Only on a group message sent by this socket (the `sendMessage` result and its
 	 * own-event `messages.upsert`): group participants minus this account, the count
@@ -129,6 +200,8 @@ export type WAMessage = proto.IWebMessageInfo & {
 	 * Absent for 1:1, status and newsletter sends.
 	 */
 	recipientCount?: number
+	/** Explicit message-scoped audience proof; recipientCount alone is legacy, not proof. */
+	groupRecipientEvidence?: GroupRecipientEvidence
 }
 export type WAMessageContent = proto.IMessage
 export type WAContactMessage = proto.Message.IContactMessage
@@ -1322,6 +1395,58 @@ export type MessageGenerationOptions = MessageContentGenerationOptions & Message
  * 2. append => append the message to the chat history, no notification required
  */
 export type MessageUpsertType = 'append' | 'notify'
+
+/**
+ * The engine's verdict on a REVOKE (`WAMessage.revokeAuthorization`), as the
+ * app decides it: our own identities may revoke anything; an admin revoke
+ * (stanza `edit="8"`) is valid only in a g.us, temp or interop.g.us group with a
+ * wire key of `fromMe=false` naming the chat and a participant; any other revoke
+ * by someone else never reaches a message of ours and must come from the
+ * target's sender (PN/LID forms by known mapping), unless the target is a bot's
+ * message.
+ *
+ * Every `authorized: true` basis but `claimed-author` was checked against our
+ * identities, the keys, the mirror's recorded sender or the arriving target.
+ * `claimed-author` was not: the engine had no stored target and relied on the
+ * author the target key names, its `participant` or, when it names none (a
+ * broadcast list), the revoke's own author (the participant of the revoke
+ * stanza key, `update.key` in the REVOKE update). A consumer applies it only
+ * when the author it stored for that message is that claimed author (PN and LID
+ * forms of one user being equal by its own mapping); otherwise it drops it.
+ */
+export type RevokeAuthorization =
+	| {
+			authorized: true
+			/** An admin revoke (`edit="8"`); recorded with the revoke's author as `message_revoked.admin_jid_row_id`. */
+			admin: boolean
+			/**
+			 * Why it is accepted: `own-identity` (one of our identities revoked),
+			 * `newsletter` (unchanged engine resolution), `admin` (a valid admin revoke),
+			 * `one-to-one` (the target is the peer's message in a 1:1 chat, whose only
+			 * other author is the peer), `target-sender` (the target's recorded sender, or
+			 * at orphan replay the arriving target's author, is the revoke's author),
+			 * `bot-target` (that recorded sender or arriving author is a bot user, whose
+			 * messages need no sender check) or `claimed-author` (the target is not
+			 * stored: the author the target key names is the revoke's author, or a bot
+			 * user named by the wire key). A `claimed-author` REVOKE is emitted at once
+			 * when the consumer's `getMessage` returns the original; otherwise it is
+			 * queued as an orphan and, when the target arrives, decided again against
+			 * its real author (`target-sender` or `bot-target`, or dropped).
+			 */
+			basis: 'own-identity' | 'newsletter' | 'admin' | 'one-to-one' | 'target-sender' | 'bot-target' | 'claimed-author'
+	  }
+	| {
+			authorized: false
+			/**
+			 * `own-target-other-author`: another author's revoke resolves to a message
+			 * of ours outside an admin revoke; `invalid-admin-revoke`: `edit="8"` outside
+			 * a group or with a wire key that is not the app's admin form;
+			 * `not-target-author`: the target's sender (or the author the target key
+			 * names) is not the revoke's author; `unknown-target-author`: the target is
+			 * not known and its key names no author.
+			 */
+			reason: 'own-target-other-author' | 'invalid-admin-revoke' | 'not-target-author' | 'unknown-target-author'
+	  }
 
 /** Context passed to `SocketConfig.admitMessage` for one inbound stanza. */
 export type MessageAdmissionInfo = {

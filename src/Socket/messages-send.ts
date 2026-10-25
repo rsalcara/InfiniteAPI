@@ -4,6 +4,7 @@ import { randomBytes, randomUUID } from 'crypto'
 import { proto } from '../../WAProto/index.js'
 import { DEFAULT_CACHE_MAX_KEYS, DEFAULT_CACHE_TTLS, URL_REGEX, WA_DEFAULT_EPHEMERAL } from '../Defaults'
 import { createFastRatchetSenderKeyState, encodeFastRatchetSenderKeyDistribution } from '../Signal/fast-ratchet'
+import { LID_MAPPING_DESTROY_TIMEOUT_MS } from '../Signal/lid-mapping'
 import type {
 	AlbumMediaItem,
 	AlbumMediaResult,
@@ -18,6 +19,7 @@ import type {
 	WAMessage,
 	WAMessageKey
 } from '../Types'
+import type { GroupRecipientEvidence } from '../Types/Message'
 import {
 	aggregateMessageKeysNotFromMe,
 	assertCanStartLiveLocation,
@@ -69,6 +71,8 @@ import { fetchBizVNameCert } from '../Utils/biz-vname-cert'
 import { registerCanonicalCredentialTransport } from '../Utils/canonical-credentials'
 import { type ColdOutboundMode, evaluateColdOutboundReadiness } from '../Utils/cold-outbound-readiness'
 import { buildContactRefreshRequest, generateContactRefreshRequestId } from '../Utils/contact-refresh'
+import { GroupAggregateQueue, socketGroupAggregateQueues } from '../Utils/group-aggregate-queue'
+import { GroupReceiptAggregateStore, socketGroupReceiptAggregates } from '../Utils/group-receipt-aggregate'
 import { getUrlInfo } from '../Utils/link-preview'
 import { makeKeyedMutex, makeMutex } from '../Utils/make-mutex'
 import { getMessageEcho, takeMessageEcho } from '../Utils/message-echo-cache'
@@ -82,8 +86,10 @@ import {
 	resolveMetaAiPrompt
 } from '../Utils/meta-ai-outbound'
 import {
+	JidMapBackend,
 	LocationBackend,
 	MediaJobBackend,
+	MessageStoreBackend,
 	type MultiDbSqliteStore,
 	SignalTypedBackend,
 	StickersBackend
@@ -96,7 +102,7 @@ import {
 	makeOutboundPolicyCache,
 	type OutboundPolicySnapshot
 } from '../Utils/outbound-policy-cache'
-import { rememberRelayedRecipientCount, takeRelayedRecipientCount } from '../Utils/process-message'
+import { getRevokeStanzaEdit, rememberRelayedRecipientCount, takeRelayedRecipientCount } from '../Utils/process-message'
 import { metrics, recordMessageFailure, recordMessageSent } from '../Utils/prometheus-metrics'
 import {
 	appendParticipantFanoutNode,
@@ -240,6 +246,128 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	;(sock as typeof sock & { __msmsgSecretCache?: MsmsgSecretCache }).__msmsgSecretCache = msmsgSecretCache
 	const currentClientSenderSource = () =>
 		classifyCurrentClientMessageSenderSource(config.transportProfile, authState.creds.me?.id)
+	const groupAggregateSelfJids = [authState.creds.me?.id, authState.creds.me?.lid].filter((jid): jid is string => !!jid)
+	let groupReceiptAggregates: GroupReceiptAggregateStore
+	try {
+		// Lock contention while persisting the self identities does not throw (the ledger retries it
+		// in its first retention slice), so reaching the catch means the ledger cannot use this msgstore
+		// handle (for example, missing aggregate tables). An unusable store fails socket creation earlier.
+		groupReceiptAggregates = new GroupReceiptAggregateStore(
+			config.multiDbStore ? (config.multiDbStore as MultiDbSqliteStore).handle('msgstore.db') : undefined,
+			groupAggregateSelfJids
+		)
+	} catch (error) {
+		// Explicit degradation for this socket's lifetime: every aggregate carries `durable: false`,
+		// and receipts ingested now are not in the durable ledger the next socket opens.
+		logger.error(
+			{ error, code: 'GROUP_AGGREGATE_LEDGER_NOT_DURABLE' },
+			'group aggregate durable ledger unavailable; this socket uses a non-durable memory ledger'
+		)
+		groupReceiptAggregates = new GroupReceiptAggregateStore(undefined, groupAggregateSelfJids)
+	}
+
+	const emitGroupReceiptAggregate = (aggregate: ReturnType<GroupReceiptAggregateStore['get']>) => {
+		try {
+			ev.emit('message.group-receipt.aggregate', aggregate)
+		} catch (error) {
+			logger.warn({ error }, 'group aggregate listener failed')
+		}
+
+		return aggregate
+	}
+
+	// The queue subscribes to the ledger's committed writes, so send-only snapshots also drive
+	// bounded retention. Its error callback carries work faults and backlog degradation alike.
+	// A receipt's legacy event is emitted into the event buffer when it buffers (every handled
+	// stanza, and the offline phase): its aggregate publication waits for the flush that delivers it.
+	// (Only the socket's buffered emitter has these methods; a plain emitter buffers nothing.)
+	const bufferedEv = ev as Partial<Pick<typeof ev, 'isBuffering' | 'getStatistics' | 'process'>>
+	const groupAggregateEventBuffer =
+		typeof bufferedEv.isBuffering === 'function' &&
+		typeof bufferedEv.getStatistics === 'function' &&
+		typeof bufferedEv.process === 'function'
+			? { isBuffering: () => ev.isBuffering(), flushCount: () => ev.getStatistics().totalFlushes }
+			: undefined
+	const groupAggregateQueue = new GroupAggregateQueue(
+		groupReceiptAggregates,
+		emitGroupReceiptAggregate,
+		error => logger.warn({ error }, 'group aggregate queue fault or degradation'),
+		{ eventBuffer: groupAggregateEventBuffer }
+	)
+	const stopGroupAggregateFlushWake = groupAggregateEventBuffer
+		? ev.process(() => {
+				groupAggregateQueue.eventsDelivered()
+			})
+		: () => {}
+
+	/**
+	 * Returns the key's aggregate read right after the write. Its event is emitted synchronously,
+	 * except while the event buffer buffers: a legacy receipt of this key may be held there (the read
+	 * already counts it), so the publication goes through the queue and is emitted after the flush
+	 * that delivers it, reading the then-current state. This covers the server-ACK hook as well. A
+	 * refused trusted proof (cap) still marked the key incomplete: publish that state (or queue it),
+	 * then throw. A failed read after a committed write is retried by the queue instead of being lost.
+	 */
+	const observeGroupRecipientEvidence = (key: WAMessageKey, evidence: GroupRecipientEvidence) => {
+		const { written, refused } = groupReceiptAggregates.recordEvidence(key, evidence)
+		if (refused && !written) throw refused
+		let aggregate: ReturnType<GroupReceiptAggregateStore['get']>
+		try {
+			aggregate = groupReceiptAggregates.get(key)
+		} catch (error) {
+			groupAggregateQueue.publication(key)
+			throw refused ?? error
+		}
+
+		if (groupAggregateEventBuffer?.isBuffering()) groupAggregateQueue.publication(key)
+		else emitGroupReceiptAggregate(aggregate)
+		if (refused) throw refused
+		return aggregate
+	}
+
+	const reconcileGroupReceiptAliases = (mappings: Parameters<GroupReceiptAggregateStore['reconcileAliases']>[0]) => {
+		try {
+			groupAggregateQueue.aliases(mappings)
+		} catch (error) {
+			logger.warn({ error }, 'group aggregate alias capture failed')
+		}
+	}
+
+	// Aliases reach the ledger as committed pairs only: the mapping store persists every
+	// lid-mapping.update (chats listener) and announces new or changed pairs after they are durable,
+	// in chunks of at most its batch size (975) with event-loop yields between them. Capturing the
+	// raw update instead would write an unbounded history-sync batch synchronously in one turn.
+	ev.on('lid-mapping.committed', reconcileGroupReceiptAliases)
+	const stopGroupAggregateQueue = () => {
+		groupAggregateQueue.stop()
+		stopGroupAggregateFlushWake()
+	}
+
+	// Transport close is untyped on the socket API; ev close covers all transports.
+	const groupAggregateTransport = (sock as { ws?: { on?: (event: string, listener: () => void) => void } }).ws
+	groupAggregateTransport?.on?.('close', stopGroupAggregateQueue)
+	ev.on('connection.update', ({ connection }) => {
+		if (connection === 'close') stopGroupAggregateQueue()
+	})
+	// The committed-pair subscription outlives the stopped queue: a mapping write still in flight at
+	// close commits while teardown drains Signal/LID work, and a durable ledger writes that pair into
+	// its inbox for the next socket (a stopped queue schedules nothing). It ends once the mapping
+	// store has finished (resolved or rejected), including a teardown that defers that drain, and at
+	// the latest LID_MAPPING_DESTROY_TIMEOUT_MS after this handler runs (after the repository's own
+	// bounded drain), so a drain that never settles cannot pin the listener and the queue it holds.
+	// A pair committed after that is still in the mapping store but not in the aggregate inbox.
+	registerSocketEndHandler(() => {
+		const unsubscribe = () => {
+			clearTimeout(deadline)
+			ev.off('lid-mapping.committed', reconcileGroupReceiptAliases)
+		}
+
+		const deadline = setTimeout(unsubscribe, LID_MAPPING_DESTROY_TIMEOUT_MS)
+		deadline.unref?.()
+		Promise.resolve()
+			.then(() => signalRepository.waitForClose())
+			.then(unsubscribe, unsubscribe)
+	})
 
 	/**
 	 * Newsletter (channel) link upgrade.
@@ -510,6 +638,19 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			// A bad handle / failed `prepare` must not break socket setup — the
 			// mirror is best-effort; sends keep working without it.
 			logger.warn({ err }, 'location.db backend init failed — sent-live-location mirror disabled')
+		}
+	}
+
+	// msgstore.db reader for the deletion check before a sent share is recorded
+	// (a second wrapper over the same connection, as messages-recv keeps one).
+	// Without it, a share is recorded without that check.
+	let sendMessageStore: MessageStoreBackend | undefined
+	if (sendLocationBackend) {
+		try {
+			const msgstore = (config.multiDbStore as MultiDbSqliteStore).handle('msgstore.db')
+			sendMessageStore = new MessageStoreBackend(msgstore, new JidMapBackend(msgstore))
+		} catch (err) {
+			logger.warn({ err }, 'msgstore.db reader init failed — sent live-location shares skip the deletion check')
 		}
 	}
 
@@ -2258,6 +2399,20 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					// content so the mirrored message row can aggregate group receipt
 					// status exactly like MessageStatusStore.A02.
 					rememberRelayedRecipientCount(message, Math.max(participantsList.length - 1, 0))
+					try {
+						observeGroupRecipientEvidence(
+							{ remoteJid: destinationJid, fromMe: true, id: msgId },
+							{
+								source: 'sender_snapshot',
+								recipientCount: null,
+								authoritative: false,
+								observedAt: Date.now(),
+								reason: 'group_metadata_not_message_audience_proof'
+							}
+						)
+					} catch (error) {
+						logger.warn({ error }, 'group sender snapshot evidence unavailable')
+					}
 				}
 
 				const additionalDevices = await getUSyncDevices(participantsList, !!useUserDevicesCache, false)
@@ -3404,6 +3559,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 
 	const messageSocket = {
 		...sock,
+		getGroupReceiptAggregate: (key: WAMessageKey) => groupReceiptAggregates.get(key),
+		/** Trusted adapter API; arbitrary message JSON is deliberately never ingested as proof. */
+		observeGroupRecipientEvidence,
 		getOutboundPolicyState,
 		getColdOutboundReadiness,
 		userDevicesCache,
@@ -3927,12 +4085,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				const additionalNodes: BinaryNode[] = []
 				// required for delete
 				if (isDeleteMsg) {
-					// if the chat is a group, and I am not the author, then delete the message as an admin
-					if (isJidGroup(content.delete?.remoteJid as string) && !content.delete?.fromMe) {
-						additionalAttributes.edit = '8'
-					} else {
-						additionalAttributes.edit = '7'
-					}
+					// someone else's message in a g.us, temp or interop.g.us group is deleted as an admin (edit="8")
+					additionalAttributes.edit = getRevokeStanzaEdit(content.delete)
 				} else if (isEditMsg) {
 					additionalAttributes.edit = '1'
 				} else if (isPinMsg) {
@@ -3967,6 +4121,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					}
 				})
 				if (metaAiMetadata) fullMsg.metaAi = metaAiMetadata
+				// The result and the own event carry the edit attribute the stanza was sent
+				// with, as a sibling device decodes it (WAMessage.stanzaEdit).
+				if (additionalAttributes.edit) fullMsg.stanzaEdit = additionalAttributes.edit
 				attachRelayedRecipientCount(fullMsg)
 
 				// A SENT sticker becomes "recent" (mobile parity).
@@ -4051,7 +4208,8 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		},
 		/**
 		 * Sends a live-location message (`liveLocationMessage`) and mirrors the
-		 * `from_me=1` share into `location.db` with the real `expires`.
+		 * `from_me=1` share into `location.db` with the real `expires`, unless
+		 * msgstore.db already holds the message deleted (then nothing is recorded).
 		 * Duration is carried as `<enc duration="…">`, matching Android. Earlier
 		 * revisions omitted that transport attribute, so the server acknowledged
 		 * the bare protobuf without establishing a usable live-location share.
@@ -4124,16 +4282,6 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				// one location_sharer row per recipient/resource.
 				if (sendLocationBackend) {
 					try {
-						sendLocationBackend.upsertLocationCache({
-							jid: jidNormalizedUser(userJid),
-							latitude: location.degreesLatitude,
-							longitude: location.degreesLongitude,
-							accuracy: location.accuracyInMeters ?? 0,
-							speed: location.speedInMps ?? 0,
-							bearing: location.degreesClockwiseFromMagneticNorth ?? 0,
-							locationTs: messageTimestampMs
-						})
-
 						let remoteResources: string[]
 						if (isJidGroup(jid)) {
 							const metadata = await groupMetadata(jid)
@@ -4144,15 +4292,37 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 							remoteResources = [jidNormalizedUser(jid)]
 						}
 
-						for (const remoteResource of [...new Set(remoteResources)]) {
-							if (!remoteResource) continue
-							sendLocationBackend.upsertLocationSharer({
-								remoteJid: jidNormalizedUser(jid),
-								fromMe: 1,
-								remoteResource,
-								expires: messageTimestampMs + durationSecs * 1000,
-								messageId: fullMsg.key.id!
+						// No await from here to the last write: the deletion check and the
+						// location.db writes run in one turn. A delete-for-me (its tombstone),
+						// or a revoke of a stored row, committed during the awaits above is
+						// seen here; one committed after the writes finds the share and ends it.
+						const deletedUnder = [
+							...new Set([jidNormalizedUser(jid), fullMsg.key.remoteJid, fullMsg.key.remoteJidAlt])
+						].find(chatJid => !!chatJid && !!sendMessageStore?.isMessageKeyDeleted(chatJid, true, fullMsg.key.id!))
+						if (deletedUnder) {
+							logger.info(
+								{ jid, msgId: fullMsg.key.id, deletedUnder, stage: 'post-relay-location-share' },
+								'live location message was relayed but deleted before its share was recorded; location.db left unchanged'
+							)
+						} else {
+							sendLocationBackend.upsertLocationCache({
+								jid: jidNormalizedUser(userJid),
+								latitude: location.degreesLatitude,
+								longitude: location.degreesLongitude,
+								accuracy: location.accuracyInMeters ?? 0,
+								speed: location.speedInMps ?? 0,
+								bearing: location.degreesClockwiseFromMagneticNorth ?? 0,
+								locationTs: messageTimestampMs
 							})
+							for (const remoteResource of [...new Set(remoteResources)].filter(resource => !!resource)) {
+								sendLocationBackend.upsertLocationSharer({
+									remoteJid: jidNormalizedUser(jid),
+									fromMe: 1,
+									remoteResource,
+									expires: messageTimestampMs + durationSecs * 1000,
+									messageId: fullMsg.key.id!
+								})
+							}
 						}
 					} catch (err) {
 						logger.debug({ err, jid }, 'location.db sent-live-location mirror failed (best-effort)')
@@ -4177,5 +4347,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	}
 
 	const sendMessage = messageSocket.sendMessage
+	socketGroupReceiptAggregates.set(messageSocket, groupReceiptAggregates)
+	socketGroupAggregateQueues.set(messageSocket, groupAggregateQueue)
 	return messageSocket
 }

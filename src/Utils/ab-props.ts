@@ -10,7 +10,11 @@ export const TRACKED_AB_PROPS: readonly string[] = [
 	// New-chat message capping. The primary creates the account NCT salt only
 	// with it on (`NewChatMessageCappingAsyncInit`, `X/C2JP.java:29`); kept to
 	// explain an account without a salt, not to gate anything.
-	'24915'
+	'24915',
+	// W4B C8UL.A08 -> C1OD.A0j: additional group-bot recipient count gate. A
+	// compiled default is not a server value, so it is tracked but deliberately
+	// absent from `TRACKED_AB_PROP_DEFAULTS`.
+	'37766'
 ]
 
 /**

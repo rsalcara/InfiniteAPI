@@ -83,7 +83,16 @@ describe('processMessage — protocolMessage guard (regression for blanket fromM
 		// getMessage finding the target is what gates the emit (see
 		// process-message.orphan-queue.test.ts for the "target not found yet" case)
 		ctx.getMessage = async () => ({ conversation: 'target' })
-		const msg = inbound('msg-1', false, protocolMessage(proto.Message.ProtocolMessage.Type.REVOKE))
+		// The sender revokes its own message (wire fromMe=true). A 1:1 revoke whose
+		// wire key points at a message of ours is refused (R11-R3-03,
+		// message-store-revoke-content.test.ts).
+		const msg = inbound(
+			'msg-1',
+			false,
+			protocolMessage(proto.Message.ProtocolMessage.Type.REVOKE, {
+				key: { id: 'target-msg-id', remoteJid: 'chat@s.whatsapp.net', fromMe: true }
+			})
+		)
 
 		await processMessage(msg, ctx)
 

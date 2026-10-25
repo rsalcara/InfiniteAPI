@@ -226,7 +226,25 @@ No multi-banco:
 - `location.db.location_sharer` mantém compartilhamentos, direção, recurso,
   mensagem e expiração;
 - o estado `fast-ratchet-sender-key` fica no armazenamento de autenticação e
-  sobrevive a reinício/reconexão.
+  sobrevive a reinício/reconexão;
+- o revoke ("apagar para todos") de uma localização ao vivo encerra o
+  compartilhamento dela em `location.db.location_sharer` e apaga o
+  `location_cache` do remetente que ficou sem compartilhamento recebido, como o
+  app faz ao apagar a mensagem; a reentrega de uma localização revogada não
+  recria nenhum dos dois, nem a `message_location`;
+- o mesmo vale para "apagar para mim" e para as mensagens que um limpar/apagar
+  conversa remove (com o `msgstore.db` configurado), nas formas PN e LID do
+  chat; um revoke aceito pelo autor, num grupo, encerra só o compartilhamento
+  desse autor;
+- essa limpeza fica numa fila em `msgstore.db.engine_pending_location_cleanup`,
+  gravada na mesma transação da deleção (o revoke grava antes de mexer no
+  `location.db`) e removida só depois do commit no `location.db`; se o
+  `location.db` falhar, a limpeza continua na fila e é refeita na próxima
+  deleção ou abertura do socket, sem descarte;
+- um compartilhamento recebido ou enviado não é gravado se a mensagem foi
+  apagada para mim, ou revogada com a linha já no `msgstore.db`, enquanto o
+  recebimento ou o envio aguardava; o envio devolve normalmente a mensagem já
+  transmitida e registra `stage: 'post-relay-location-share'` no log.
 
 Os bancos são espelhos internos. Para integrações em tempo real, prefira
 `messages.upsert`; não escreva diretamente nas tabelas.

@@ -24,7 +24,9 @@
  * the full `message` natural key (which also includes `sender_jid_row_id`)
  * because a receipt targets a message by its (chat, direction, id) alone;
  * cross-referencing sender isn't needed and isn't always known at receipt
- * time.
+ * time. When the receipt's chat form holds no such row, the chat resolver's
+ * optional `getMessageByKeyId` (MessageStoreBackend's) is asked, which reads
+ * the chat's other PN/LID form through `jid_map`.
  */
 import { isJidGroup, isJidStatusBroadcast, jidNormalizedUser } from '../../WABinary'
 import {
@@ -132,8 +134,13 @@ export class ReceiptBackend {
 		this.jidMap = jidMap
 		this.chatResolver = chatResolver
 		this.stmts = {
+			// Pinned to the natural key: for `ORDER BY _id DESC` the planner prefers
+			// message_chat_row_id_idx (already in rowid order) when it has no useful
+			// statistics, and then walks the whole chat backwards. The index always
+			// exists — the message upsert's ON CONFLICT target depends on it.
 			getMessageRowId: this.db.prepare(
-				'SELECT _id FROM message WHERE chat_row_id = ? AND from_me = ? AND key_id = ? ORDER BY _id DESC LIMIT 1'
+				'SELECT _id FROM message INDEXED BY message_natural_key_idx ' +
+					'WHERE chat_row_id = ? AND from_me = ? AND key_id = ? ORDER BY _id DESC LIMIT 1'
 			),
 			// A receipt whose id matches a message_add_on (reaction / poll vote)
 			// rather than a main message — its device acks live in
@@ -248,7 +255,11 @@ export class ReceiptBackend {
 	private resolveMessageRowId(chatJid: string, fromMe: boolean, keyId: string): number | null {
 		const chatRowId = this.chatResolver.resolveChatRowId(chatJid)
 		const row = this.stmts.getMessageRowId.get(chatRowId, fromMe ? 1 : 0, keyId) as { _id: number } | undefined
-		return row?._id ?? null
+		if (row) return row._id
+		// Receipt keys are normalized to PN while an own send to a LID chat is
+		// stored under LID: a resolver that knows the chat's PN/LID pair (jid_map)
+		// finds the row under the other form instead of orphaning the receipt.
+		return this.chatResolver.getMessageByKeyId?.(chatJid, fromMe, keyId)?._id ?? null
 	}
 
 	/** Resolves a receipt target to a `message_add_on` row (reaction/vote), or null. */

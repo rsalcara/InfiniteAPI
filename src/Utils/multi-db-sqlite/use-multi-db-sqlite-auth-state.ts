@@ -5,10 +5,18 @@ import { initAuthCreds } from '../auth-utils'
 import { generateSignalPubKey } from '../crypto'
 import { BufferJSON } from '../generics'
 import { SqliteHistorySyncStore } from '../history-sync-store'
+import { assertInboundSignalMutations, type InboundDecryptJournalEntry } from '../inbound-decrypt-journal'
 import type { ILogger } from '../logger'
 import { makeMutex } from '../make-mutex'
 import { hasPrekeyDirectDistributionIntent } from '../prekey-direct-distribution'
+import {
+	assertCrashRecoverableJournalMode,
+	assertTopLevelSqliteCommit,
+	ensureAtomicCommitDurability,
+	unrecoverableJournalMode
+} from '../use-sqlite-auth-state'
 import { prepareInClause } from './in-statement-cache'
+import { InboundDecryptJournalBackend } from './inbound-decrypt-journal-backend'
 import { parseIdentityKey } from './signal-id-parsing'
 import { SignalTypedBackend } from './signal-typed-backend'
 import { isMirroredSignalType, mirrorSignalEntry } from './signal-typed-mirror'
@@ -434,48 +442,62 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 		return row ? (JSON.parse(row.value, BufferJSON.reviver) as SignalDataTypeMap['tctoken']) : undefined
 	}
 
-	const applySetTx = store.handle('axolotl.db').transaction((data: SignalDataSet) => {
-		for (const category in data) {
-			const type = category as keyof SignalDataTypeMap
-			const bucket = data[type]
-			if (!bucket) continue
-			for (const id in bucket) {
-				const value = bucket[id]
-				if (type === 'app-state-sync-key') {
-					// Routed to creds.db, a DIFFERENT physical file/connection
-					// than the axolotl.db transaction this callback runs inside
-					// — so this write is not part of that transaction's
-					// atomicity and autocommits on its own. Same non-atomic-
-					// across-files trade-off already accepted by clear() below;
-					// harmless at the write volume app-state-sync-key sees.
-					if (value === null || value === undefined) {
-						appStateSyncKeyStmts.del.run(id)
-					} else {
-						appStateSyncKeyStmts.upsert.run(id, JSON.stringify(value, BufferJSON.replacer), Date.now())
+	// axolotl.db keeps the store's synchronous=NORMAL; the atomic inbound commit raises it to FULL.
+	const journalDb = store.handle('axolotl.db')
+	const journalMode = unrecoverableJournalMode(journalDb)
+	if (journalMode !== undefined) {
+		opts.logger?.warn?.(
+			{ journalMode },
+			'multi-db-sqlite: axolotl.db journal_mode has no crash recovery, atomic inbound journal commits will be refused'
+		)
+	}
+
+	const inboundJournal = new InboundDecryptJournalBackend(journalDb)
+	const applySetTx = journalDb.transaction(
+		(data: SignalDataSet, entries: readonly InboundDecryptJournalEntry[] = []) => {
+			for (const entry of entries) inboundJournal.putCommitted(entry)
+			for (const category in data) {
+				const type = category as keyof SignalDataTypeMap
+				const bucket = data[type]
+				if (!bucket) continue
+				for (const id in bucket) {
+					const value = bucket[id]
+					if (type === 'app-state-sync-key') {
+						// Routed to creds.db, a DIFFERENT physical file/connection
+						// than the axolotl.db transaction this callback runs inside
+						// — so this write is not part of that transaction's
+						// atomicity and autocommits on its own. Same non-atomic-
+						// across-files trade-off already accepted by clear() below;
+						// harmless at the write volume app-state-sync-key sees.
+						if (value === null || value === undefined) {
+							appStateSyncKeyStmts.del.run(id)
+						} else {
+							appStateSyncKeyStmts.upsert.run(id, JSON.stringify(value, BufferJSON.replacer), Date.now())
+						}
+
+						continue
 					}
 
-					continue
-				}
+					const isDelete = value === null || value === undefined
+					const serialized = isDelete ? null : JSON.stringify(value, BufferJSON.replacer)
 
-				const isDelete = value === null || value === undefined
-				const serialized = isDelete ? null : JSON.stringify(value, BufferJSON.replacer)
+					// signal_kv is written in EVERY mode: authoritative by default,
+					// and (when sourceOfTruth is on) the atomic fallback/rollback
+					// copy alongside the typed write below. Both writes hit the same
+					// axolotl.db transaction, so they can never diverge.
+					if (isDelete) {
+						signalStmts.del.run(type, id)
+					} else {
+						signalStmts.upsert.run(type, id, serialized!)
+					}
 
-				// signal_kv is written in EVERY mode: authoritative by default,
-				// and (when sourceOfTruth is on) the atomic fallback/rollback
-				// copy alongside the typed write below. Both writes hit the same
-				// axolotl.db transaction, so they can never diverge.
-				if (isDelete) {
-					signalStmts.del.run(type, id)
-				} else {
-					signalStmts.upsert.run(type, id, serialized!)
-				}
-
-				if (isMirroredSignalType(type)) {
-					writeTypedSignal(type, id, value, serialized)
+					if (isMirroredSignalType(type)) {
+						writeTypedSignal(type, id, value, serialized)
+					}
 				}
 			}
 		}
-	})
+	)
 
 	// Generic SQLITE_BUSY retry helper. Was previously inlined in
 	// `runSetWithBusyRetry` only; extracted so `clear()` can use the same
@@ -563,7 +585,9 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 	const clearAxolotlTx = axolotlDb.transaction(() => {
 		signalStmts.clear.run()
 		axolotlDb.exec(
-			'DELETE FROM sessions; DELETE FROM prekeys; DELETE FROM sender_keys; ' +
+			'DELETE FROM inbound_decrypt_journal; DELETE FROM inbound_decrypt_journal_conversation_join; ' +
+				'DELETE FROM inbound_decrypt_journal_conversation_join_v2; ' +
+				'DELETE FROM sessions; DELETE FROM prekeys; DELETE FROM sender_keys; ' +
 				'DELETE FROM fast_ratchet_sender_keys; DELETE FROM identities;'
 		)
 	}).immediate
@@ -746,6 +770,32 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 			tcTokenDurable: true
 		},
 		keys: {
+			inboundDecryptPersistence: {
+				journal: inboundJournal,
+				assertCrashRecoverable: () => assertCrashRecoverableJournalMode(journalDb),
+				commit: async (data, entries) => {
+					assertInboundSignalMutations(data)
+					// Success means a durable top-level COMMIT on axolotl.db at synchronous=FULL in
+					// a journal mode with crash recovery, never a savepoint inside a caller's
+					// transaction on the shared handle. The transaction is checked at entry, again
+					// once the mutex is held (before the clear recovery may write) and before every
+					// attempt, synchronously with its BEGIN, since each await lets a caller open
+					// one; the journal mode is checked and the level raised after that check (the
+					// level cannot change inside a transaction) on every attempt, since a caller
+					// could also change them during a busy backoff.
+					const assertTopLevel = () => assertTopLevelSqliteCommit(journalDb, 'multidb-sqlite')
+					assertTopLevel()
+					await authKeysClearMutex.mutex(async () => {
+						assertTopLevel()
+						await recoverPendingAuthKeysClearUnlocked('before-access')
+						await runWithBusyRetry('atomic inbound journal', () => {
+							assertTopLevel()
+							ensureAtomicCommitDurability(journalDb)
+							applySetTx.immediate(data, entries)
+						})
+					})
+				}
+			},
 			prekeyUploads: sourceOfTruth
 				? {
 						authoritative: true,

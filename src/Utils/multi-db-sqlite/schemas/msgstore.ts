@@ -35,7 +35,9 @@
  *   - `message_revoked` — "delete for everyone" — live capture confirms
  *     WA DELETEs the original row, re-INSERTs a tombstone at the SAME
  *     `_id` (message_type=15, text_data=null), then links it here via
- *     `revoked_key_id` (the ORIGINAL message's key_id)
+ *     `revoked_key_id` (the ORIGINAL message's key_id). The mirror updates
+ *     the row in place and removes its content satellites (recordRevoke);
+ *     `admin_jid_row_id` names the author of an admin revoke (edit="8")
  *   - `message_send_count` — outbound retry counter
  *   - `receipt_user` / `receipt_device` — delivery/read/played receipts,
  *     per-user (JID) and per-device
@@ -63,6 +65,8 @@
  *     templates) for rendering
  *   - `message_ui_element_context` — gateway-only native-flow action metadata
  *     plus carousel card/button ordering, attached 1:1 to a UI-element row
+ *   - `props` — the msgstore key/value table; holds the companion history
+ *     sort-id counter (`next_sort_id_for_companion_history_sync`)
  *
  * Explicitly NOT ported (same rationale as the original scoping note):
  * `message_ftsv2`/`wa_contacts_fts` (FTS virtual tables, no direct value
@@ -73,6 +77,44 @@
  *
  * Column names match the canonical mobile schema verbatim.
  */
+/**
+ * The jid_map triggers that queue a changed PN/LID pair for the late-pair
+ * tombstone pass (engine_delete_tombstone_alias_queue). They run inside every
+ * jid_map write, the JidMapBackend UPSERT included, and SQLite applies the outer
+ * statement's conflict policy to an `INSERT OR IGNORE` in a trigger body, so a
+ * repeated or retargeted pair (the update trigger queues the same LID row twice)
+ * aborted the mapping write. An UPSERT clause (`ON CONFLICT ... DO NOTHING`) is
+ * not overridden. msgstore migration 12 recreates the bodies an earlier revision
+ * installed.
+ */
+export const DELETE_TOMBSTONE_ALIAS_TRIGGERS = `
+CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_insert_trigger
+  AFTER INSERT ON jid_map
+  WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+  BEGIN
+    INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
+    VALUES (NEW.lid_row_id), (NEW.jid_row_id)
+    ON CONFLICT(jid_row_id) DO NOTHING;
+  END;
+CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_update_trigger
+  AFTER UPDATE ON jid_map
+  WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+  BEGIN
+    INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
+    VALUES (OLD.lid_row_id), (OLD.jid_row_id), (NEW.lid_row_id), (NEW.jid_row_id)
+    ON CONFLICT(jid_row_id) DO NOTHING;
+  END;
+-- A deleted pair can hand a PN to an older LID (the most recent remaining one).
+CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_delete_trigger
+  AFTER DELETE ON jid_map
+  WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+  BEGIN
+    INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
+    VALUES (OLD.lid_row_id), (OLD.jid_row_id)
+    ON CONFLICT(jid_row_id) DO NOTHING;
+  END;
+`
+
 export const MSGSTORE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS android_metadata (locale TEXT);
 
@@ -251,6 +293,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS message_natural_key_idx
   ON message (chat_row_id, from_me, key_id, sender_jid_row_id);
 CREATE INDEX IF NOT EXISTS message_chat_row_id_idx ON message (chat_row_id);
 CREATE INDEX IF NOT EXISTS message_key_id_idx ON message (key_id);
+CREATE INDEX IF NOT EXISTS message_chat_sort_idx ON message (chat_row_id, sort_id DESC, _id DESC);
 
 CREATE TABLE IF NOT EXISTS chat (
   _id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -305,6 +348,216 @@ CREATE TABLE IF NOT EXISTS chat (
   is_contact INTEGER,
   ephemeral_after_read_duration INTEGER,
   business_chat_state INTEGER
+);
+
+-- Native msgstore key/value table, exactly as the app creates it (consumer
+-- 2.26.42.2 C03580Hi.java:95, Business 2.26.40.73 C0H0.java:125). The mirror keeps
+-- next_sort_id_for_companion_history_sync here, the companion history sort-id
+-- counter (MessageStoreBackend, nativeSortProducer 'companion-history').
+CREATE TABLE IF NOT EXISTS props (
+  _id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key TEXT UNIQUE,
+  value TEXT
+);
+
+-- Gateway-only range provenance: never reinterpret legacy seconds as native ms.
+CREATE TABLE IF NOT EXISTS engine_message_range_state (
+  message_row_id INTEGER PRIMARY KEY,
+  timestamp_ms INTEGER NOT NULL,
+  receipt_server_timestamp_ms INTEGER NOT NULL DEFAULT 0,
+  native_sort_id INTEGER NOT NULL,
+  system_stub_type INTEGER,
+  expire_timestamp_ms INTEGER,
+  keep_in_chat INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS engine_message_ack_clock (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  timestamp_ms INTEGER NOT NULL,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+
+-- Companion tables keep upgrades CREATE-only, including databases with the original ACK table.
+CREATE TABLE IF NOT EXISTS engine_message_ack_orphan (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  observed_at INTEGER NOT NULL,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+CREATE INDEX IF NOT EXISTS engine_message_ack_orphan_age_idx
+  ON engine_message_ack_orphan(observed_at);
+CREATE TABLE IF NOT EXISTS engine_pending_range_delete (
+  chat_jid TEXT NOT NULL,
+  event_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(chat_jid, event_json)
+);
+-- One deferred event per syncd index (action, chat text, flags), never evicted:
+-- the per-chat index serves the lookup of a chat's entries, oldest first. It
+-- replaces the global age index of earlier revisions, which no statement reads.
+CREATE INDEX IF NOT EXISTS engine_pending_range_delete_chat_age_idx
+  ON engine_pending_range_delete(chat_jid, created_at);
+DROP INDEX IF EXISTS engine_pending_range_delete_age_idx;
+-- Durable per-chat record of deferred range events that the bounded queue of an
+-- earlier revision evicted (this one evicts none), itself bounded
+-- (PENDING_RANGE_EVICTION_RECORD_MAX_ROWS): the oldest latest eviction goes
+-- first, read in order from the age index, never a chat with queued events.
+CREATE TABLE IF NOT EXISTS engine_pending_range_delete_eviction (
+  chat_jid TEXT PRIMARY KEY,
+  evicted INTEGER NOT NULL,
+  last_evicted_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS engine_pending_range_delete_eviction_age_idx
+  ON engine_pending_range_delete_eviction(last_evicted_at);
+
+-- Gateway-only: location.db cleanup owed for a deleted message key
+-- (LocationBackend.endRevokedLocationShares). Written in the msgstore transaction
+-- that deletes the message (a revoke writes it before touching location.db) and
+-- removed only after location.db committed the cleanup; drained in rowid order.
+-- chat_forms is a JSON array of chat forms; remote_resources a JSON array of the
+-- senders whose share ends, NULL for every sender.
+CREATE TABLE IF NOT EXISTS engine_pending_location_cleanup (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  chat_forms TEXT NOT NULL,
+  remote_resources TEXT,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+
+-- A status-only promotion out of pending (0) cannot prove whether the native
+-- ACK handler wrote receipt_server_timestamp first, so the zero clock becomes
+-- unknown (-1) for every writer (message upserts, receipts, group aggregates)
+-- until a real ACK clock repairs it.
+CREATE TRIGGER IF NOT EXISTS engine_message_pending_promotion_trigger
+  AFTER UPDATE OF status ON message
+  WHEN OLD.from_me = 1 AND OLD.status = 0 AND NEW.status IS NOT 0
+  BEGIN
+    UPDATE engine_message_range_state SET receipt_server_timestamp_ms = -1
+    WHERE message_row_id = NEW._id AND receipt_server_timestamp_ms = 0;
+  END;
+
+-- Gateway-only app-state star facts with mutation provenance. A fact outranks
+-- any history/live snapshot; parked = 1 while its parent row is absent.
+CREATE TABLE IF NOT EXISTS engine_message_star_fact (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  starred INTEGER NOT NULL,
+  mutation_timestamp_ms INTEGER,
+  observed_at INTEGER NOT NULL,
+  parked INTEGER NOT NULL,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+CREATE INDEX IF NOT EXISTS engine_message_star_fact_parked_idx
+  ON engine_message_star_fact(observed_at) WHERE parked = 1;
+-- Key lookup independent of the chat text, so a fact addressed to the PN or
+-- the LID form of a chat meets rows and facts of the other form.
+CREATE INDEX IF NOT EXISTS engine_message_star_fact_key_idx
+  ON engine_message_star_fact(key_id, from_me);
+-- Rowid (insertion) order of parked facts: constant-cost row cap.
+CREATE INDEX IF NOT EXISTS engine_message_star_fact_parked_seq_idx
+  ON engine_message_star_fact(parked) WHERE parked = 1;
+
+-- Gateway-only explicit-key delete tombstones: absent or deleted explicit targets
+-- of an applied clear/delete range or delete-for-me must not be re-created by
+-- later history/live rows.
+CREATE TABLE IF NOT EXISTS engine_message_delete_tombstone (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  admit_if_starred INTEGER NOT NULL,
+  mutation_timestamp_ms INTEGER,
+  observed_at INTEGER NOT NULL,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+CREATE INDEX IF NOT EXISTS engine_message_delete_tombstone_age_idx
+  ON engine_message_delete_tombstone(observed_at);
+-- Key lookup across the PN and LID forms of a chat (see the star-fact key index).
+CREATE INDEX IF NOT EXISTS engine_message_delete_tombstone_key_idx
+  ON engine_message_delete_tombstone(key_id, from_me);
+
+-- Gateway-only: jid rows whose PN/LID pair changed (jid_map insert, update or
+-- delete, by any writer) while a delete tombstone existed. A tombstone written
+-- under one form before the pair was known did not reach a copy of its key
+-- recorded under the other form; MessageStoreBackend.reconcileLearnedPairTombstones
+-- drains this queue in bounded pages. Keyed by jid row (the triggers queue only
+-- jid rows of jid_map, msgstore migration 11 those of tombstoned chats).
+CREATE TABLE IF NOT EXISTS engine_delete_tombstone_alias_queue (
+  jid_row_id INTEGER PRIMARY KEY
+);
+${DELETE_TOMBSTONE_ALIAS_TRIGGERS}
+
+-- Gateway-only: progress of the bounded open-time pass that removes the content
+-- satellites an earlier revision left on revoked rows
+-- (MessageStoreBackend.sweepRevokedContent). One row: the highest
+-- message_revoked.message_row_id already swept.
+CREATE TABLE IF NOT EXISTS engine_revoked_content_sweep (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_message_row_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS engine_group_recipient_evidence (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+CREATE TABLE IF NOT EXISTS engine_group_receipt_state (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  user_jid TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  PRIMARY KEY(chat_jid, from_me, key_id, user_jid)
+);
+CREATE INDEX IF NOT EXISTS engine_group_receipt_user_idx
+  ON engine_group_receipt_state(user_jid, chat_jid, from_me, key_id);
+CREATE TABLE IF NOT EXISTS engine_group_evidence_lid (
+  lid TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  PRIMARY KEY(lid, chat_jid, from_me, key_id)
+);
+CREATE INDEX IF NOT EXISTS engine_group_evidence_lid_key_idx
+  ON engine_group_evidence_lid(chat_jid, from_me, key_id);
+CREATE TABLE IF NOT EXISTS engine_group_aggregate_meta (
+  name TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS engine_group_aggregate_touch (
+  chat_jid TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  touched_at INTEGER NOT NULL,
+  receipt_count INTEGER NOT NULL DEFAULT 0,
+  incomplete INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat_jid, from_me, key_id)
+);
+CREATE INDEX IF NOT EXISTS engine_group_aggregate_touch_age_idx
+  ON engine_group_aggregate_touch(touched_at);
+CREATE TABLE IF NOT EXISTS engine_group_alias_pending (
+  lid TEXT PRIMARY KEY,
+  pn TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS engine_group_alias_evicted (
+  lid TEXT PRIMARY KEY,
+  evicted_at INTEGER NOT NULL
+);
+-- Companion table preserves CREATE-only upgrades and prior conflict tombstones.
+CREATE TABLE IF NOT EXISTS engine_group_alias_history (
+  lid TEXT PRIMARY KEY,
+  pn TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS engine_group_receipt_alias (
+  lid TEXT PRIMARY KEY,
+  pn TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS message_details (
@@ -592,6 +845,8 @@ CREATE TABLE IF NOT EXISTS message_vcard_jid (
   vcard_row_id INTEGER,
   message_row_id INTEGER
 );
+
+CREATE INDEX IF NOT EXISTS message_vcard_jid_message_idx ON message_vcard_jid(message_row_id);
 
 CREATE TABLE IF NOT EXISTS lid_chat_state (
   jid_row_id INTEGER PRIMARY KEY NOT NULL,

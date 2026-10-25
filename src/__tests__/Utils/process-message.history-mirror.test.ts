@@ -327,7 +327,11 @@ describe('history-sync message mirror', () => {
 			}
 		]
 
-		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({ stored: 1, failed: 0 })
+		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({
+			stored: 1,
+			failed: 0,
+			keptDeleted: 0
+		})
 		expect(recordMessages).toHaveBeenCalledWith(
 			expect.arrayContaining([
 				expect.objectContaining({
@@ -358,7 +362,11 @@ describe('history-sync message mirror', () => {
 			message: { encCommentMessage: {} }
 		}
 
-		await expect(mirrorHistoryMessagesToStore([message], backend)).resolves.toEqual({ stored: 1, failed: 0 })
+		await expect(mirrorHistoryMessagesToStore([message], backend)).resolves.toEqual({
+			stored: 1,
+			failed: 0,
+			keptDeleted: 0
+		})
 		expect(recordMessages).toHaveBeenCalledWith([
 			expect.objectContaining({
 				keyId: 'HISTORY-CAG-SECRET',
@@ -479,7 +487,11 @@ describe('history-sync message mirror', () => {
 			}
 		]
 
-		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({ stored: 1, failed: 0 })
+		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({
+			stored: 1,
+			failed: 0,
+			keptDeleted: 0
+		})
 		expect(recordMessages).toHaveBeenCalledWith([
 			expect.objectContaining({
 				keyId: 'HISTORY-ALBUM',
@@ -531,7 +543,11 @@ describe('history-sync message mirror', () => {
 			}
 		]
 
-		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({ stored: 1, failed: 0 })
+		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({
+			stored: 1,
+			failed: 0,
+			keptDeleted: 0
+		})
 		expect(recordMessages).toHaveBeenCalledWith([
 			expect.objectContaining({
 				keyId: 'HISTORY-STICKER-PACK',
@@ -570,7 +586,8 @@ describe('history-sync message mirror', () => {
 
 		await expect(mirrorHistoryMessagesToStore([makeMessage('A'), makeMessage('B')], backend)).resolves.toEqual({
 			stored: 1,
-			failed: 1
+			failed: 1,
+			keptDeleted: 0
 		})
 		// Initial atomic batch fails, then binary isolation retries A and B.
 		expect(recordMessages).toHaveBeenCalledTimes(3)
@@ -592,7 +609,11 @@ describe('history-sync message mirror', () => {
 			})
 		)
 
-		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({ stored: 300, failed: 0 })
+		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({
+			stored: 300,
+			failed: 0,
+			keptDeleted: 0
+		})
 		const batchSizes = recordMessages.mock.calls.map(([rows]) => rows.length)
 		expect(batchSizes.length).toBeGreaterThan(1)
 		expect(batchSizes.reduce((total, size) => total + size, 0)).toBe(300)

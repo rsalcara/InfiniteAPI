@@ -3,12 +3,19 @@ import { dirname } from 'path'
 import { proto } from '../../WAProto/index.js'
 import type { AuthenticationCreds, AuthenticationState, SignalDataSet, SignalDataTypeMap } from '../Types'
 import { prepareInClause } from './multi-db-sqlite/in-statement-cache'
+import {
+	InboundDecryptJournalBackend,
+	upgradeInboundJournalSchema
+} from './multi-db-sqlite/inbound-decrypt-journal-backend'
+import { boundPlannerStatistics, optimizePlannerStatistics } from './multi-db-sqlite/planner-statistics'
+import { addColumnIfMissing } from './multi-db-sqlite/schema-migrations'
 import { StartChatTrustSignalsBackend } from './multi-db-sqlite/start-chat-trust-signals-backend'
 import type { SqliteDbLike } from './multi-db-sqlite/types'
 import { SqliteAppStateSyncKeyStore } from './app-state-sync-key-store'
-import { initAuthCreds } from './auth-utils'
+import { InboundDecryptDurabilityError, initAuthCreds } from './auth-utils'
 import { BufferJSON } from './generics'
 import { SqliteHistorySyncStore } from './history-sync-store'
+import { assertInboundSignalMutations, type InboundDecryptJournalEntry } from './inbound-decrypt-journal'
 import type { ILogger } from './logger'
 import { ensurePrivateFileSync, restrictFileSync } from './private-fs'
 import type { SqliteDatabase, SqliteDriverName } from './sqlite-driver'
@@ -87,6 +94,139 @@ const restrictOpenedDatabase = (db: SqliteDatabase) => {
 
 const CREDS_ROW_KEY = '__creds__'
 
+/**
+ * Thrown by `keys.inboundDecryptPersistence.commit` of the SQLite adapters when
+ * the connection is already inside a transaction the adapter did not open (for
+ * example a caller sharing an injected handle holds `BEGIN` or `SAVEPOINT`).
+ * There the commit would only be a savepoint that the outer ROLLBACK can still
+ * discard, so it is refused before anything is written: no row changes, the
+ * key cache is not published and `afterCommit` callbacks do not run. Commit or
+ * roll back the outer transaction, then retry.
+ */
+export class InboundDecryptOuterTransactionError extends Error {
+	readonly code = 'ERR_INBOUND_DECRYPT_OUTER_TRANSACTION'
+
+	constructor(
+		readonly adapter: 'sqlite' | 'multidb-sqlite',
+		/** `unknown` when the handle does not report its transaction state. */
+		readonly transactionState: 'active' | 'unknown'
+	) {
+		super(
+			transactionState === 'active'
+				? `${adapter}: atomic inbound journal commit refused: the SQLite connection is already inside a transaction ` +
+						'this adapter did not open, where the commit would only be a savepoint; commit or roll back that transaction first'
+				: `${adapter}: atomic inbound journal commit refused: the SQLite handle does not report whether it is inside ` +
+						'a transaction (no boolean inTransaction), so a durable top-level commit cannot be proven'
+		)
+		this.name = 'InboundDecryptOuterTransactionError'
+	}
+}
+
+/**
+ * Fails closed unless `db` reports it is outside every transaction. Both
+ * drivers derive `inTransaction` from SQLite's autocommit state, and it is the
+ * flag their `transaction()` reads to choose `BEGIN` over `SAVEPOINT`, so this
+ * refuses exactly the commits the driver would nest. Synchronous: run in the
+ * same tick as `transaction()`, nothing can open a transaction in between.
+ *
+ * @internal
+ */
+export const assertTopLevelSqliteCommit = (db: unknown, adapter: 'sqlite' | 'multidb-sqlite'): void => {
+	const inTransaction = (db as { readonly inTransaction?: unknown }).inTransaction
+	if (inTransaction === false) return
+	throw new InboundDecryptOuterTransactionError(adapter, inTransaction === true ? 'active' : 'unknown')
+}
+
+/**
+ * Journal modes in which SQLite recovers an interrupted transaction from the
+ * database's own files: WAL ignores the frames of a transaction whose commit
+ * never reached the -wal file, and DELETE, TRUNCATE and PERSIST roll it back from
+ * the hot -journal file on the next access. MEMORY keeps the rollback journal in
+ * RAM and OFF keeps none, so a crash during the COMMIT can leave a database file
+ * with part of the transaction, or corrupt. The app puts every file database in
+ * WAL (synchronous NORMAL) or TRUNCATE (synchronous FULL) and leaves an
+ * in-memory one in MEMORY (`io.requery...SQLiteConnection.setWalModeFromConfiguration`:
+ * Consumer 2.26.42.2 `:652-666`, Business 2.26.40.73 `:651-665`).
+ */
+const CRASH_RECOVERABLE_JOURNAL_MODES: ReadonlySet<string> = new Set(['wal', 'delete', 'truncate', 'persist'])
+
+/** The file of the connection's main database; empty for an in-memory or temporary database. */
+const mainDatabaseFile = (db: { pragma(source: string): unknown }): string => {
+	const rows = db.pragma('database_list') as Array<{ name?: string; file?: string }>
+	return rows.find(row => row.name === 'main')?.file ?? ''
+}
+
+/**
+ * The connection's journal mode when an atomic inbound commit must refuse it
+ * (see {@link ensureAtomicCommitDurability}), or undefined when it is accepted.
+ * Both adapters also log it when they open, so the misconfiguration shows
+ * before the first refused commit.
+ *
+ * @internal
+ */
+export const unrecoverableJournalMode = (db: {
+	pragma(source: string, options?: { simple?: boolean }): unknown
+}): string | undefined => {
+	const journalMode = String(db.pragma('journal_mode', { simple: true })).toLowerCase()
+	if (CRASH_RECOVERABLE_JOURNAL_MODES.has(journalMode)) return undefined
+	if (journalMode === 'memory' && !mainDatabaseFile(db)) return undefined
+	return journalMode
+}
+
+/**
+ * Throws {@link InboundDecryptDurabilityError} when an atomic inbound commit on
+ * this connection would be refused for its journal mode (step 1 of
+ * {@link ensureAtomicCommitDurability}). Only reads the connection: the adapters
+ * expose it as `inboundDecryptPersistence.assertCrashRecoverable`, which
+ * `makeSocket` calls before connecting.
+ *
+ * @internal
+ */
+export const assertCrashRecoverableJournalMode = (db: {
+	pragma(source: string, options?: { simple?: boolean }): unknown
+}): void => {
+	const journalMode = unrecoverableJournalMode(db)
+	if (journalMode !== undefined) throw new InboundDecryptDurabilityError('journal_mode', journalMode)
+}
+
+/**
+ * Prepares the connection for an atomic inbound commit and fails closed, before
+ * anything is written, with {@link InboundDecryptDurabilityError} (never retried,
+ * since every attempt on this connection would be refused the same way) if that
+ * commit could not be crash-atomic and durable:
+ *
+ * 1. Journal mode, only read (it stays the owner's configuration): a file
+ *    database must use a mode with crash recovery
+ *    ({@link CRASH_RECOVERABLE_JOURNAL_MODES}). A database without a file
+ *    (in-memory, or SQLite's temporary database) does not outlive the process,
+ *    so a crash leaves nothing of it to recover: it is also accepted in MEMORY,
+ *    the only mode an in-memory database has, whose rollback journal still
+ *    undoes a failed transaction. OFF is refused for every database, since it
+ *    cannot roll a transaction back. A refusal leaves the connection untouched.
+ * 2. `synchronous`: raised to FULL (EXTRA is kept), and the commit is refused if
+ *    the level did not take effect. The auth connection opens at NORMAL, so plain
+ *    key writes and ordered journal rows keep that cost; the first atomic commit
+ *    raises it and the connection stays at FULL until it is closed.
+ *
+ * Both belong to the connection. SQLite refuses to change the level inside a
+ * transaction, so this runs after {@link assertTopLevelSqliteCommit}, and it
+ * runs synchronously before the commit's `BEGIN IMMEDIATE`, whose transaction
+ * is synchronous adapter code: neither setting changes before that COMMIT. It
+ * runs on every attempt: a caller sharing the handle that changes them during a
+ * busy backoff is checked (and the level raised) again before the retry writes.
+ *
+ * @internal
+ */
+export const ensureAtomicCommitDurability = (db: {
+	pragma(source: string, options?: { simple?: boolean }): unknown
+}): void => {
+	assertCrashRecoverableJournalMode(db)
+	const atLeastFull = () => Number(db.pragma('synchronous', { simple: true })) >= 2
+	if (atLeastFull()) return
+	db.pragma('synchronous = FULL')
+	if (!atLeastFull()) throw new InboundDecryptDurabilityError('synchronous')
+}
+
 const CREATE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS creds (
   key TEXT PRIMARY KEY,
@@ -112,7 +252,9 @@ CREATE TABLE IF NOT EXISTS start_chat_trust_signals (
  * PRAGMA defaults aligned with WhatsApp's own mobile pattern:
  *   - `journal_mode = WAL`   — concurrent reads alongside a single writer
  *   - `synchronous = NORMAL` — fsync at checkpoint boundaries only (sufficient
- *     for auth state; data loss window is <= 1 WAL checkpoint)
+ *     for auth state; data loss window is <= 1 WAL checkpoint). The first
+ *     atomic inbound journal commit raises the connection to FULL
+ *     (`ensureAtomicCommitDurability`) and it stays there until closed.
  *   - `busy_timeout = 5000`  — InfiniteAPI addition: lets the engine wait up to
  *     5 s on a contended write before returning SQLITE_BUSY. Combined with the
  *     `set()` retry wrapper below this absorbs short cross-process contention
@@ -191,6 +333,13 @@ export type SqliteAuthStateOptions = {
 	 * ops tuning (e.g. `'cache_size = -8000'`, `'mmap_size = 268435456'`)
 	 * without re-implementing the whole init path. Each entry is passed
 	 * verbatim to `db.pragma(...)`.
+	 *
+	 * A `journal_mode` without crash recovery on a database file (MEMORY; OFF
+	 * also, where the driver lets it take effect) makes this adapter refuse every
+	 * atomic inbound journal commit with `InboundDecryptDurabilityError`, so a
+	 * socket that would use the atomic journal (the default) throws it in
+	 * `makeSocket`. Keep WAL (the default), DELETE, TRUNCATE or PERSIST, or set
+	 * `inboundDecryptJournalMode: 'ordered'` on the socket.
 	 */
 	extraPragmas?: ReadonlyArray<string>
 	/**
@@ -288,7 +437,29 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 			opts.logger?.warn({}, 'sqlite auth state: secure_delete is not active on this database')
 		}
 
+		const journalMode = unrecoverableJournalMode(db)
+		if (journalMode !== undefined) {
+			opts.logger?.warn(
+				{ journalMode },
+				'sqlite auth state: journal_mode has no crash recovery, atomic inbound journal commits will be refused'
+			)
+		}
+
 		db.exec(CREATE_SCHEMA_SQL)
+		// Journal-only upgrade. The column checks run inside the same IMMEDIATE
+		// transaction as the ALTERs, so processes opening one file concurrently wait
+		// for the write lock instead of adding the same column twice.
+		const journalDb = db as unknown as SqliteDbLike
+		db.transaction(() => {
+			db!.exec(`CREATE TABLE IF NOT EXISTS inbound_decrypt_journal (
+			journal_key TEXT PRIMARY KEY, stanza_id TEXT NOT NULL, chat_jid TEXT, sender_jid TEXT,
+			e2e_type TEXT NOT NULL, plaintext BLOB NOT NULL, create_time_ms INTEGER NOT NULL, stanza_json TEXT, atomic_commit INTEGER NOT NULL DEFAULT 0
+		)`)
+			addColumnIfMissing(journalDb, 'inbound_decrypt_journal', 'retry_attempts', 'INTEGER NOT NULL DEFAULT 0')
+			addColumnIfMissing(journalDb, 'inbound_decrypt_journal', 'last_attempt_ms', 'INTEGER NOT NULL DEFAULT 0')
+			upgradeInboundJournalSchema(journalDb)
+		}).immediate()
+		const inboundJournal = new InboundDecryptJournalBackend(db as unknown as SqliteDbLike)
 		const historySync = new SqliteHistorySyncStore(db as unknown as SqliteDbLike)
 		const appStateSyncKeys = new SqliteAppStateSyncKeyStore(db as unknown as SqliteDbLike)
 		const startChatTrustSignalsBackend = new StartChatTrustSignalsBackend(db as unknown as SqliteDbLike)
@@ -318,6 +489,9 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 		)
 		const clearAuthKeysAndHistory = db.transaction(() => {
 			stmts.clearKeys.run()
+			db!.exec(
+				'DELETE FROM inbound_decrypt_journal; DELETE FROM inbound_decrypt_journal_conversation_join; DELETE FROM inbound_decrypt_journal_conversation_join_v2'
+			)
 			startChatTrustSignalsBackend.clear()
 			db!.exec(
 				'DELETE FROM history_sync_jobs; DELETE FROM history_sync_checkpoints; DELETE FROM history_sync_metadata; ' +
@@ -367,6 +541,19 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 			stmts.credsUpsert.run(CREDS_ROW_KEY, JSON.stringify(creds, BufferJSON.replacer))
 		}
 
+		// Statistics an earlier close stored, possibly by another build, are bounded
+		// and reloaded before the first lookup. Best-effort: a failure leaves them as
+		// stored and must not fail the auth state. A caller-injected handle keeps the
+		// statistics its owner stored, for every table in its file (R9-R4-05): this
+		// adapter neither rewrites them here nor maintains them at close.
+		if (ownsDb) {
+			try {
+				boundPlannerStatistics(db as unknown as SqliteDbLike, true)
+			} catch (err) {
+				opts.logger?.warn({ dbPath: opts.dbPath, err }, 'sqlite auth state: bounding planner statistics failed')
+			}
+		}
+
 		const creds = loadCreds()
 
 		// One BEGIN IMMEDIATE transaction per `set` call covers every type +
@@ -377,7 +564,8 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 		// via the `.immediate(...)` flavour below so the write lock is
 		// taken up front and the whole call either gets the lock or fails
 		// fast, without leaving the caller mid-write.
-		const applySetTx = db.transaction((data: SignalDataSet) => {
+		const applySetTx = db.transaction((data: SignalDataSet, entries: readonly InboundDecryptJournalEntry[] = []) => {
+			for (const entry of entries) inboundJournal.putCommitted(entry)
 			for (const category in data) {
 				const type = category as keyof SignalDataTypeMap
 				const bucket = data[type]
@@ -413,11 +601,16 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 		 * Only SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT are retried. Other errors
 		 * (SQLITE_CORRUPT, type errors, schema mismatch) propagate immediately.
 		 */
-		const runSetWithBusyRetry = async (data: SignalDataSet) => {
+		const runSetWithBusyRetry = async (
+			data: SignalDataSet,
+			entries: readonly InboundDecryptJournalEntry[] = [],
+			beforeAttempt?: () => void
+		) => {
 			let lastError: unknown
 			for (let attempt = 0; attempt < MAX_BUSY_ATTEMPTS; attempt++) {
 				try {
-					applySetTx.immediate(data)
+					beforeAttempt?.()
+					applySetTx.immediate(data, entries)
 					if (attempt > 0) {
 						opts.logger?.debug({ attempts: attempt + 1 }, 'sqlite set succeeded after retries')
 					}
@@ -481,6 +674,23 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 					tcTokenDurable: true
 				},
 				keys: {
+					inboundDecryptPersistence: {
+						journal: inboundJournal,
+						assertCrashRecoverable: () => assertCrashRecoverableJournalMode(handle),
+						commit: async (data, entries) => {
+							assertInboundSignalMutations(data)
+							// Success means a durable top-level COMMIT at synchronous=FULL in a journal
+							// mode with crash recovery, never a savepoint inside a caller's transaction.
+							// All are checked before every attempt, synchronously with its BEGIN, the
+							// transaction first (the level cannot change inside one): the first runs
+							// synchronously from here, before any write; a retry follows a backoff during
+							// which a caller could have opened one or changed the connection.
+							await runSetWithBusyRetry(data, entries, () => {
+								assertTopLevelSqliteCommit(handle, 'sqlite')
+								ensureAtomicCommitDurability(handle)
+							})
+						}
+					},
 					get: async (type, ids) => {
 						const out: Record<string, SignalDataTypeMap[typeof type]> = {}
 						if (ids.length === 0) return out
@@ -533,12 +743,24 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 			},
 			close: () => {
 				if (closeOwnsDb) {
-					// Keep planner statistics current for the next session
-					// (bounded by SQLite's automatic analysis limit). Best-effort.
+					// Keep planner statistics current for the next session: PRAGMA
+					// optimize against the measured sizes, then bound what was stored so
+					// a table small now is not planned as small later
+					// (optimizePlannerStatistics). Best-effort; skipped without waiting while another
+					// connection holds the write lock, or a read transaction when the COMMIT of a
+					// rollback-journal mode needs the file to itself.
 					try {
-						handle.exec('PRAGMA optimize')
+						if (!optimizePlannerStatistics(handle as unknown as SqliteDbLike)) {
+							opts.logger?.debug(
+								{ dbPath: opts.dbPath },
+								'sqlite auth state: planner statistics maintenance skipped, the file is busy'
+							)
+						}
 					} catch (err) {
-						opts.logger?.debug({ dbPath: opts.dbPath, err }, 'sqlite auth state: PRAGMA optimize before close failed')
+						opts.logger?.debug(
+							{ dbPath: opts.dbPath, err },
+							'sqlite auth state: optimizing planner statistics before close failed'
+						)
 					}
 
 					handle.close()

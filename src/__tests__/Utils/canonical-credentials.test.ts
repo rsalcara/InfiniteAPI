@@ -1,6 +1,7 @@
 import {
 	constants as cryptoConstants,
 	createCipheriv,
+	createHash,
 	createHmac,
 	createPublicKey,
 	generateKeyPairSync,
@@ -57,6 +58,18 @@ const hkdfReference = (ikm: Buffer, salt: Buffer, info: Buffer, length: number) 
 }
 
 const childNode = (tag: string, content: Buffer): BinaryNode => ({ tag, attrs: {}, content })
+
+/**
+ * The observed pair-success box handle shape: base64url of 107 high-entropy bytes. Fixed, not
+ * random: isGraphParseableToken accepts ~0.3% of random 107-byte handles (54 or more printable
+ * bytes by chance; binomial tail 0.33%), so a fresh draw failed these tests on unlucky runs.
+ */
+const SESSION_HANDLE = Buffer.concat([
+	createHash('sha512').update('pair-success session handle a').digest(),
+	createHash('sha512').update('pair-success session handle b').digest()
+])
+	.subarray(0, 107)
+	.toString('base64url')
 
 const encryptAesGcmBox = (plaintext: string, key: Buffer, nonce: Buffer) => {
 	const cipher = createCipheriv('aes-256-gcm', key, nonce)
@@ -323,7 +336,7 @@ describe('isGraphParseableToken — what create_flow can actually send', () => {
 		expect(isGraphParseableToken(undefined)).toBe(false)
 		expect(isGraphParseableToken('')).toBe(false)
 		// the observed pair-success box handle: base64url of 107 high-entropy bytes
-		const sessionHandle = randomBytes(107).toString('base64url')
+		const sessionHandle = SESSION_HANDLE
 		expect(sessionHandle.length).toBeGreaterThan(120)
 		expect(isGraphParseableToken(sessionHandle)).toBe(false)
 	})
@@ -346,7 +359,7 @@ describe('resolveCanonicalCredential — zero-touch ladder', () => {
 		// The observed pair-success box handle (107-byte blob) is not a Graph
 		// token. It must fall through to the nonce→token exchange so create_flow
 		// receives a real `EAA…` token instead of the handle Graph rejects.
-		const sessionHandle = randomBytes(107).toString('base64url')
+		const sessionHandle = SESSION_HANDLE
 		const executeMexQuery = async (variables: Record<string, unknown>) => {
 			const publicKey = createPublicKey(
 				Buffer.from((variables.input as Record<string, unknown>).client_pub_key as string, 'base64').toString('utf-8')

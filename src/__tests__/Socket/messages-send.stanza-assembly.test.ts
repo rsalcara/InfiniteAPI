@@ -1184,6 +1184,54 @@ describe('messages-send stanza assembly', () => {
 			await socket.end(new Error('test completed'))
 		}
 	})
+
+	it('carries the edit attribute of a sent revoke on the result and the own event (R15-R3-03)', async () => {
+		const fake = makeFakeSocket()
+		activeFakeSocket = fake.sock
+		const upserted: WAMessage[] = []
+		;(fake.sock as any).upsertMessage = async (message: WAMessage) => {
+			upserted.push(message)
+		}
+
+		// The own-event path runs under the keyed message mutex.
+		;(fake.sock as any).messageMutex = { mutex: async <T>(_key: string, work: () => Promise<T>) => work() }
+
+		const socket = makeMessagesSocket({ ...makeConfig(fake.sock.authState), emitOwnEvents: true } as any)
+		try {
+			// An admin revoke of a member's message, and our own message revoked by us.
+			const admin = await socket.sendMessage(groupJid, {
+				delete: { remoteJid: groupJid, fromMe: false, participant: remotePn, id: 'MEMBER-MSG' }
+			})
+			const own = await socket.sendMessage(groupJid, { delete: { remoteJid: groupJid, fromMe: true, id: 'OWN-MSG' } })
+			// The other chats the app's admin decoder accepts (C0DS.A0m: g.us, temp and interop.g.us).
+			const others = []
+			for (const chat of ['12345-67890@temp', '123456@interop.g.us'])
+				others.push(
+					await socket.sendMessage(chat, {
+						delete: { remoteJid: chat, fromMe: false, participant: remotePn, id: `MEMBER-${chat}` }
+					})
+				)
+			await new Promise(resolve => setImmediate(resolve))
+			const stanzaOf = (id: string) => fake.sent.find(node => node.tag === 'message' && node.attrs.id === id)
+			expect(stanzaOf(admin!.key.id!)?.attrs.edit).toBe('8')
+			expect(stanzaOf(own!.key.id!)?.attrs.edit).toBe('7')
+			expect(others.map(message => [stanzaOf(message!.key.id!)?.attrs.edit, message!.stanzaEdit])).toEqual([
+				['8', '8'],
+				['8', '8']
+			])
+			// What a sibling device decodes from the same stanza (WAMessage.stanzaEdit), so processMessage
+			// records the admin revoke with its admin.
+			expect(admin!.stanzaEdit).toBe('8')
+			expect(own!.stanzaEdit).toBe('7')
+			expect(upserted.map(message => [message.key.id, message.stanzaEdit])).toEqual([
+				[admin!.key.id, '8'],
+				[own!.key.id, '7'],
+				...others.map(message => [message!.key.id, '8'])
+			])
+		} finally {
+			await socket.end(new Error('test completed'))
+		}
+	})
 })
 
 describe('receipt echo lifecycle (A00/A06)', () => {

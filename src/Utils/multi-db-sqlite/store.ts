@@ -21,12 +21,15 @@
 import type { ILogger } from '../logger'
 import type { SqliteDriver } from '../sqlite-driver'
 import { loadSqliteDriver } from '../sqlite-driver'
+import { DELETE_TOMBSTONE_ALIAS_TRIGGERS } from './schemas/msgstore'
 import { STATUS_LAST_TIMESTAMP_TRIGGER_NAME, STATUS_LAST_TIMESTAMP_TRIGGER_SQL } from './schemas/status'
+import { upgradeInboundJournalChatGuard, upgradeInboundJournalSchema } from './inbound-decrypt-journal-backend'
 import {
 	normalizeLocationTimestampUnits,
 	repairOpenEndedLocationSharerExpiry,
 	restoreCanonicalLocationSharerSchema
 } from './location-migrations'
+import { boundPlannerStatistics, optimizePlannerStatistics } from './planner-statistics'
 import { addColumnIfMissing, type Migration, runMigrations } from './schema-migrations'
 import { MULTI_DB_FILES, type MultiDbFile, SCHEMAS } from './schemas'
 import type { SqliteDbLike } from './types'
@@ -165,6 +168,84 @@ CREATE TABLE IF NOT EXISTS inbound_decrypt_journal (
   create_time_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS inbound_decrypt_journal_time_idx ON inbound_decrypt_journal (create_time_ms);`
+		},
+		{
+			version: 6,
+			name: 'inbound journal restart envelope (engine)',
+			// Idempotent ADD COLUMN (audit #629): a journal that already has either
+			// column without the v6 bookkeeping row must not fail open().
+			run: db => {
+				addColumnIfMissing(db, 'inbound_decrypt_journal', 'stanza_json', 'TEXT')
+				addColumnIfMissing(db, 'inbound_decrypt_journal', 'atomic_commit', 'INTEGER NOT NULL DEFAULT 0')
+			}
+		},
+		{
+			version: 7,
+			name: 'inbound journal durable fair retry (engine)',
+			run: db => {
+				addColumnIfMissing(db, 'inbound_decrypt_journal', 'retry_attempts', 'INTEGER NOT NULL DEFAULT 0')
+				addColumnIfMissing(db, 'inbound_decrypt_journal', 'last_attempt_ms', 'INTEGER NOT NULL DEFAULT 0')
+				db.exec(
+					'CREATE INDEX IF NOT EXISTS inbound_decrypt_journal_retry_idx ON inbound_decrypt_journal (retry_attempts, last_attempt_ms, journal_key) WHERE stanza_json IS NOT NULL AND atomic_commit = 1'
+				)
+			}
+		},
+		{
+			version: 8,
+			name: 'inbound journal pending source chat guard (engine)',
+			// Superseded by v9: its sender-keyed index is dropped and rebuilt there.
+			run: () => {}
+		},
+		{
+			version: 9,
+			name: 'inbound journal group-aware bounded chat guard (engine)',
+			run: db => upgradeInboundJournalChatGuard(db)
+		},
+		{
+			version: 10,
+			name: 'inbound journal time-bounded chat guard index (engine)',
+			// Idempotent: replaces v9's chat index with the (chat, create_time_ms) one.
+			run: db => upgradeInboundJournalChatGuard(db)
+		},
+		{
+			version: 11,
+			name: 'inbound journal account binding and per-chat claim (engine)',
+			// Idempotent. Runs upgradeInboundJournalSchema, the latest journal-only upgrade
+			// (v12, v13 and v14 run it too): the chat guard (guard_released, the chat_v3
+			// index), account_key with its pending index, v7's row-level retry index dropped
+			// (the claim reads the conversation index), conversation_jid with the
+			// conversation index, and the checked conversation join table (v14). A database
+			// that applies v11 under this build is at the latest journal schema; v12 to v14
+			// then change nothing.
+			run: db => upgradeInboundJournalSchema(db)
+		},
+		{
+			version: 12,
+			name: 'inbound journal conversation claim (engine)',
+			// Idempotent, the same upgrade: on a v11 database it adds conversation_jid with
+			// the claim's conversation index. Rows written before it carry none and are
+			// claimed under their source chat.
+			run: db => upgradeInboundJournalSchema(db)
+		},
+		{
+			version: 13,
+			name: 'inbound journal conversation joins (engine)',
+			// Idempotent, the same upgrade: on a v12 database it adds the conversation join
+			// tables (CREATE TABLE/INDEX IF NOT EXISTS); no journal row is rewritten. Older
+			// builds ignore the tables and the unknown bookkeeping version.
+			run: db => upgradeInboundJournalSchema(db)
+		},
+		{
+			version: 14,
+			name: 'inbound journal checked conversation joins (engine)',
+			// Idempotent, the same upgrade: on a v13 database it adds the checked join
+			// table and empties v13's join table, whose joins went through an older row's
+			// stored conversation without checking it against the local mapping (so a row
+			// that falsely declared another peer's LID joined that peer's rows with its
+			// chat). v13's table is kept, never read again: v13 builds' auth-key clear
+			// deletes from it. Only the claim grouping changes; no journal row is touched,
+			// and recovery joins split conversations again through checked holds.
+			run: db => upgradeInboundJournalSchema(db)
 		}
 	],
 	'msgstore.db': [
@@ -351,6 +432,39 @@ CREATE INDEX IF NOT EXISTS inbound_decrypt_journal_time_idx ON inbound_decrypt_j
 					ELSE status
 				END
 				WHERE status IN (0, 1, 2, 3);
+			`
+		},
+		{
+			// The engine_delete_tombstone_alias_queue triggers only see jid_map
+			// writes made from now on. A pair an earlier revision learned after a
+			// tombstone may already link a copy of the tombstoned key under the
+			// other form: queue the user (and chat) jid rows of every tombstoned
+			// chat once, so the reconciliation drain checks them under the current
+			// pairs. A fresh store has no tombstone and queues nothing.
+			version: 11,
+			name: 'queue tombstoned chats for PN/LID pair reconciliation',
+			sql: `
+				INSERT OR IGNORE INTO engine_delete_tombstone_alias_queue (jid_row_id)
+				SELECT _id FROM jid WHERE raw_string IN (
+					SELECT CASE WHEN instr(chat_jid, '@') > 0 THEN substr(chat_jid, 1, instr(chat_jid, '@') - 1)
+						ELSE chat_jid END FROM engine_message_delete_tombstone
+					UNION SELECT chat_jid FROM engine_message_delete_tombstone
+				);
+			`
+		},
+		{
+			// Re-audit R18-T1: the bodies migration 11's revision installed used
+			// INSERT OR IGNORE, which takes the outer jid_map UPSERT's conflict policy
+			// and aborted a repeated or retargeted pair. CREATE TRIGGER IF NOT EXISTS
+			// keeps an existing body, so drop and recreate them; the queue and the
+			// tombstones are kept.
+			version: 12,
+			name: 'recreate the late-pair tombstone triggers with an UPSERT clause',
+			sql: `
+				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_insert_trigger;
+				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_update_trigger;
+				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_delete_trigger;
+				${DELETE_TOMBSTONE_ALIAS_TRIGGERS}
 			`
 		}
 	],
@@ -589,15 +703,18 @@ const acquireSessionLock = (
 
 /**
  * SQLite recommends `PRAGMA optimize` before closing long-lived connections so
- * the query planner statistics stay current. Since SQLite 3.46 it is bounded
- * by an automatic analysis limit, so the cost is milliseconds. Best-effort: a
- * failure (read-only or busy file) never prevents the close.
+ * the query planner statistics stay current. It analyzes only the tables that
+ * need it (see {@link optimizePlannerStatistics}, which compares against the
+ * measured sizes and then raises what was stored so a table that was small at
+ * this close is not planned as small by a later session), each within SQLite's
+ * automatic analysis limit (about 2000 rows per index since SQLite 3.46).
+ * Best-effort: a failure (read-only or busy file) never prevents the close.
  */
 const optimizeBeforeClose = (db: SqliteDbLike, file: string, logger?: ILogger): void => {
 	try {
-		db.exec('PRAGMA optimize')
+		optimizePlannerStatistics(db)
 	} catch (err) {
-		logger?.debug?.({ file, err }, 'multi-db-sqlite: PRAGMA optimize before close failed')
+		logger?.debug?.({ file, err }, 'multi-db-sqlite: optimizing planner statistics before close failed')
 	}
 }
 
@@ -660,6 +777,14 @@ export type MultiDbSqliteStoreOptions = {
 	/**
 	 * Extra `PRAGMA` statements applied to every opened handle after the
 	 * defaults. Useful for ops tuning (e.g. `'cache_size = -8000'`).
+	 *
+	 * A `journal_mode` without crash recovery (MEMORY; OFF also, where the driver
+	 * lets it take effect) on `axolotl.db` makes `useMultiDbSqliteAuthState`
+	 * refuse every atomic inbound journal commit with
+	 * `InboundDecryptDurabilityError`, so a socket that would use the atomic
+	 * journal (the default) throws it in `makeSocket`. Keep WAL (the default),
+	 * DELETE, TRUNCATE or PERSIST, or set `inboundDecryptJournalMode: 'ordered'`
+	 * on the socket.
 	 */
 	extraPragmas?: ReadonlyArray<string>
 	/**
@@ -799,6 +924,15 @@ export class MultiDbSqliteStore {
 					} catch (pruneErr) {
 						this.opts.logger?.warn?.({ file, table, err: pruneErr }, 'multi-db-sqlite: startup prune failed')
 					}
+				}
+
+				// Statistics written by an earlier close, possibly by another build, are
+				// bounded and reloaded before any backend plans with them. Best-effort:
+				// a failure leaves them as stored and must not block opening the store.
+				try {
+					boundPlannerStatistics(db as unknown as SqliteDbLike, true)
+				} catch (statsErr) {
+					this.opts.logger?.warn?.({ file, err: statsErr }, 'multi-db-sqlite: bounding planner statistics failed')
 				}
 
 				// Abort check: if close() bumped the generation while we were

@@ -83,13 +83,34 @@ export function makeOfflineNodeProcessor(
 		})
 	}
 
-	const stopAndDrain = async (): Promise<void> => {
+	/**
+	 * Stops accepting nodes, drops the ones that have not started and waits for the
+	 * node in progress. With `timeoutMs`, the wait is bounded: a handler that never
+	 * settles (for example a hung admission) cannot hold socket teardown forever.
+	 * It keeps running; nothing new starts after it.
+	 */
+	const stopAndDrain = async (timeoutMs?: number): Promise<{ timedOut: boolean; waitedMs: number }> => {
 		accepting = false
 		// Nodes that have not started belong to the disconnected transport and
 		// will be redelivered by the server on reconnect. Do not start them
 		// against repositories that are entering teardown.
 		nodes.length = 0
-		await processingPromise
+		const startedAt = Date.now()
+		if (!processingPromise) return { timedOut: false, waitedMs: 0 }
+		if (timeoutMs === undefined) {
+			await processingPromise
+			return { timedOut: false, waitedMs: Date.now() - startedAt }
+		}
+
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const drained = await Promise.race([
+			processingPromise.then(() => true),
+			new Promise<false>(resolve => {
+				timer = setTimeout(() => resolve(false), timeoutMs)
+			})
+		])
+		if (timer) clearTimeout(timer)
+		return { timedOut: !drained, waitedMs: Date.now() - startedAt }
 	}
 
 	return { enqueue, stopAndDrain }

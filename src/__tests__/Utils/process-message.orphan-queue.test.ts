@@ -35,8 +35,10 @@ const silent = P({ level: 'silent' })
 
 type ProcessContext = Parameters<typeof processMessage>[1]
 
+// Generated once: initAuthCreds() derives key pairs, most of a case's cost; processMessage never mutates creds.
+const BASE_CREDS = initAuthCreds()
 const credsWithMe = (): AuthenticationCreds => ({
-	...initAuthCreds(),
+	...BASE_CREDS,
 	me: { id: 'me@s.whatsapp.net' } as Contact
 })
 
@@ -276,14 +278,15 @@ const revokeCases: RevokeCase[] = [
 	}
 ]
 
-// Exact app 921a6e9: 0D8.A0m/A0i plus 2kH/2kG/2J8 type constants.
+// Exact app 921a6e9: 0D8.A0m/A0i plus 2kH/2kG/2J8 type constants; R13-R3-02: interop.g.us
+// resolves like a group (the admin-revoke decoder's 0D8.A0n, see normalizeRevokeTargetKey).
 for (const [chat, multiAuthor] of [
 	[GROUP, true],
 	['12345-67890@temp', true],
 	['status@broadcast', true],
 	['123@broadcast', false],
 	['location@broadcast', false],
-	['123@interop.g.us', false],
+	['123@interop.g.us', true],
 	[PEER, false]
 ] as const) {
 	for (const fromMe of [false, true]) {
@@ -414,7 +417,93 @@ for (const author of extraUserJids) {
 	)
 }
 
+/**
+ * R11-R3-03, round 11 extras and R13-R3-01: the resolution above is identity
+ * resolution and stays as it is, but a revoke by another author is refused when
+ * it resolves to a message of ours (none of these stanzas carries edit="8", so
+ * none is an admin revoke) and, outside a 1:1 chat, when the author its target
+ * names is not the revoke's author (no participant, or someone else). The app
+ * takes the target's direction from the revoke stanza, never from the wire key
+ * (consumer 2.26.42.2 `C31314Ds5.java:29-35`, `C252819r.java:261-266`), requires
+ * the target's sender to be the revoke's sender (`:353`) and builds an admin
+ * revoke only from edit="8" in a group (`C31315Ds6.java:40-47`). The stores here
+ * hold no row, so the author the target key names is what is checked. These
+ * cases assert that nothing is looked up, emitted, queued or mirrored.
+ */
+const identity = (jid: string | null | undefined) =>
+	(jid ?? '')
+		.replace(/(_\d+)?(:\d+)?@hosted\.lid$/, '@lid')
+		.replace(/(_\d+)?(:\d+)?@hosted$/, '@s.whatsapp.net')
+		.replace(/(_\d+)?(:\d+)?@/, '@')
+/** R15-R3-01: a bot user on the wire (AbstractC19950u6.A03); these matrices hold no PN bot-range user. */
+const isWireBot = (jid: string | null | undefined) => /^[1-9]\d{0,19}@bot$/.test(jid ?? '')
+const refusedRevoke = (stanza: WAMessageKey, wire: WAMessageKey, expected: WAMessageKey) => {
+	if (stanza.fromMe) return false
+	if (expected.fromMe) return true
+	if (/@(s\.whatsapp\.net|lid|bot|interop)$/.test(expected.remoteJid ?? '')) return false
+	const revoker = identity(stanza.participant || stanza.remoteJid)
+	const claim = expected.participant ?? (wire.fromMe ? revoker : undefined)
+	// R15-R3-01: a key whose wire participant is a bot user, and is the author the target names, needs no sender check.
+	if (claim && isWireBot(wire.participant) && identity(wire.participant) === identity(claim)) return false
+	return !claim || identity(claim) !== revoker
+}
+
 describe('REVOKE raw wire normalization (M36 BtS.2 A00)', () => {
+	it('refuses exactly the revokes of our messages by another author and, outside 1:1, those whose target names another author', () => {
+		const matrix = (chat: string, fromMe: boolean, participants: string[]) =>
+			participants.map(participant => `chat matrix ${chat}, wire fromMe=${fromMe}, participant=${participant}`)
+		const every = ['absent', THIRD, ME, ME_LID, GROUP]
+		const group = (chat: string) => [...matrix(chat, false, every), ...matrix(chat, true, [THIRD, ME, ME_LID])]
+		const hostedAliases = [
+			'5511000000000:0@s.whatsapp.net',
+			'5511000000000_0:7@s.whatsapp.net',
+			'5511000000000:5@hosted',
+			'100000000000001:0@lid',
+			'100000000000001_1:9@lid',
+			'100000000000001:9@hosted.lid',
+			'5511333333333:5@hosted',
+			'100000000000003:9@hosted.lid'
+		]
+		expect(
+			revokeCases.filter(({ stanza, wire, expected }) => refusedRevoke(stanza, wire, expected)).map(({ name }) => name)
+		).toEqual([
+			'peer DM false with no participant refers to me',
+			'group peer own preserves wire user',
+			'admin on me PN device alias',
+			'admin on me LID device alias',
+			'admin on third party',
+			'missing group participant is not own',
+			'same numeric user in wrong domain is not my LID',
+			'status override falls back to wire author',
+			'incoming status false on my LID',
+			'incoming status third party',
+			'broadcast list is not a multi-author chat',
+			'hosted own alias',
+			...group(GROUP),
+			...group('12345-67890@temp'),
+			...matrix('status@broadcast', false, every),
+			...matrix('123@broadcast', false, every),
+			...matrix('location@broadcast', false, every),
+			...group('123@interop.g.us'),
+			...matrix(PEER, false, every),
+			// Our identities on the wire with fromMe=false (no admin revoke without edit="8"), a third party, and
+			// with fromMe=true a wire author that is not the revoke's author.
+			...hostedAliases.flatMap(alias => [
+				`hosted/device matrix ${alias}, wire fromMe=false`,
+				`hosted/device matrix ${alias}, wire fromMe=true`
+			]),
+			// A valid wire author other than the revoke's author (R15-R3-01: a bot user is not checked); an invalid
+			// one with fromMe=false names no author.
+			...extraUserJids
+				.filter(author => !isWireBot(author))
+				.flatMap(author => [
+					`UserJid matrix ${author}, wire fromMe=false`,
+					`UserJid matrix ${author}, wire fromMe=true`
+				]),
+			...invalidUserJids.map(author => `UserJid matrix ${author}, wire fromMe=false`)
+		])
+	})
+
 	it.each(revokeCases)('$name: pure resolver and live lookup/emission agree', async ({ stanza, wire, expected }) => {
 		const raw = { ...wire, id: 'RAW-TARGET' }
 		const stanzaKey = { fromMe: false, ...stanza, id: 'RAW-REVOKE' }
@@ -431,14 +520,39 @@ describe('REVOKE raw wire normalization (M36 BtS.2 A00)', () => {
 			messageTimestamp: 1770000000
 		}
 		await processMessage(message, ctx)
+		if (refusedRevoke(stanza, wire, expected)) {
+			expect(message.normalizedRevokeTargetKey).toEqual(normalized)
+			expect(getMessage).not.toHaveBeenCalled()
+			expect(store.getMessageByKeyId).not.toHaveBeenCalled()
+			expect(store.recordRevoke).not.toHaveBeenCalled()
+			expect(updates).toHaveLength(0)
+			expect(message.message?.protocolMessage?.key).toEqual(raw)
+			return
+		}
+
 		expect(getMessage).toHaveBeenCalledWith(normalized)
-		expect(store.getMessageByKeyId).toHaveBeenCalledWith(expected.remoteJid, expected.fromMe, raw.id)
-		expect(store.recordRevoke).toHaveBeenCalledWith({
-			chatJid: expected.remoteJid,
-			fromMe: expected.fromMe,
-			revokedKeyId: raw.id,
-			revokeTimestamp: 1770000000
-		})
+		// R15-R3-04: the mirror records someone else's broadcast-list message under its sender (getChatId),
+		// so the target of a list revoke by someone else is looked up and revoked in the revoke author's
+		// chat; every other target in its own chat.
+		const recordChat =
+			expected.remoteJid?.endsWith('@broadcast') &&
+			expected.remoteJid !== 'status@broadcast' &&
+			!expected.fromMe &&
+			!stanza.fromMe
+				? stanza.participant
+				: expected.remoteJid
+		expect(store.getMessageByKeyId).toHaveBeenCalledWith(recordChat, expected.fromMe, raw.id)
+		// R18: the mirror also gets the target's sender selection and the app's drop
+		// rules (message-store-revoke-r18.test.ts); none of these stanzas is an admin revoke.
+		expect(store.recordRevoke).toHaveBeenCalledWith(
+			expect.objectContaining({
+				chatJid: recordChat,
+				fromMe: expected.fromMe,
+				revokedKeyId: raw.id,
+				revokeTimestamp: 1770000000,
+				dropOldOrTerminal: !expected.fromMe && !(expected.remoteJid === 'status@broadcast' && !!stanza.fromMe)
+			})
+		)
 		expect(updates[0]?.[0]?.key).toBe(message.normalizedRevokeTargetKey)
 		expect(updates[0]?.[0]?.key).toEqual(normalized)
 		expect(message.message?.protocolMessage?.key).toEqual(raw)
@@ -472,6 +586,14 @@ describe('REVOKE raw wire normalization (M36 BtS.2 A00)', () => {
 			}
 
 			await processMessage({ key: targetKey, message: { conversation: 'late target' } }, { ...ctx, orphanQueue })
+			if (refusedRevoke(stanza, wire, expected)) {
+				// Never queued, so the late message of ours is not revoked.
+				expect(resolved).toEqual(targetKey)
+				expect(updates).toHaveLength(0)
+				expect(getMessage).not.toHaveBeenCalled()
+				return
+			}
+
 			expect(updates).toHaveLength(1)
 			expect(updates[0]?.[0]?.key).toBe(resolved)
 			expect(getMessage).toHaveBeenCalledTimes(1)
