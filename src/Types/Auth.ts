@@ -259,9 +259,19 @@ export type PrekeyUploadStore = {
 
 type Awaitable<T> = T | Promise<T>
 
+/** Options of the write that commits a key-store transaction (`set`, `inboundDecryptPersistence.commit`). */
+export type SignalKeyWriteOptions = {
+	/**
+	 * The store's {@link SignalKeyStore.clearGeneration} when the transaction began. A store that
+	 * reports clear generations refuses the write with `AuthKeysClearedError`, before writing
+	 * anything, when it was cleared since: state staged before a `clear()` is never written after it.
+	 */
+	clearGeneration?: number
+}
+
 export type SignalKeyStore = {
 	get<T extends keyof SignalDataTypeMap>(type: T, ids: string[]): Awaitable<{ [id: string]: SignalDataTypeMap[T] }>
-	set(data: SignalDataSet): Awaitable<void>
+	set(data: SignalDataSet, options?: SignalKeyWriteOptions): Awaitable<void>
 	/** Owned by this exact adapter; commits Signal state and journal on one connection. */
 	inboundDecryptPersistence?: {
 		readonly journal: InboundDecryptJournal
@@ -273,10 +283,24 @@ export type SignalKeyStore = {
 		 * connecting.
 		 */
 		assertCrashRecoverable?(): void
-		commit(mutations: SignalDataSet, entries: readonly InboundDecryptJournalEntry[]): Awaitable<void>
+		commit(
+			mutations: SignalDataSet,
+			entries: readonly InboundDecryptJournalEntry[],
+			options?: SignalKeyWriteOptions
+		): Awaitable<void>
 	}
 	/** clear all the data in the store */
 	clear?(): Awaitable<void>
+	/**
+	 * A number that changes, synchronously, when `clear()` of this store instance begins (also when
+	 * an interrupted clear is completed). `addTransactionCapability` reads it when a transaction
+	 * begins and passes it to the write that commits the transaction ({@link SignalKeyWriteOptions}),
+	 * which the store refuses once the number changed. Optional: without it, or through a wrapper
+	 * that does not forward it and the write options, a transaction staged before a clear can still
+	 * be written after it. A clear through another store instance or process over the same files is
+	 * not seen.
+	 */
+	clearGeneration?(): number
 	/**
 	 * Enumerate every (id, value) pair for a type. Optional so existing user-implemented
 	 * stores keep compiling; required by future auth-state migration / bulk operations

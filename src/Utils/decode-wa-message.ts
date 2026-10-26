@@ -20,7 +20,7 @@ import {
 	jidWithoutExplicitZeroDevice
 	//	transferDevice
 } from '../WABinary'
-import { InboundDecryptDurabilityError } from './auth-utils'
+import { AuthKeysClearedError, InboundDecryptDurabilityError } from './auth-utils'
 import { compactError } from './error-log-utils'
 import { unpadRandomMax16 } from './generics'
 import {
@@ -333,7 +333,10 @@ export const DECRYPTION_RETRY_OPTIONS: RetryOptions = {
 		// The auth connection refuses every atomic journal commit the same way, so a
 		// second decrypt would only repeat it. decryptWithJournal reports it as a
 		// key-commit InboundDecryptJournalError: the stanza stays unconfirmed (NACK).
-		if (error instanceof InboundDecryptDurabilityError) return false
+		// A decrypt refused because the auth keys were cleared after it began is the
+		// same: a retry would only decrypt against the cleared store, under the new
+		// generation, and replace the clear with a missing-session error.
+		if (error instanceof InboundDecryptDurabilityError || error instanceof AuthKeysClearedError) return false
 
 		const errorMsg = error?.message || ''
 

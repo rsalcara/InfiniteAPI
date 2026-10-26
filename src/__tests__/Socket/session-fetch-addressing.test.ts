@@ -15,9 +15,26 @@ describe('session fetch addressing', () => {
 		).toEqual(['100000000000001@lid', '100000000000002@lid', '5511000000002@s.whatsapp.net'])
 	})
 
-	it('uses the official Meta AI phone identity for FBID bot session fetches', () => {
+	it('fetches every bot by its own @bot JID, as the app does', () => {
+		// Meta AI (Consumer), Business assistant, the group bot and a device of one of them.
 		expect(
-			resolveSessionFetchJids(['718584497008509@bot', '718584497008509:2@bot', '100000000000002@lid'], [])
-		).toEqual(['100000000000002@lid', '13135550202@s.whatsapp.net', '13135550202:2@s.whatsapp.net'])
+			resolveSessionFetchJids(
+				[
+					'867051314767696@bot',
+					'718584497008509@bot',
+					'718584497008509:2@bot',
+					'1273596044787272@bot',
+					'100000000000002@lid',
+					'718584497008509@bot'
+				],
+				[]
+			)
+		).toEqual([
+			'100000000000002@lid',
+			'867051314767696@bot',
+			'718584497008509@bot',
+			'718584497008509:2@bot',
+			'1273596044787272@bot'
+		])
 	})
 })

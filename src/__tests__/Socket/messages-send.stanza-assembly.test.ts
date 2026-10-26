@@ -98,7 +98,8 @@ const makeFakeSocket = ({
 	throwMappingLookups = false,
 	socketOperationGate,
 	onSendNode,
-	assertNativeAndroidIntegrityReady
+	assertNativeAndroidIntegrityReady,
+	platform
 }: {
 	ownMapping?: boolean
 	corruptRemoteReverse?: boolean
@@ -108,6 +109,8 @@ const makeFakeSocket = ({
 	socketOperationGate?: ReturnType<typeof makeSocketOperationGate>
 	onSendNode?: (node: any, sendIndex: number) => void | Promise<void>
 	assertNativeAndroidIntegrityReady?: (egress?: 'message' | 'call') => void
+	/** The primary's platform from pairing (`creds.platform`): `smba`/`smbi` is Business. */
+	platform?: string
 } = {}) => {
 	const sent: any[] = []
 	const encryptions: CapturedEncryption[] = []
@@ -201,7 +204,10 @@ const makeFakeSocket = ({
 		}
 	}
 	const ev = new EventEmitter()
-	const authState = { creds: { me: { id: `${ownPn.split('@')[0]}:1@s.whatsapp.net`, lid: `${ownLid}` } }, keys }
+	const authState = {
+		creds: { me: { id: `${ownPn.split('@')[0]}:1@s.whatsapp.net`, lid: `${ownLid}` }, platform },
+		keys
+	}
 	const sock = {
 		ev,
 		authState,
@@ -730,6 +736,31 @@ describe('messages-send stanza assembly', () => {
 			expect(stanza.content.some((node: any) => node.tag === 'tctoken')).toBe(false)
 		} finally {
 			await socket.end(new Error('public Meta AI contract test completed'))
+		}
+	})
+
+	it("sends the public Meta AI alias to the account type's Meta AI", async () => {
+		for (const [platform, expected] of [
+			['android', '867051314767696@bot'],
+			['smba', metaAiJid],
+			[undefined, metaAiJid]
+		] as const) {
+			const fake = makeFakeSocket({ platform })
+			activeFakeSocket = fake.sock
+			const socket = makeMessagesSocket(makeConfig(fake.sock.authState) as any)
+			try {
+				const result = await socket.sendMetaAi({ to: META_AI_PUBLIC_ALIAS, text: 'oi', type: 'prompt' })
+
+				const stanza = fake.sent.at(-1)
+				expect(stanza.attrs.to).toBe(expected)
+				expect(fake.encryptions.some(item => item.jid === expected)).toBe(true)
+				expect(result).toMatchObject({ chatJid: META_AI_PUBLIC_ALIAS, botJid: META_AI_PUBLIC_ALIAS })
+				// The request can still name the account type itself.
+				await socket.sendMetaAi({ to: META_AI_PUBLIC_ALIAS, text: 'oi', variant: 'business' })
+				expect(fake.sent.at(-1).attrs.to).toBe(metaAiJid)
+			} finally {
+				await socket.end(new Error('Meta AI account type test completed'))
+			}
 		}
 	})
 

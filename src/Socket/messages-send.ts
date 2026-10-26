@@ -83,6 +83,7 @@ import {
 	type MetaAiPromptMetadata,
 	type MetaAiSendRequest,
 	normalizeMetaAiSendRequest,
+	resolveAccountMetaAiVariant,
 	resolveMetaAiPrompt
 } from '../Utils/meta-ai-outbound'
 import {
@@ -4181,7 +4182,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		 * with `metaAi` options; this method validates and normalizes the result.
 		 */
 		sendMetaAi: async (request: MetaAiSendRequest) => {
-			const normalized = normalizeMetaAiSendRequest(request)
+			// The alias reaches the connected account type's Meta AI: Consumer "Meta AI",
+			// Business "Business assistant" (`META_AI_BOTS`).
+			const normalized = normalizeMetaAiSendRequest(request, resolveAccountMetaAiVariant(authState.creds))
 			let metaAiMetadata: WAMessage['metaAi'] | undefined
 			const message = await sendMessage(
 				normalized.to,

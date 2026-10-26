@@ -540,7 +540,15 @@ await sock.sendMetaAi({
 `type` accepts the native `request_welcome`, `prompt`, `search`, and other
 protocol prompt types. Advanced callers can also set `botJid`, `personaType`,
 `thread.type`, `thread.sourceChatJid`, `entryPoint`, and `threadEntryPoint`.
-Group prompts require `botJid` to identify the Meta AI bot.
+
+Each WhatsApp app has its own Meta AI, and `@bot_meta_ai` reaches the one of the
+connected account: a Consumer account talks to "Meta AI", a Business account to
+the "Business assistant". The motor detects the account type from the native
+Android app it registered as, or from the primary's platform at pairing, and
+falls back to Business. Pass `variant: 'consumer' | 'business'` to choose it
+yourself. A group prompt with no `botJid` invokes the same Meta AI; set `botJid`
+to invoke another bot. A Meta AI phone number is sent to the bot's `@bot` JID,
+as the app does.
 
 ### Non-Media Messages
 

@@ -5,7 +5,9 @@ import {
 	buildMetaAiSendResult,
 	META_AI_PUBLIC_ALIAS,
 	normalizeMetaAiSendRequest,
+	resolveAccountMetaAiVariant,
 	resolveMetaAiPrompt,
+	resolveMetaAiTransportDestination,
 	toPublicMetaAiDestination
 } from '../../Utils/meta-ai-outbound'
 
@@ -321,5 +323,70 @@ describe('public Meta AI send contract', () => {
 				}
 			)
 		).toThrow('metadata is incomplete')
+	})
+})
+
+describe('Meta AI per account type', () => {
+	const CONSUMER_BOT_JID = '867051314767696@bot'
+
+	it('sends the public alias to the Meta AI of the account type: Consumer "Meta AI", Business "Business assistant"', () => {
+		expect(resolveMetaAiTransportDestination(META_AI_PUBLIC_ALIAS, 'consumer')).toBe(CONSUMER_BOT_JID)
+		expect(resolveMetaAiTransportDestination(META_AI_PUBLIC_ALIAS, 'business')).toBe(BOT_JID)
+		// Without an account type the motor keeps its earlier destination, the Business assistant.
+		expect(resolveMetaAiTransportDestination(META_AI_PUBLIC_ALIAS)).toBe(BOT_JID)
+
+		expect(normalizeMetaAiSendRequest({ to: META_AI_PUBLIC_ALIAS, text: 'oi' }, 'consumer').to).toBe(CONSUMER_BOT_JID)
+		expect(normalizeMetaAiSendRequest({ to: META_AI_PUBLIC_ALIAS, text: 'oi' }, 'business').to).toBe(BOT_JID)
+		expect(normalizeMetaAiSendRequest({ to: META_AI_PUBLIC_ALIAS, text: 'oi' }).to).toBe(BOT_JID)
+	})
+
+	it('lets the request choose the account type over the detected one, without sending it as a protocol field', () => {
+		const normalized = normalizeMetaAiSendRequest(
+			{ to: META_AI_PUBLIC_ALIAS, text: 'oi', variant: 'consumer', type: 'prompt' },
+			'business'
+		)
+		expect(normalized.to).toBe(CONSUMER_BOT_JID)
+		expect(normalized.options).toEqual({ type: 'prompt' })
+		expect(() =>
+			normalizeMetaAiSendRequest({ to: META_AI_PUBLIC_ALIAS, text: 'oi', variant: 'other' as never })
+		).toThrow('variant')
+	})
+
+	it("addresses a Meta AI phone number by the bot's @bot JID, as the app does", () => {
+		expect(normalizeMetaAiSendRequest({ to: '13135550002@s.whatsapp.net', text: 'oi' }).to).toBe(CONSUMER_BOT_JID)
+		expect(normalizeMetaAiSendRequest({ to: '13135550202@s.whatsapp.net', text: 'oi' }).to).toBe(BOT_JID)
+	})
+
+	it("invokes the account type's Meta AI in a group when the request names no bot", () => {
+		const group = '120363012345678900@g.us'
+		expect(normalizeMetaAiSendRequest({ to: group, text: 'oi' }, 'consumer')).toEqual({
+			to: group,
+			text: 'oi',
+			options: { botJid: CONSUMER_BOT_JID }
+		})
+		expect(normalizeMetaAiSendRequest({ to: group, text: 'oi' }, 'business').options.botJid).toBe(BOT_JID)
+		// An explicit bot, such as the group bot, wins.
+		expect(
+			normalizeMetaAiSendRequest({ to: group, text: 'oi', botJid: '1273596044787272@bot' }, 'consumer').options.botJid
+		).toBe('1273596044787272@bot')
+	})
+
+	it('shows both Meta AI bots as the public alias in results', () => {
+		expect(toPublicMetaAiDestination(CONSUMER_BOT_JID)).toBe(META_AI_PUBLIC_ALIAS)
+		expect(toPublicMetaAiDestination('867051314767696:3@bot')).toBe(META_AI_PUBLIC_ALIAS)
+		expect(toPublicMetaAiDestination(BOT_JID)).toBe(META_AI_PUBLIC_ALIAS)
+		expect(toPublicMetaAiDestination('1273596044787272@bot')).toBe('1273596044787272@bot')
+	})
+
+	it('detects the account type: native Android app first, then the primary platform, else Business', () => {
+		expect(resolveAccountMetaAiVariant({ nativeAndroidIdentity: { appVariant: 'consumer' }, platform: 'smba' })).toBe(
+			'consumer'
+		)
+		expect(resolveAccountMetaAiVariant({ nativeAndroidIdentity: { appVariant: 'business' } })).toBe('business')
+		expect(resolveAccountMetaAiVariant({ platform: 'smba' })).toBe('business')
+		expect(resolveAccountMetaAiVariant({ platform: 'smbi' })).toBe('business')
+		expect(resolveAccountMetaAiVariant({ platform: 'android' })).toBe('consumer')
+		expect(resolveAccountMetaAiVariant({ platform: 'iphone' })).toBe('consumer')
+		expect(resolveAccountMetaAiVariant({})).toBe('business')
 	})
 })

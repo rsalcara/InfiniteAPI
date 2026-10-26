@@ -12,7 +12,7 @@ import { addColumnIfMissing } from './multi-db-sqlite/schema-migrations'
 import { StartChatTrustSignalsBackend } from './multi-db-sqlite/start-chat-trust-signals-backend'
 import type { SqliteDbLike } from './multi-db-sqlite/types'
 import { SqliteAppStateSyncKeyStore } from './app-state-sync-key-store'
-import { InboundDecryptDurabilityError, initAuthCreds } from './auth-utils'
+import { assertClearGeneration, InboundDecryptDurabilityError, initAuthCreds } from './auth-utils'
 import { BufferJSON } from './generics'
 import { SqliteHistorySyncStore } from './history-sync-store'
 import { assertInboundSignalMutations, type InboundDecryptJournalEntry } from './inbound-decrypt-journal'
@@ -649,6 +649,10 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 		// only acts on handles we opened ourselves.
 		const closeOwnsDb = ownsDb
 		const stateRef: { creds: AuthenticationCreds } = { creds }
+		// Changes when `clear()` begins. A transaction's commit write carries the value it began
+		// under and is refused, synchronously with its BEGIN, once a clear happened since: the
+		// clear is one synchronous transaction, so it cannot interleave with an attempt.
+		let keysClearGeneration = 0
 		return {
 			state: {
 				get creds() {
@@ -677,20 +681,23 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 					inboundDecryptPersistence: {
 						journal: inboundJournal,
 						assertCrashRecoverable: () => assertCrashRecoverableJournalMode(handle),
-						commit: async (data, entries) => {
+						commit: async (data, entries, options) => {
 							assertInboundSignalMutations(data)
 							// Success means a durable top-level COMMIT at synchronous=FULL in a journal
-							// mode with crash recovery, never a savepoint inside a caller's transaction.
-							// All are checked before every attempt, synchronously with its BEGIN, the
-							// transaction first (the level cannot change inside one): the first runs
-							// synchronously from here, before any write; a retry follows a backoff during
-							// which a caller could have opened one or changed the connection.
+							// mode with crash recovery, never a savepoint inside a caller's transaction,
+							// and never state staged before a clear. All are checked before every
+							// attempt, synchronously with its BEGIN, the transaction first (the level
+							// cannot change inside one): the first runs synchronously from here, before
+							// any write; a retry follows a backoff during which a caller could have
+							// opened one, changed the connection or cleared the keys.
 							await runSetWithBusyRetry(data, entries, () => {
 								assertTopLevelSqliteCommit(handle, 'sqlite')
+								assertClearGeneration(options, keysClearGeneration)
 								ensureAtomicCommitDurability(handle)
 							})
 						}
 					},
+					clearGeneration: () => keysClearGeneration,
 					get: async (type, ids) => {
 						const out: Record<string, SignalDataTypeMap[typeof type]> = {}
 						if (ids.length === 0) return out
@@ -707,10 +714,17 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 
 						return out
 					},
-					set: async data => {
-						await runSetWithBusyRetry(data)
+					set: async (data, options) => {
+						await runSetWithBusyRetry(
+							data,
+							[],
+							options?.clearGeneration === undefined
+								? undefined
+								: () => assertClearGeneration(options, keysClearGeneration)
+						)
 					},
 					clear: async () => {
+						keysClearGeneration++
 						clearAuthKeysAndHistory.immediate()
 					},
 					list: async function* <T extends keyof SignalDataTypeMap>(

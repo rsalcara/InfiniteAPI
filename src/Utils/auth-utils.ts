@@ -12,6 +12,7 @@ import type {
 	SignalDataTypeMap,
 	SignalKeyStore,
 	SignalKeyStoreWithRecordTransaction,
+	SignalKeyWriteOptions,
 	TransactionCapabilityOptions,
 	TransactionScope
 } from '../Types'
@@ -59,6 +60,12 @@ interface TransactionContext {
 	heldLocks: Map<string, number>
 	sealed: boolean
 	afterCommitCallbacks: Array<() => void | Promise<void>>
+	/** The store's clear generation when the transaction began (see {@link SignalKeyStore.clearGeneration}). */
+	clearGeneration: number | undefined
+	/** Records this transaction handed off when a nested scope released their lock (see `handOffRecord`). */
+	handedOff: Set<string>
+	/** Handed-off records a later commit already wrote: this transaction's commit leaves them out. */
+	superseded: Set<string>
 }
 
 /** Increment refcount for a lock key. Returns the new count. */
@@ -97,6 +104,16 @@ const LEGACY_NAMESPACE = '__legacy__'
 const lockKeyForRef = (namespace: string, id: string): string => `${namespace}\0${id}`
 const lockKeyForRecord = (r: RecordRef): string => lockKeyForRef(r.type, r.id)
 
+/** One type's bucket of a {@link SignalDataSet}, indexed by a runtime type name. */
+const typeBucket = (set: SignalDataSet, type: string) =>
+	(set as { [type: string]: { [id: string]: unknown } | undefined })[type]
+
+/** Whether `set` stages a value (or a deletion) for the record. */
+const hasStaged = (set: SignalDataSet, type: string, id: string) => {
+	const bucket = typeBucket(set, type)
+	return !!bucket && Object.prototype.hasOwnProperty.call(bucket, id)
+}
+
 /**
  * Thrown before anything is written when a SQLite auth adapter's connection
  * cannot make an atomic inbound journal commit crash-atomic and durable: its
@@ -133,6 +150,33 @@ export class InboundDecryptDurabilityError extends Error {
 		)
 		this.name = 'InboundDecryptDurabilityError'
 	}
+}
+
+/**
+ * Thrown, before anything is written, by the commit write of a transaction that began before
+ * `keys.clear()` of a store reporting {@link SignalKeyStore.clearGeneration} (both SQLite auth
+ * adapters): the Signal state and journal rows it staged belong to the cleared keys. Not retried,
+ * since the generation never returns. A receive refused this way leaves its stanza unconfirmed.
+ */
+export class AuthKeysClearedError extends Error {
+	readonly code = 'ERR_AUTH_KEYS_CLEARED'
+
+	constructor(
+		/** The store's clear generation when the transaction began. */
+		readonly expectedGeneration: number,
+		/** The store's clear generation when the write was attempted. */
+		readonly currentGeneration: number
+	) {
+		super('auth keys were cleared after this transaction began; its staged Signal state and journal were not written')
+		this.name = 'AuthKeysClearedError'
+	}
+}
+
+/** Refuses a commit write staged under an earlier clear generation (see {@link AuthKeysClearedError}). */
+export const assertClearGeneration = (options: SignalKeyWriteOptions | undefined, currentGeneration: number) => {
+	const expected = options?.clearGeneration
+	if (expected !== undefined && expected !== currentGeneration)
+		throw new AuthKeysClearedError(expected, currentGeneration)
 }
 
 /**
@@ -208,8 +252,28 @@ export function makeCacheableSignalKeyStore(
 	//     cache saturation never propagates as a fake store failure.
 	const cacheMutex = new Mutex()
 
-	function getUniqueId(type: string, id: string) {
-		return `${type}.${id}`
+	// When the store reports clear generations, entries are keyed by the generation they were read
+	// or committed under (generation 0 keeps the plain key), so nothing cached before a `clear()` of
+	// the store (also one that bypassed this wrapper) is served after it. Older entries are flushed,
+	// best-effort, once a change of generation is seen; correctness does not depend on that flush.
+	const clearGeneration = store.clearGeneration ? () => store.clearGeneration!() : undefined
+	let seenGeneration = clearGeneration?.()
+	const followClears = async (): Promise<number | undefined> => {
+		const generation = clearGeneration?.()
+		if (generation !== seenGeneration) {
+			seenGeneration = generation
+			try {
+				await cache.flushAll()
+			} catch (err) {
+				logger?.warn({ err }, 'signal key cache flush after a store clear failed; older entries stay unreachable')
+			}
+		}
+
+		return generation
+	}
+
+	function getUniqueId(type: string, id: string, generation = clearGeneration?.()) {
+		return generation ? `${generation}:${type}.${id}` : `${type}.${id}`
 	}
 
 	/**
@@ -234,11 +298,11 @@ export function makeCacheableSignalKeyStore(
 	}
 
 	let cacheDisabled = false
-	const publish = async (data: SignalDataSet) => {
+	const publish = async (data: SignalDataSet, generation: number | undefined) => {
 		for (const type in data) {
 			for (const id in data[type as keyof SignalDataTypeMap]) {
 				const value = data[type as keyof SignalDataTypeMap]![id]
-				const key = getUniqueId(type, id)
+				const key = getUniqueId(type, id, generation)
 				await cache.del(key)
 				if (value !== null && value !== undefined) await cache.set(key, value)
 			}
@@ -252,11 +316,12 @@ export function makeCacheableSignalKeyStore(
 					...(store.inboundDecryptPersistence.assertCrashRecoverable && {
 						assertCrashRecoverable: () => store.inboundDecryptPersistence!.assertCrashRecoverable!()
 					}),
-					commit: async (data, entries) => {
-						await store.inboundDecryptPersistence!.commit(data, entries)
+					commit: async (data, entries, options) => {
+						const generation = options?.clearGeneration ?? (await followClears())
+						await store.inboundDecryptPersistence!.commit(data, entries, options)
 						// Failure cannot cause a recommit or expose an old cached ratchet.
 						try {
-							await publish(data)
+							await publish(data, generation)
 						} catch (err) {
 							cacheDisabled = true
 							logger?.warn({ err }, 'journal commit cache publication failed; wrapper cache disabled')
@@ -282,15 +347,17 @@ export function makeCacheableSignalKeyStore(
 				}
 			: undefined,
 		prekeyUploads: store.prekeyUploads,
+		...(clearGeneration && { clearGeneration }),
 		async get(type, ids) {
 			if (cacheDisabled) return store.get(type, ids)
+			const generation = await followClears()
 			const data: { [_: string]: SignalDataTypeMap[typeof type] } = {}
 			const idsToFetch: string[] = []
 
 			for (const id of ids) {
 				const item = cacheDisabled
 					? undefined
-					: await cache.get<SignalDataTypeMap[typeof type] | null>(getUniqueId(type, id))
+					: await cache.get<SignalDataTypeMap[typeof type] | null>(getUniqueId(type, id, generation))
 				// Stage 5 null tombstone fix (adapted from upstream #2575):
 				// `null` is the SignalDataSet delete sentinel. A cached `null`
 				// must be treated as a miss — `get` returns "absent" by
@@ -315,14 +382,14 @@ export function makeCacheableSignalKeyStore(
 					if (item !== null && item !== undefined) {
 						data[id] = item
 						// eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
-						await safeCacheSet(getUniqueId(type, id), item as SignalDataTypeMap[keyof SignalDataTypeMap])
+						await safeCacheSet(getUniqueId(type, id, generation), item as SignalDataTypeMap[keyof SignalDataTypeMap])
 					}
 				}
 			}
 
 			return data
 		},
-		async set(data) {
+		async set(data, options) {
 			// H6 closure (adapted from upstream #2574):
 			// Durable write FIRST; cache update only after success. If `store.set`
 			// throws, the cache stays untouched and subsequent `get` reads return
@@ -335,7 +402,8 @@ export function makeCacheableSignalKeyStore(
 			// key are serialized by `addTransactionCapability`'s per-record
 			// `LockManager` whenever they originate inside a transaction (which
 			// libsignal's pre-key / session / sender-key writes always do).
-			await store.set(data)
+			const generation = options?.clearGeneration ?? (await followClears())
+			await store.set(data, options)
 
 			let keys = 0
 			for (const type in data) {
@@ -348,9 +416,9 @@ export function makeCacheableSignalKeyStore(
 					// store lookup, masking later writes from sibling adapters
 					// until TTL expiry.
 					if (value === null || value === undefined) {
-						await cache.del(getUniqueId(type, id))
+						await cache.del(getUniqueId(type, id, generation))
 					} else {
-						await safeCacheSet(getUniqueId(type, id), value)
+						await safeCacheSet(getUniqueId(type, id, generation), value)
 					}
 
 					keys += 1
@@ -428,6 +496,152 @@ export const addTransactionCapability = (
 	 */
 	const locks = makeLockManager()
 
+	/**
+	 * Records whose latest version is still uncommitted after their lock was released (F02).
+	 *
+	 * A nested record scope (each encrypt of a send, inside the send's outer transaction) releases
+	 * its record lock when it returns, but the outer transaction writes the record only at its
+	 * outermost commit. Until then the record's latest version exists only in that transaction's
+	 * staged mutations, and the store still holds an older one. The scope hands the record off when
+	 * it releases the lock: lock key -> the open transactions holding staged versions of it, oldest
+	 * first, each one read from the one before it under the record lock. Then:
+	 *
+	 * - another transaction that reads the record reads the newest handed-off version, not the
+	 *   stored one (`get`), so a receive builds on the send's advance instead of replacing it;
+	 * - a commit that writes the record supersedes every older version: their transactions' commits
+	 *   leave the record out instead of writing an older copy over newer state. A transaction that
+	 *   did not hand the record off (a receive, a session delete) wrote the newest version, so it
+	 *   supersedes them all; a newer handed-off version stays, for its own commit to write;
+	 * - a scope that newly locks a record drops its transaction's copy unless that copy is the
+	 *   newest version (`refreshLockedRecord`), so a read taken without the lock (the send's
+	 *   session check before its encrypt) is not encrypted from and written back.
+	 *
+	 * No lock is held longer than before. The map is empty while no such transaction is open.
+	 */
+	const handedOffRecords = new Map<string, TransactionContext[]>()
+
+	/** Removes `ctx` from a record's handed-off versions. */
+	const dropHandedOff = (key: string, ctx: TransactionContext) => {
+		const versions = handedOffRecords.get(key)
+		const index = versions ? versions.indexOf(ctx) : -1
+		if (index < 0) return
+		versions!.splice(index, 1)
+		if (!versions!.length) handedOffRecords.delete(key)
+	}
+
+	/**
+	 * The transaction holding the newest handed-off version of a record. Versions no longer staged,
+	 * or staged under an earlier clear generation, are dropped on the way.
+	 */
+	const newestHandedOff = (key: string, type: string, id: string): TransactionContext | undefined => {
+		const versions = handedOffRecords.get(key)
+		while (versions?.length) {
+			const owner = versions[versions.length - 1]!
+			if (hasStaged(owner.mutations, type, id) && owner.clearGeneration === state.clearGeneration?.()) return owner
+			versions.pop()
+			if (!versions.length) handedOffRecords.delete(key)
+		}
+
+		return undefined
+	}
+
+	/** Hands off a record a nested scope of `ctx` releases, when `ctx` has a staged write to it. */
+	const handOffRecord = (ctx: TransactionContext, record: RecordRef) => {
+		if (ctx.sealed || !hasStaged(ctx.mutations, record.type, record.id)) return
+		const key = lockKeyForRecord(record)
+		dropHandedOff(key, ctx)
+		const versions = handedOffRecords.get(key)
+		if (versions) versions.push(ctx)
+		else handedOffRecords.set(key, [ctx])
+		ctx.handedOff.add(key)
+		ctx.superseded.delete(key)
+	}
+
+	/**
+	 * Before a scope of `ctx` works under a record lock it just took: keeps `ctx`'s copy of the record
+	 * only when it is the newest version (the newest handed off, or written by `ctx` without the lock
+	 * while no version is handed off and none superseded it); otherwise drops it, so the scope reads
+	 * the record again and a staged copy that a newer version replaced is not committed.
+	 */
+	const refreshLockedRecord = (ctx: TransactionContext, record: RecordRef) => {
+		// A detached scope after the seal cannot write, and the commit may be reading the mutations.
+		if (ctx.sealed) return
+		const key = lockKeyForRecord(record)
+		const newest = newestHandedOff(key, record.type, record.id)
+		if (newest === ctx) return
+		const staged = hasStaged(ctx.mutations, record.type, record.id)
+		if (newest === undefined && staged && !ctx.superseded.has(key)) return
+		delete typeBucket(ctx.cache, record.type)?.[record.id]
+		if (staged) delete typeBucket(ctx.mutations, record.type)![record.id]
+		dropHandedOff(key, ctx)
+		ctx.superseded.delete(key)
+	}
+
+	/** Copies into `ctx`'s view the newest version of a record another open transaction handed off. */
+	const readHandedOff = (ctx: TransactionContext, type: keyof SignalDataTypeMap, id: string): boolean => {
+		const newest = newestHandedOff(lockKeyForRef(type, id), type, id)
+		if (!newest || newest === ctx) return false
+		typeBucket(ctx.cache, type)![id] = typeBucket(newest.mutations, type)![id]
+		return true
+	}
+
+	/**
+	 * After `ctx` wrote `written`: every handed-off version older than what it wrote is superseded
+	 * (all of them when `ctx` did not hand the record off), and its own is durable.
+	 */
+	const settleHandedOffRecords = (ctx: TransactionContext, written: SignalDataSet) => {
+		if (handedOffRecords.size === 0) return
+		for (const type in written) {
+			for (const id in written[type as keyof SignalDataTypeMap]) {
+				const key = lockKeyForRef(type, id)
+				const versions = handedOffRecords.get(key)
+				if (!versions) continue
+				const own = versions.indexOf(ctx)
+				for (const owner of versions.splice(0, own < 0 ? versions.length : own + 1)) {
+					if (owner !== ctx) owner.superseded.add(key)
+				}
+
+				if (!versions.length) handedOffRecords.delete(key)
+			}
+		}
+	}
+
+	/** At the end of an outermost transaction, committed or not: withdraws what it still hands off. */
+	const withdrawHandedOffRecords = (ctx: TransactionContext) => {
+		for (const key of ctx.handedOff) dropHandedOff(key, ctx)
+	}
+
+	/** The staged mutations to write: all of them, less the records a later commit superseded. */
+	const unsupersededMutations = (ctx: TransactionContext): SignalDataSet | undefined => {
+		if (ctx.superseded.size === 0) return ctx.mutations
+		const mutations: SignalDataSet = {}
+		let records = 0
+		for (const type in ctx.mutations) {
+			const bucket = typeBucket(ctx.mutations, type)!
+			for (const id in bucket) {
+				if (ctx.superseded.has(lockKeyForRef(type, id))) continue
+				const target = typeBucket(mutations, type) ?? ((mutations as { [type: string]: object })[type] = {})
+				;(target as { [id: string]: unknown })[id] = bucket[id]
+				records++
+			}
+		}
+
+		return records ? mutations : undefined
+	}
+
+	const newTransactionContext = (heldLocks: Map<string, number>): TransactionContext => ({
+		cache: {},
+		mutations: {},
+		journalEntries: [],
+		dbQueries: 0,
+		heldLocks,
+		sealed: false,
+		afterCommitCallbacks: [],
+		clearGeneration: state.clearGeneration?.(),
+		handedOff: new Set(),
+		superseded: new Set()
+	})
+
 	// Pre-key manager for specialized operations
 	const preKeyManager = new PreKeyManager(state, logger)
 
@@ -473,33 +687,43 @@ export const addTransactionCapability = (
 	 * `[{__type__, pre-key}, {__type__, sender-key}]` from two concurrent
 	 * commits cannot deadlock.
 	 *
-	 * An {@link InboundDecryptDurabilityError} is rethrown on the attempt that
-	 * raised it, without a warn or a wait: the connection refuses every attempt
-	 * the same way, and the transaction's record locks stay held until this
-	 * returns.
+	 * An {@link InboundDecryptDurabilityError} or {@link AuthKeysClearedError} is
+	 * rethrown on the attempt that raised it, without a warn or a wait: every
+	 * attempt is refused the same way, and the transaction's record locks stay
+	 * held until this returns.
+	 *
+	 * Records a later commit superseded (see `handedOffRecords`) are left out,
+	 * decided inside the per-type locks of each attempt, which every commit of
+	 * those types takes.
 	 */
-	async function commitWithRetry(mutations: SignalDataSet, entries: InboundDecryptJournalEntry[]): Promise<void> {
-		if (Object.keys(mutations).length === 0 && entries.length === 0) {
+	async function commitWithRetry(ctx: TransactionContext): Promise<void> {
+		const entries = ctx.journalEntries
+		if (Object.keys(ctx.mutations).length === 0 && entries.length === 0) {
 			logger.trace('no mutations in transaction')
 			return
 		}
 
-		const lockRefs = (Object.keys(mutations) as Array<keyof SignalDataTypeMap>).map(type => ({
+		const lockRefs = (Object.keys(ctx.mutations) as Array<keyof SignalDataTypeMap>).map(type => ({
 			namespace: '__type__',
 			id: type
 		}))
+		const options: SignalKeyWriteOptions | undefined =
+			ctx.clearGeneration === undefined ? undefined : { clearGeneration: ctx.clearGeneration }
 
 		logger.trace('committing transaction')
 
 		for (let attempt = 0; attempt < maxCommitRetries; attempt++) {
 			try {
-				await locks.withLocks(lockRefs, () =>
-					entries.length ? state.inboundDecryptPersistence!.commit(mutations, entries) : state.set(mutations)
-				)
-				logger.trace({ mutationCount: Object.keys(mutations).length }, 'committed transaction')
+				await locks.withLocks(lockRefs, async () => {
+					const mutations = unsupersededMutations(ctx)
+					if (entries.length) await state.inboundDecryptPersistence!.commit(mutations ?? {}, entries, options)
+					else if (mutations) await state.set(mutations, options)
+					if (mutations) settleHandedOffRecords(ctx, mutations)
+				})
+				logger.trace({ mutationCount: Object.keys(ctx.mutations).length }, 'committed transaction')
 				return
 			} catch (error) {
-				if (error instanceof InboundDecryptDurabilityError) throw error
+				if (error instanceof InboundDecryptDurabilityError || error instanceof AuthKeysClearedError) throw error
 				const retriesLeft = maxCommitRetries - attempt - 1
 				logger.warn(`failed to commit mutations, retries left=${retriesLeft}`)
 
@@ -542,16 +766,20 @@ export const addTransactionCapability = (
 			const missing = ids.filter(id => !(id in cached))
 
 			if (missing.length > 0) {
-				ctx.dbQueries++
-				logger.trace({ type, count: missing.length }, 'fetching missing keys in transaction')
-
-				// Per-type read serialization, same semantic as before but routed
-				// through the canonical LockManager instead of a private mutex map.
-				const fetched = await locks.withLock({ namespace: '__type__', id: type }, () => state.get(type, missing))
-
-				// Update cache
 				ctx.cache[type] = ctx.cache[type] || {}
-				Object.assign(ctx.cache[type]!, fetched)
+				// A version another open transaction handed off is newer than the stored one.
+				const fromStore = handedOffRecords.size ? missing.filter(id => !readHandedOff(ctx, type, id)) : missing
+				if (fromStore.length > 0) {
+					ctx.dbQueries++
+					logger.trace({ type, count: fromStore.length }, 'fetching missing keys in transaction')
+
+					// Per-type read serialization, same semantic as before but routed
+					// through the canonical LockManager instead of a private mutex map.
+					const fetched = await locks.withLock({ namespace: '__type__', id: type }, () => state.get(type, fromStore))
+
+					// Update cache
+					Object.assign(ctx.cache[type]!, fetched)
+				}
 			}
 
 			// Return requested ids from cache
@@ -651,6 +879,10 @@ export const addTransactionCapability = (
 					// Normal key types
 					Object.assign(ctx.cache[key]!, data[key])
 					Object.assign(ctx.mutations[key]!, data[key])
+					// A write after a supersede is a new version this transaction commits.
+					if (ctx.superseded.size) {
+						for (const id in data[key]) ctx.superseded.delete(lockKeyForRef(key, id))
+					}
 				}
 			}
 		},
@@ -748,15 +980,7 @@ export const addTransactionCapability = (
 					}
 				}
 
-				const ctx: TransactionContext = {
-					cache: {},
-					mutations: {},
-					journalEntries: [],
-					dbQueries: 0,
-					heldLocks: new Map([[lockKey, 1]]),
-					sealed: false,
-					afterCommitCallbacks: []
-				}
+				const ctx = newTransactionContext(new Map([[lockKey, 1]]))
 
 				logger.trace('entering transaction')
 				let committed = false
@@ -764,7 +988,7 @@ export const addTransactionCapability = (
 				try {
 					const result = await txStorage.run(ctx, work)
 					ctx.sealed = true
-					await commitWithRetry(ctx.mutations, ctx.journalEntries)
+					await commitWithRetry(ctx)
 					committed = true
 					for (const afterCommit of ctx.afterCommitCallbacks) await afterCommit()
 					logger.trace({ dbQueries: ctx.dbQueries }, 'transaction completed')
@@ -783,6 +1007,7 @@ export const addTransactionCapability = (
 
 					throw err
 				} finally {
+					withdrawHandedOffRecords(ctx)
 					activeTransactions--
 					disableTxStorageIfDrained()
 				}
@@ -857,26 +1082,23 @@ export const addTransactionCapability = (
 
 				if (existing) {
 					// Nested transactWith — share outer's ctx, refcount-up the
-					// newly held locks so deeper nesting sees them as held.
+					// newly held locks so deeper nesting sees them as held. The
+					// locks are released when this scope returns, before the
+					// outermost commit, so the records it wrote are handed off
+					// (see `handedOffRecords`).
 					for (const k of newLockKeys) heldLocksAcquire(existing.heldLocks, k)
+					for (const record of needsAcquire) refreshLockedRecord(existing, record)
 					try {
 						return await work()
 					} finally {
+						for (const record of needsAcquire) handOffRecord(existing, record)
 						for (const k of newLockKeys) heldLocksRelease(existing.heldLocks, k)
 						activeTransactions--
 						disableTxStorageIfDrained()
 					}
 				}
 
-				const ctx: TransactionContext = {
-					cache: {},
-					mutations: {},
-					journalEntries: [],
-					dbQueries: 0,
-					heldLocks: new Map(newLockKeys.map(k => [k, 1] as [string, number])),
-					sealed: false,
-					afterCommitCallbacks: []
-				}
+				const ctx = newTransactionContext(new Map(newLockKeys.map(k => [k, 1] as [string, number])))
 
 				logger.trace({ records: scope.records.length }, 'entering transactWith')
 				let committed = false
@@ -884,7 +1106,7 @@ export const addTransactionCapability = (
 				try {
 					const result = await txStorage.run(ctx, work)
 					ctx.sealed = true
-					await commitWithRetry(ctx.mutations, ctx.journalEntries)
+					await commitWithRetry(ctx)
 					committed = true
 					for (const afterCommit of ctx.afterCommitCallbacks) await afterCommit()
 					logger.trace({ dbQueries: ctx.dbQueries }, 'transactWith completed')
@@ -903,6 +1125,7 @@ export const addTransactionCapability = (
 					)
 					throw err
 				} finally {
+					withdrawHandedOffRecords(ctx)
 					activeTransactions--
 					disableTxStorageIfDrained()
 				}

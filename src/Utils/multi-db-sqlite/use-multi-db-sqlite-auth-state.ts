@@ -1,7 +1,13 @@
 import { proto } from '../../../WAProto/index.js'
-import type { AuthenticationCreds, AuthenticationState, SignalDataSet, SignalDataTypeMap } from '../../Types'
+import type {
+	AuthenticationCreds,
+	AuthenticationState,
+	SignalDataSet,
+	SignalDataTypeMap,
+	SignalKeyWriteOptions
+} from '../../Types'
 import { SqliteAppStateSyncKeyStore } from '../app-state-sync-key-store'
-import { initAuthCreds } from '../auth-utils'
+import { assertClearGeneration, initAuthCreds } from '../auth-utils'
 import { generateSignalPubKey } from '../crypto'
 import { BufferJSON } from '../generics'
 import { SqliteHistorySyncStore } from '../history-sync-store'
@@ -153,6 +159,9 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 	// Global barrier shared by auth-key clear/recovery and every public key
 	// operation. The marker now covers all key stores, not only tctoken.
 	const authKeysClearMutex = makeMutex()
+	// Changes when a clear (or the recovery of an interrupted one) begins, under the
+	// barrier. It fences enumerations and the commit writes of transactions, which
+	// check it under the same barrier before writing (`keys.clearGeneration`).
 	let authKeysClearGeneration = 0
 
 	// Observability for the typed→signal_kv fallback. `total` counts reads the
@@ -709,9 +718,10 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 		}
 	}
 
-	const runSetWithBusyRetry = (data: SignalDataSet): Promise<void> =>
+	const runSetWithBusyRetry = (data: SignalDataSet, options?: SignalKeyWriteOptions): Promise<void> =>
 		authKeysClearMutex.mutex(async () => {
 			await recoverPendingAuthKeysClearUnlocked('before-access')
+			assertClearGeneration(options, authKeysClearGeneration)
 			await runSetWithBusyRetryUnlocked(data)
 		})
 	const assertAuthKeyEnumerationGeneration = (expected: number): void => {
@@ -773,7 +783,7 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 			inboundDecryptPersistence: {
 				journal: inboundJournal,
 				assertCrashRecoverable: () => assertCrashRecoverableJournalMode(journalDb),
-				commit: async (data, entries) => {
+				commit: async (data, entries, options) => {
 					assertInboundSignalMutations(data)
 					// Success means a durable top-level COMMIT on axolotl.db at synchronous=FULL in
 					// a journal mode with crash recovery, never a savepoint inside a caller's
@@ -782,7 +792,8 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 					// attempt, synchronously with its BEGIN, since each await lets a caller open
 					// one; the journal mode is checked and the level raised after that check (the
 					// level cannot change inside a transaction) on every attempt, since a caller
-					// could also change them during a busy backoff.
+					// could also change them during a busy backoff. A transaction that began before
+					// a clear is refused under the clear barrier, after any clear recovery.
 					const assertTopLevel = () => assertTopLevelSqliteCommit(journalDb, 'multidb-sqlite')
 					assertTopLevel()
 					await authKeysClearMutex.mutex(async () => {
@@ -790,6 +801,7 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 						await recoverPendingAuthKeysClearUnlocked('before-access')
 						await runWithBusyRetry('atomic inbound journal', () => {
 							assertTopLevel()
+							assertClearGeneration(options, authKeysClearGeneration)
 							ensureAtomicCommitDurability(journalDb)
 							applySetTx.immediate(data, entries)
 						})
@@ -1111,9 +1123,10 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 
 					return out
 				}),
-			set: async data => {
-				await runSetWithBusyRetry(data)
+			set: async (data, options) => {
+				await runSetWithBusyRetry(data, options)
 			},
+			clearGeneration: () => authKeysClearGeneration,
 			clear: async () => {
 				await authKeysClearMutex.mutex(async () => {
 					await recoverPendingAuthKeysClearUnlocked('before-access')

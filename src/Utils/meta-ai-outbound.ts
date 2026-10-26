@@ -4,6 +4,10 @@ import { proto } from '../../WAProto/index.js'
 import type { MetaAiPromptRequest } from '../Types/Message.js'
 import { isJidBot, isJidGroup, isJidMetaAI, jidDecode, jidNormalizedUser } from '../WABinary/jid-utils'
 import { hkdf } from './crypto'
+import { isWABusinessPlatform } from './generics'
+import { convertBotPhoneJidToBotJid, META_AI_BOTS, type MetaAiVariant } from './meta-ai-addressing'
+
+export type { MetaAiVariant } from './meta-ai-addressing'
 
 /**
  * Prompt interaction observed in Android 2.26.37.6
@@ -88,6 +92,11 @@ export interface MetaAiPromptMetadata {
 export interface MetaAiSendRequest extends MetaAiPromptRequest {
 	/** Destination chat. A direct FBID `@bot` JID is the normal case. */
 	to: string
+	/**
+	 * The account type whose Meta AI the public alias, and a group prompt with no `botJid`, reach.
+	 * Defaults to the type of the connected account (`resolveAccountMetaAiVariant`).
+	 */
+	variant?: MetaAiVariant
 	/** Plain text shown in the generated WhatsApp conversation message. */
 	text: string
 	/** Shortcut for `thread.id`; cannot be combined with `thread.id`. */
@@ -142,25 +151,46 @@ const BOT_INFO = 'Bot Message'
  * motor and must not become part of the product API contract.
  */
 export const META_AI_PUBLIC_ALIAS = '@bot_meta_ai'
-export const META_AI_INTERNAL_BOT_JID = '718584497008509@bot'
-const META_AI_INTERNAL_BOT_USER = META_AI_INTERNAL_BOT_JID.split('@')[0]
+/**
+ * The Business assistant: the alias's destination before the motor knew the account type, and
+ * still the default when it does not (see `resolveAccountMetaAiVariant`).
+ */
+export const META_AI_INTERNAL_BOT_JID = META_AI_BOTS.business.botJid
+const META_AI_BOT_USERS = new Set(Object.values(META_AI_BOTS).map(({ botJid }) => jidDecode(botJid)!.user))
 
 const normalizeDestination = (value: string) => value.trim().toLowerCase()
 
 export const isPublicMetaAiDestination = (value: string | undefined): boolean =>
 	normalizeDestination(value || '') === META_AI_PUBLIC_ALIAS
 
-export const resolveMetaAiTransportDestination = (value: string): string =>
-	isPublicMetaAiDestination(value) ? META_AI_INTERNAL_BOT_JID : value.trim()
+/**
+ * The account type of the connected account: the native Android app it registered as, else the
+ * primary's platform from pairing (`smba`/`smbi` is Business), else Business, the destination the
+ * motor used before it knew the account type. Each type opens its own Meta AI (`META_AI_BOTS`).
+ */
+export const resolveAccountMetaAiVariant = (creds: {
+	platform?: string
+	nativeAndroidIdentity?: { appVariant?: string }
+}): MetaAiVariant => {
+	const nativeVariant = creds.nativeAndroidIdentity?.appVariant
+	if (nativeVariant === 'consumer' || nativeVariant === 'business') return nativeVariant
+	if (!creds.platform) return 'business'
+	return isWABusinessPlatform(creds.platform) ? 'business' : 'consumer'
+}
 
+export const resolveMetaAiTransportDestination = (value: string, variant: MetaAiVariant = 'business'): string =>
+	isPublicMetaAiDestination(value) ? META_AI_BOTS[variant].botJid : value.trim()
+
+/** Either Meta AI bot (Consumer or Business), as the public alias; any other JID unchanged. */
 export const toPublicMetaAiDestination = (value: string | undefined): string | undefined => {
 	const decoded = jidDecode(value || '')
-	return decoded?.server === 'bot' && decoded.user === META_AI_INTERNAL_BOT_USER ? META_AI_PUBLIC_ALIAS : value
+	return decoded?.server === 'bot' && META_AI_BOT_USERS.has(decoded.user) ? META_AI_PUBLIC_ALIAS : value
 }
 
 export const resolveMetaAiPrompt = (
 	to: string,
-	options: MetaAiPromptOptions | undefined
+	options: MetaAiPromptOptions | undefined,
+	variant: MetaAiVariant = 'business'
 ): (MetaAiPromptOptions & { resolvedBotJid: string }) | undefined => {
 	const directBot = isPublicMetaAiDestination(to) || isJidMetaAI(to)
 	const legacyBot = isJidBot(to) || isJidBot(jidNormalizedUser(to))
@@ -168,7 +198,7 @@ export const resolveMetaAiPrompt = (
 	if (directBot) {
 		return {
 			...(options || {}),
-			resolvedBotJid: isPublicMetaAiDestination(to) ? META_AI_INTERNAL_BOT_JID : to
+			resolvedBotJid: resolveMetaAiTransportDestination(to, variant)
 		}
 	}
 
@@ -262,10 +292,21 @@ export const buildMetaAiPromptContext = (
 	}
 }
 
-export const normalizeMetaAiSendRequest = (request: MetaAiSendRequest): NormalizedMetaAiSendRequest => {
+/**
+ * `accountVariant` is the connected account's type (`resolveAccountMetaAiVariant`); the request's
+ * `variant` wins over it.
+ */
+export const normalizeMetaAiSendRequest = (
+	request: MetaAiSendRequest,
+	accountVariant: MetaAiVariant = 'business'
+): NormalizedMetaAiSendRequest => {
 	const requestedTo = typeof request.to === 'string' ? request.to.trim() : ''
 	const text = typeof request.text === 'string' ? request.text : ''
 	if (!requestedTo || !text.trim()) throw new Error('Meta AI send requires to and text')
+	const variant = request.variant ?? accountVariant
+	if (variant !== 'consumer' && variant !== 'business') {
+		throw new Error('Meta AI variant must be consumer or business')
+	}
 
 	const threadId = typeof request.threadId === 'string' ? request.threadId.trim() : ''
 	const nestedThreadId = typeof request.thread?.id === 'string' ? request.thread.id.trim() : ''
@@ -279,6 +320,7 @@ export const normalizeMetaAiSendRequest = (request: MetaAiSendRequest): Normaliz
 	delete source.text
 	delete source.threadId
 	delete source.thread
+	delete (source as Partial<MetaAiSendRequest>).variant
 	// The thread object is always rebuilt below from `resolvedThreadId`,
 	// never copied raw from the request. A `thread.id` that trims to empty
 	// must produce the same result as a `threadId` that trims to empty.
@@ -294,13 +336,19 @@ export const normalizeMetaAiSendRequest = (request: MetaAiSendRequest): Normaliz
 	}
 	if (resolvedThreadId && !normalizedOptions.type) normalizedOptions.type = 'text_input'
 
+	// The alias reaches the account type's Meta AI, and a bot phone number its @bot JID, as the app
+	// addresses bots (`convertBotPhoneJidToBotJid`). A group prompt with no bot invokes the account
+	// type's Meta AI.
+	const to = convertBotPhoneJidToBotJid(resolveMetaAiTransportDestination(requestedTo, variant))
+	if (isJidGroup(to) && !normalizedOptions.botJid) normalizedOptions.botJid = META_AI_BOTS[variant].botJid
+
 	// Resolve here so a public client gets a deterministic validation error
 	// instead of accidentally sending an ordinary conversation message.
-	if (!resolveMetaAiPrompt(requestedTo, normalizedOptions)) {
+	if (!resolveMetaAiPrompt(to, normalizedOptions, variant)) {
 		throw new Error('Meta AI send requires a direct @bot destination or a group with metaAi.botJid')
 	}
 
-	return { to: resolveMetaAiTransportDestination(requestedTo), text, options: normalizedOptions }
+	return { to, text, options: normalizedOptions }
 }
 
 export const assertMetaAiPromptMetadata = (metadata: MetaAiPromptMetadata): void => {

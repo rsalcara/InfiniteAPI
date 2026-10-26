@@ -13,7 +13,7 @@ import type { BaileysEventEmitter } from '../Types/Events'
 import type { SignalRepositoryWithLIDStore } from '../Types/Signal'
 import { generateSignalPubKey } from '../Utils'
 import type { ILogger } from '../Utils/logger'
-import { resolveMetaAiBotSignalAddressId } from '../Utils/meta-ai-addressing'
+import { isKnownBotFbid } from '../Utils/meta-ai-addressing'
 import { createLIDMappingStoreWithSqlite } from '../Utils/multi-db-sqlite/factories'
 import { metrics } from '../Utils/prometheus-metrics.js'
 import { withLibsignalDiagnosticCapture } from '../Utils/suppress-libsignal-logs'
@@ -23,6 +23,7 @@ import { SenderKeyName } from './Group/sender-key-name'
 import { SenderKeyRecord } from './Group/sender-key-record'
 import { GroupCipher, GroupSessionBuilder, SenderKeyDistributionMessage } from './Group'
 import { LIDMappingStore } from './lid-mapping'
+import { reconcileMigratedSession } from './session-reconcile'
 
 /**
  * Stage 3 (upstream #2573): module-scope PN→LID resolver for signal-protocol
@@ -42,13 +43,16 @@ import { LIDMappingStore } from './lid-mapping'
  * deviceId. Both code paths fall through to the standard lookup for well-formed
  * input — the divergence only matters for malformed input, where this helper
  * degrades gracefully rather than failing the surrounding `transactWith`.
+ *
+ * A bot is addressed by its FBID `@bot` JID, as the app keys its session (recipient type 3, Business
+ * `X/AbstractC28492ChL.java:70-75`): it has no PN/LID pair, so its address is returned as it is.
+ * Its address has a phone's shape (`fbid.device`), so the FBID is told apart by `isBotSignalUser`.
  */
 async function resolveSignalAddressId(
 	id: string,
 	lidMapping: LIDMappingStore,
 	{ localOnly = false }: { localOnly?: boolean } = {}
 ): Promise<string> {
-	id = resolveMetaAiBotSignalAddressId(id)
 	if (!id.includes('.')) return id
 
 	const [deviceId, device] = id.split('.')
@@ -58,6 +62,7 @@ async function resolveSignalAddressId(
 	const domainType = parseInt(domainType_ || '0')
 
 	if (domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID) return id
+	if (domainType === WAJIDDomains.WHATSAPP && isBotSignalUser(user!)) return id
 
 	const pnJid = `${user!}${device !== '0' ? `:${device}` : ''}@${domainType === WAJIDDomains.HOSTED ? 'hosted' : 's.whatsapp.net'}`
 	// `localOnly` (decrypt/receive path, audit R8): never fire a USync on a
@@ -72,12 +77,24 @@ async function resolveSignalAddressId(
 	return id
 }
 
-/**
- * Regression lock for the exact call site used by Signal storage. The helper
- * must run before PN→LID resolution; otherwise Meta AI sessions are written
- * under the FBID identity while key fetches use the phone identity.
- */
+/** The resolver Signal storage uses, for tests of its bot and PN/LID cases. */
 export const resolveSignalAddressIdForTests = resolveSignalAddressId
+
+/**
+ * FBIDs of bots this process addressed by their `@bot` JID (`jidToSignalProtocolAddress`), besides
+ * the ones the app knows (`isKnownBotFbid`). Bots are few, so the set stays small.
+ */
+const addressedBotFbids = new Set<string>()
+
+/** Whether the user of a phone-shaped Signal address is a bot FBID. */
+const isBotSignalUser = (user: string) => isKnownBotFbid(user) || addressedBotFbids.has(user)
+
+/**
+ * How many times an encrypt follows its session address moving (a PN/LID pair stored while it
+ * waited for the lock) before it gives up. A move needs a new mapping, so a second attempt
+ * normally succeeds.
+ */
+const ENCRYPT_ADDRESS_ATTEMPTS = 3
 
 // NOTE: Console.log suppression has been moved to src/index.ts
 // to ensure it runs BEFORE libsignal is loaded
@@ -716,16 +733,41 @@ export function makeLibSignalRepository(
 			}
 
 			// InfiniteAPI hybrid (Stage 2 #2572 + nosso PN/LID race fix):
-			// same canonical-address pattern as decryptMessage — PN→LID resolution
-			// runs BEFORE we lock, so parallel encrypts to the same logical
-			// contact via PN vs LID variants serialize under one session record.
-			const canonicalJid = await resolveCanonicalJid(jid)
-			const canonicalAddr = jidToSignalProtocolAddress(canonicalJid).toString()
-			return parsedKeys.transactWith({ records: [{ type: 'session', id: canonicalAddr }] }, async () => {
-				const { type: sigType, body } = await cipher.encrypt(data)
-				const type = sigType === 3 ? 'pkmsg' : 'msg'
-				return { type, ciphertext: Buffer.from(body, 'binary') }
-			})
+			// same pattern as decryptMessage — the address resolution runs BEFORE we
+			// lock, so parallel encrypts to the same logical contact via PN vs LID
+			// variants serialize under one session record. It is the storage's own
+			// resolution (`resolveSignalAddressId`: PN→LID, a bot `@bot` address as
+			// it is), since the pinned storage below skips it (re-audit F55-R3-01).
+			const rawAddr = addr.toString()
+			let wireAddr = await resolveSignalAddressId(rawAddr, lidMapping)
+			for (let attempt = 1; ; attempt++) {
+				const locked = wireAddr
+				const outcome = await parsedKeys.transactWith({ records: [{ type: 'session', id: locked }] }, async () => {
+					// A pair stored while this encrypt waited for the lock moved the
+					// contact's session to the LID row, and the migration may already have
+					// copied it there: encrypting on the row resolved before would advance a
+					// copy nothing uses any more and leave the LID one to send the same
+					// message key again (re-audit F55-R3-02). Local lookup only: the
+					// resolution above already ran any USync.
+					const current = await resolveSignalAddressId(rawAddr, lidMapping, { localOnly: true })
+					if (current !== locked) return { moved: current }
+					// Load and store on the row the lock covers (re-audit F55-R2-02), as
+					// decryptMessage pins its storage: the plain storage resolves on every
+					// call, so a pair stored between the encrypt's load and its store moved
+					// the write to the LID row, which this lock does not cover and the
+					// handoff does not track.
+					const pinnedCipher = new libsignal.SessionCipher(pinResolutionForStorage(rawAddr, locked), addr)
+					const { type: sigType, body } = await pinnedCipher.encrypt(data)
+					const type: 'pkmsg' | 'msg' = sigType === 3 ? 'pkmsg' : 'msg'
+					return { encrypted: { type, ciphertext: Buffer.from(body, 'binary') } }
+				})
+				if (outcome.encrypted) return outcome.encrypted
+				if (attempt >= ENCRYPT_ADDRESS_ATTEMPTS) {
+					throw new Error(`encryptMessage: the session address of ${jid} kept moving while waiting for its lock`)
+				}
+
+				wireAddr = outcome.moved!
+			}
 		},
 
 		async encryptGroupMessage({ group, meId, data }) {
@@ -874,14 +916,25 @@ export function makeLibSignalRepository(
 		waitForClose: () => lidMapping.waitForDestroy(),
 
 		/**
-		 * Known limitation (PR #457 round-3 CodeRabbit Major heavy lift):
+		 * Migrates each device's open PN session to its LID address, keeping the
+		 * PN one. The prefetch (`existingSessions`, before the `transactWith`
+		 * lock) only discovers the devices with a PN session and builds the lock
+		 * scope (device-list + every PN/LID session pair). The PN and LID records
+		 * are read again under those locks, through the transaction (re-audit
+		 * F55-01), so a version an open send or receive handed off is the one
+		 * used, and the LID row takes `reconcileMigratedSession` of the two
+		 * (re-audit F55-R2-01): the PN record when the LID holds no open session,
+		 * else what either copy consumed or sent, so neither a LID session that
+		 * predates the pair nor one that went on after an earlier migration loses
+		 * anything to the other.
 		 *
-		 * `existingSessions`, `deviceJids`, and `migrationRecords` are derived
-		 * BEFORE the `transactWith` lock is acquired. In a strict reading,
-		 * a PN session created/deleted/updated between the prefetch and the
-		 * lock acquisition could be missed by this migration. Fully closing
-		 * this requires lock-then-read-then-decide — a refactor not done
-		 * here due to the migration's per-device complexity.
+		 * Remaining limit (PR #457 round-3): the device set is the prefetch's. A
+		 * PN session created between the prefetch and the locks is not migrated
+		 * this round; the next migration call for the user (after
+		 * `migrationInFlight` settles) re-prefetches and catches it, unless an
+		 * empty prefetch already cached the device as migrated
+		 * (`migratedSessionCache`), in which case the LID address establishes its
+		 * own session when first used.
 		 *
 		 * Mitigations preserved by InfiniteAPI:
 		 * - `migrationInFlight` Map dedups concurrent callers for the SAME
@@ -890,16 +943,6 @@ export function makeLibSignalRepository(
 		 * - `migratedSessionCache` (3-day TTL) makes subsequent calls cheap
 		 *   and the cache is populated INSIDE the transaction (caching only
 		 *   committed state).
-		 * - The lock scope DOES cover every device we discovered, so
-		 *   in-transaction reads of `existingSessions` are correct for the
-		 *   devices that WERE in the snapshot.
-		 *
-		 * Worst-case impact: a PN session created in the gap between
-		 * prefetch and lock would be missed THIS round; next migration call
-		 * for the same user (after `migrationInFlight` settles) re-prefetches
-		 * and catches it.
-		 *
-		 * Deferred to a focused refactor PR with concurrent-migration tests.
 		 */
 		async migrateSession(
 			fromJid: string,
@@ -1096,32 +1139,52 @@ export function makeLibSignalRepository(
 						const totalOps = migrationOps.length
 						let migratedCount = 0
 
-						// Reuse existingSessions fetched above — for PN users on s.whatsapp.net the
-						// signal-address format (user.device) is identical to deviceSessionKeys, so
-						// existingSessions already contains every session needed here.
-						// Avoids a redundant storage round-trip inside the transaction.
-						const pnSessions = existingSessions
+						// Lock, then read, then decide (re-audit F55-01). The sessions are read
+						// here, under the migration's locks and through its transaction, so a
+						// version an open send or receive handed off (auth-utils
+						// `handedOffRecords`) is the one copied: `existingSessions`, read before
+						// the locks, only chose the devices and the lock scope. Copying that
+						// earlier read let a send open across the migration leave the LID copy
+						// one ratchet step behind, so the next message to the LID reused a
+						// message key the peer had consumed, and a receive open across it left a
+						// consumed inbound ciphertext acceptable again.
+						const sessions = await parsedKeys.get('session', [
+							...new Set(migrationOps.flatMap(op => [op.fromAddr.toString(), op.toAddr.toString()]))
+						])
 
-						// Prepare bulk session updates (PN → LID migration + deletion)
+						// Prepare bulk session updates (PN → LID)
 						const sessionUpdates: { [key: string]: Uint8Array | null } = {}
 
 						for (const op of migrationOps) {
-							const pnAddrStr = op.fromAddr.toString()
 							const lidAddrStr = op.toAddr.toString()
-
-							const pnSession = pnSessions[pnAddrStr]
-							if (pnSession) {
-								// Session exists (guaranteed from device discovery)
-								const fromSession = libsignal.SessionRecord.deserialize(pnSession)
-								if (fromSession.haveOpenSession()) {
-									// Queue for bulk update: copy to LID, retain PN session.
-									// WABA retains both PN and LID sessions during migration to avoid
-									// No Session errors if messages arrive via PN before migration completes.
-									sessionUpdates[lidAddrStr] = fromSession.serialize()
-
-									migratedCount++
-								}
+							// Once the pair is known every encrypt and decrypt of the contact uses
+							// the LID row (resolveSignalAddressId) and the PN one stays where it
+							// was. Neither copy wins by itself (re-audit F55-R2-01): a LID row that
+							// predates the pair may lack what the PN copy consumed, and a PN row
+							// left behind by an earlier migration lacks what the LID went on to do,
+							// so the LID row takes the reconciliation of both
+							// (reconcileMigratedSession): a copy of the PN record when the LID holds
+							// no session, else everything either copy consumed or sent, with a
+							// session the two copies forked kept closed in both branches (re-audit
+							// F55-R3-03).
+							// WABA retains both PN and LID sessions during migration to avoid
+							// No Session errors if messages arrive via PN before migration completes.
+							const decision = reconcileMigratedSession(sessions[op.fromAddr.toString()], sessions[lidAddrStr])
+							if (decision.outcome !== 'copied' && decision.outcome !== 'merged') continue
+							if (decision.outcome === 'merged' && decision.forked) {
+								logger.warn(
+									{ fromJid: op.fromJid, toJid: op.toJid },
+									'migrateSession: the PN and LID copies of a session sent on separate ratchet steps; both kept closed, the next send starts a new session'
+								)
+							} else if (decision.outcome === 'merged') {
+								logger.info(
+									{ fromJid: op.fromJid, toJid: op.toJid },
+									'migrateSession: reconciled the PN and LID copies of a session'
+								)
 							}
+
+							sessionUpdates[lidAddrStr] = decision.record
+							migratedCount++
 						}
 
 						// Single bulk session update for all migrations
@@ -1172,6 +1235,7 @@ const jidToSignalProtocolAddress = (jid: string): libsignal.ProtocolAddress => {
 
 	const signalUser = domainType !== WAJIDDomains.WHATSAPP ? `${user}_${domainType}` : user
 	const finalDevice = device || 0
+	if (server === 'bot') addressedBotFbids.add(user)
 
 	if (device === 99 && decoded.server !== 'hosted' && decoded.server !== 'hosted.lid') {
 		throw new Error('Unexpected non-hosted device JID with device 99. This ID seems invalid. ID:' + jid)
