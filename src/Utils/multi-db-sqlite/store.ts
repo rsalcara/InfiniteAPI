@@ -21,7 +21,7 @@
 import type { ILogger } from '../logger'
 import type { SqliteDriver } from '../sqlite-driver'
 import { loadSqliteDriver } from '../sqlite-driver'
-import { DELETE_TOMBSTONE_ALIAS_TRIGGERS } from './schemas/msgstore'
+import { DELETE_TOMBSTONE_ALIAS_TRIGGERS, UNMATCHED_REVOKE_TABLE } from './schemas/msgstore'
 import { STATUS_LAST_TIMESTAMP_TRIGGER_NAME, STATUS_LAST_TIMESTAMP_TRIGGER_SQL } from './schemas/status'
 import { upgradeInboundJournalChatGuard, upgradeInboundJournalSchema } from './inbound-decrypt-journal-backend'
 import {
@@ -78,6 +78,39 @@ UPDATE status_info
     AND s.type <> 8 AND s.type <> 2 AND s.is_archived = 0
     ORDER BY s.sort_id DESC LIMIT 1);
 `
+
+/**
+ * Rebuilds an `engine_unmatched_revoke` of the per-target shape (one record per
+ * chat, direction and target key id, written by the first revision of the
+ * late-pair revoke change and its migration 13) as the per-stanza table
+ * ({@link UNMATCHED_REVOKE_TABLE}). Each record is kept, under the synthetic
+ * stanza id `legacy:<from_me>:<key_id>` (direction 0), so a pair learned later
+ * still applies it; the revokes it had already replaced are not recoverable. The
+ * jid_map triggers read the table in their WHEN clause, and a RENAME re-parses
+ * every trigger, so they are dropped first and recreated after. A table already
+ * keyed by stanza (a fresh store or a later revision) is left as it is.
+ */
+const rekeyUnmatchedRevokes = (db: SqliteDbLike): void => {
+	const columns = (db.prepare('PRAGMA table_info(engine_unmatched_revoke)').all() as Array<{ name: string }>).map(
+		column => column.name
+	)
+	if (!columns.length || columns.includes('revoke_key_id')) return
+	db.exec(`
+		DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_insert_trigger;
+		DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_update_trigger;
+		DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_delete_trigger;
+		ALTER TABLE engine_unmatched_revoke RENAME TO engine_unmatched_revoke_by_target;
+		DROP INDEX IF EXISTS engine_unmatched_revoke_age_idx;
+		${UNMATCHED_REVOKE_TABLE}
+		INSERT INTO engine_unmatched_revoke (chat_jid, revoke_from_me, revoke_key_id, from_me, key_id,
+			revoke_timestamp, admin_jid, drop_old_or_terminal, observed_at)
+		SELECT chat_jid, 0, 'legacy:' || from_me || ':' || key_id, from_me, key_id, revoke_timestamp, admin_jid,
+			drop_old_or_terminal, observed_at FROM engine_unmatched_revoke_by_target ORDER BY rowid;
+		DROP TABLE engine_unmatched_revoke_by_target;
+		CREATE INDEX IF NOT EXISTS engine_unmatched_revoke_age_idx ON engine_unmatched_revoke(observed_at);
+		${DELETE_TOMBSTONE_ALIAS_TRIGGERS}
+	`)
+}
 
 const MIGRATIONS: Partial<Record<MultiDbFile, ReadonlyArray<Migration>>> = {
 	'wa.db': [
@@ -466,6 +499,37 @@ CREATE INDEX IF NOT EXISTS inbound_decrypt_journal_time_idx ON inbound_decrypt_j
 				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_delete_trigger;
 				${DELETE_TOMBSTONE_ALIAS_TRIGGERS}
 			`
+		},
+		{
+			// Re-audit N1: the late-pair pass also applies revokes, so the triggers
+			// queue a changed pair while a revoked row or an unmatched revoke exists;
+			// CREATE TRIGGER IF NOT EXISTS keeps an existing body, so drop and recreate
+			// them (the bodies keep the UPSERT clause of migration 12). A pair an
+			// earlier revision learned after a revoke may already link a copy of the
+			// revoked key under the other form: queue the chat jid rows of every user
+			// chat holding a revoked row once (the drain reads the user from them).
+			version: 13,
+			name: 'queue PN/LID pairs for the late-pair revoke reconciliation',
+			sql: `
+				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_insert_trigger;
+				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_update_trigger;
+				DROP TRIGGER IF EXISTS engine_delete_tombstone_alias_delete_trigger;
+				${DELETE_TOMBSTONE_ALIAS_TRIGGERS}
+				INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
+				SELECT c.jid_row_id FROM chat c JOIN jid j ON j._id = c.jid_row_id
+				WHERE j.server IN ('s.whatsapp.net', 'lid', 'hosted', 'hosted.lid')
+					AND EXISTS (SELECT 1 FROM message m INDEXED BY engine_message_revoked_chat_idx
+						WHERE m.chat_row_id = c._id AND m.message_type = 15)
+				ON CONFLICT(jid_row_id) DO NOTHING;
+			`
+		},
+		{
+			// Re-audit F54-02: the first revision of the unmatched-revoke table kept
+			// one record per target key, so a later revoke stanza replaced an earlier
+			// one; it is now keyed by the revoke stanza (rekeyUnmatchedRevokes).
+			version: 14,
+			name: 'key unmatched revokes by their revoke stanza',
+			run: rekeyUnmatchedRevokes
 		}
 	],
 	'status.db': [

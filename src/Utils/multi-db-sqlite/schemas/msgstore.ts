@@ -78,19 +78,51 @@
  * Column names match the canonical mobile schema verbatim.
  */
 /**
- * The jid_map triggers that queue a changed PN/LID pair for the late-pair
- * tombstone pass (engine_delete_tombstone_alias_queue). They run inside every
- * jid_map write, the JidMapBackend UPSERT included, and SQLite applies the outer
- * statement's conflict policy to an `INSERT OR IGNORE` in a trigger body, so a
- * repeated or retargeted pair (the update trigger queues the same LID row twice)
- * aborted the mapping write. An UPSERT clause (`ON CONFLICT ... DO NOTHING`) is
- * not overridden. msgstore migration 12 recreates the bodies an earlier revision
- * installed.
+ * The jid_map triggers that queue a changed PN/LID pair for the late-pair pass
+ * (engine_delete_tombstone_alias_queue): delete tombstones, revoked rows
+ * (`message_revoked`) and revokes that found no row of their key
+ * (`engine_unmatched_revoke`) written under one form before the pair was known.
+ * They run inside every jid_map write, the JidMapBackend UPSERT included, and
+ * SQLite applies the outer statement's conflict policy to an `INSERT OR IGNORE`
+ * in a trigger body, so a repeated or retargeted pair (the update trigger queues
+ * the same LID row twice) aborted the mapping write. An UPSERT clause
+ * (`ON CONFLICT ... DO NOTHING`) is not overridden. msgstore migration 12
+ * recreated the bodies of migration 11's revision; migration 13 recreates them
+ * with the revoke conditions.
  */
+const LATE_PAIR_QUEUE_WHEN = `WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+    OR EXISTS (SELECT 1 FROM message_revoked)
+    OR EXISTS (SELECT 1 FROM engine_unmatched_revoke)`
+
+/**
+ * Gateway-only: a revoke of a 1:1 chat whose PN/LID pair jid_map did not know,
+ * for a key of which the mirror held no row under that chat
+ * (MessageStoreBackend.recordUnmatchedRevoke). One record per revoke stanza (its
+ * own direction and key id), the target key (`from_me`, `key_id`) apart, as the
+ * app keys its orphaned edits by the revoke and keeps the target in
+ * `revoked_key_id`. Applied, then removed, by the late-pair pass to the rows of
+ * the target under the chat's other form once the pair is learned; bounded by
+ * age and row count (UNMATCHED_REVOKE_*). msgstore migration 14 rebuilds the
+ * per-target table of an earlier revision of this change.
+ */
+export const UNMATCHED_REVOKE_TABLE = `
+CREATE TABLE IF NOT EXISTS engine_unmatched_revoke (
+  chat_jid TEXT NOT NULL,
+  revoke_from_me INTEGER NOT NULL,
+  revoke_key_id TEXT NOT NULL,
+  from_me INTEGER NOT NULL,
+  key_id TEXT NOT NULL,
+  revoke_timestamp INTEGER NOT NULL,
+  admin_jid TEXT,
+  drop_old_or_terminal INTEGER NOT NULL,
+  observed_at INTEGER NOT NULL,
+  PRIMARY KEY(chat_jid, revoke_from_me, revoke_key_id)
+);`
+
 export const DELETE_TOMBSTONE_ALIAS_TRIGGERS = `
 CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_insert_trigger
   AFTER INSERT ON jid_map
-  WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+  ${LATE_PAIR_QUEUE_WHEN}
   BEGIN
     INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
     VALUES (NEW.lid_row_id), (NEW.jid_row_id)
@@ -98,7 +130,7 @@ CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_insert_trigger
   END;
 CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_update_trigger
   AFTER UPDATE ON jid_map
-  WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+  ${LATE_PAIR_QUEUE_WHEN}
   BEGIN
     INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
     VALUES (OLD.lid_row_id), (OLD.jid_row_id), (NEW.lid_row_id), (NEW.jid_row_id)
@@ -107,7 +139,7 @@ CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_update_trigger
 -- A deleted pair can hand a PN to an older LID (the most recent remaining one).
 CREATE TRIGGER IF NOT EXISTS engine_delete_tombstone_alias_delete_trigger
   AFTER DELETE ON jid_map
-  WHEN EXISTS (SELECT 1 FROM engine_message_delete_tombstone)
+  ${LATE_PAIR_QUEUE_WHEN}
   BEGIN
     INSERT INTO engine_delete_tombstone_alias_queue (jid_row_id)
     VALUES (OLD.lid_row_id), (OLD.jid_row_id)
@@ -481,12 +513,21 @@ CREATE INDEX IF NOT EXISTS engine_message_delete_tombstone_age_idx
 CREATE INDEX IF NOT EXISTS engine_message_delete_tombstone_key_idx
   ON engine_message_delete_tombstone(key_id, from_me);
 
+${UNMATCHED_REVOKE_TABLE}
+CREATE INDEX IF NOT EXISTS engine_unmatched_revoke_age_idx
+  ON engine_unmatched_revoke(observed_at);
+-- Gateway-only: the revoked rows of a chat (message type 15), which the
+-- late-pair pass meets with the rows of the chat's other form.
+CREATE INDEX IF NOT EXISTS engine_message_revoked_chat_idx
+  ON message (chat_row_id, from_me, key_id) WHERE message_type = 15;
+
 -- Gateway-only: jid rows whose PN/LID pair changed (jid_map insert, update or
--- delete, by any writer) while a delete tombstone existed. A tombstone written
--- under one form before the pair was known did not reach a copy of its key
--- recorded under the other form; MessageStoreBackend.reconcileLearnedPairTombstones
--- drains this queue in bounded pages. Keyed by jid row (the triggers queue only
--- jid rows of jid_map, msgstore migration 11 those of tombstoned chats).
+-- delete, by any writer) while a delete tombstone, a revoked row or an unmatched
+-- revoke existed. Written under one form before the pair was known, none of them
+-- reached a copy of its key recorded under the other form;
+-- MessageStoreBackend.reconcileLearnedPairTombstones drains this queue in bounded
+-- pages. Keyed by jid row (the triggers queue only jid rows of jid_map, msgstore
+-- migrations 11 and 13 those of tombstoned and revoked chats).
 CREATE TABLE IF NOT EXISTS engine_delete_tombstone_alias_queue (
   jid_row_id INTEGER PRIMARY KEY
 );

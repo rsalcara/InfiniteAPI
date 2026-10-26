@@ -41,7 +41,7 @@ import {
 	jidNormalizedUser
 } from '../WABinary'
 import { endLocationSharesThroughQueue } from './multi-db-sqlite/location-backend'
-import { MessageKeptDeletedError } from './multi-db-sqlite/message-store-backend'
+import { hostedChatCounterpart, MessageKeptDeletedError } from './multi-db-sqlite/message-store-backend'
 import { deliverPeerNonce, parsePeerNonceFetchResult } from './canonical-credentials'
 import { CONTACT_MUTATION_COLLECTION } from './companion-contact-auto-healer'
 import {
@@ -915,18 +915,6 @@ export const getRevokeStanzaEdit = (targetKey: WAMessageKey): '7' | typeof ADMIN
  */
 const isRevokeBotAuthor = (jid: string | null | undefined): boolean =>
 	!!jid && isNativeBotUserJid(jidNormalizedUser(jid))
-
-/** The hosted form of a PN or LID user chat, and back (`X@s.whatsapp.net` and `X@hosted`, `X@lid` and `X@hosted.lid`). */
-const HOSTED_CHAT_COUNTERPART: Readonly<Record<string, string>> = {
-	's.whatsapp.net': 'hosted',
-	hosted: 's.whatsapp.net',
-	lid: 'hosted.lid',
-	'hosted.lid': 'lid'
-}
-const hostedChatCounterpart = (jid: string): string | undefined => {
-	const match = /^([^:@_]+)@(s\.whatsapp\.net|hosted|lid|hosted\.lid)$/.exec(jid)
-	return match ? `${match[1]}@${HOSTED_CHAT_COUNTERPART[match[2]!]}` : undefined
-}
 
 /**
  * The chats the mirror may hold the target of a REVOKE under, in lookup order.
@@ -1959,6 +1947,44 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 		}
 	}
 
+	/**
+	 * Durably records an authorized REVOKE of the whole key (our own message, a
+	 * 1:1 chat) whose target the mirror holds under none of `recordChats`, under
+	 * each of them (MessageStoreBackend.recordUnmatchedRevoke: only for a PN, LID
+	 * or hosted user chat whose PN/LID pair is not known yet), as the app keeps a
+	 * revoke without its original as an orphaned edit (consumer 2.26.42.2
+	 * `C252819r.java:2243-2262`) whatever its caller knows: emitRevokeUpdate calls
+	 * it when the consumer's getMessage had the original, the live path when
+	 * neither the consumer nor the mirror had it (the revoke then waits in the
+	 * orphan queue, or is dropped without one). The record is the revoke stanza's
+	 * own key; a redelivered stanza keeps its first record. Never throws.
+	 */
+	const recordUnmatchedRevokes = (
+		revokeStanza: WAMessage,
+		targetKey: WAMessageKey,
+		decision: AuthorizedRevokeDecision,
+		recordChats: readonly string[]
+	): void => {
+		if (!messageStoreBackend || !targetKey.id || !revokeStanza.key.id || !revokeTargetIsWholeKey(targetKey)) return
+		const { verdict } = decision
+		const adminJid = verdict.admin ? jidNormalizedUser(getKeyAuthor(revokeStanza.key, meId)) : undefined
+		for (const chatJid of recordChats) {
+			try {
+				messageStoreBackend.recordUnmatchedRevoke({
+					chatJid,
+					fromMe: !!targetKey.fromMe,
+					revokedKeyId: targetKey.id,
+					revokeTimestamp: toNumber(revokeStanza.messageTimestamp ?? 0),
+					...(adminJid ? { adminJid } : {}),
+					dropOldOrTerminal: revokeDropRulesApply(revokeStanza.key, targetKey, verdict),
+					revokeKey: { id: revokeStanza.key.id, fromMe: !!revokeStanza.key.fromMe }
+				})
+			} catch (err) {
+				logger?.warn({ err }, 'failed to record an unmatched revoke')
+			}
+		}
+	}
+
 	/** Emits the REVOKE update once the target message is confirmed to exist —
 	 * shared by the live path (case REVOKE below) and orphan replay. Only for an
 	 * authorized verdict; an admin revoke records its author as admin_jid, as the
@@ -1967,8 +1993,10 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 	 * author, `C31315Ds6.java:48-50`). The target's rows (revokeMirrorTarget) are
 	 * revoked under every chat of `recordChats` that holds them (see
 	 * revokeTargetRecordChats), unless the app's drop rules keep them; the update
-	 * is emitted either way. The location.db shares then end as those rows say
-	 * (endRevokeLocationShares), on the live path and at orphan replay alike.
+	 * is emitted either way. A revoke of the whole key that finds no row is
+	 * recorded durably (recordUnmatchedRevokes). The location.db shares then end
+	 * as those rows say (endRevokeLocationShares), on the live path and at orphan
+	 * replay alike.
 	 * Returns what the mirror did with the rows of the key. */
 	const emitRevokeUpdate = async (
 		revokeStanza: WAMessage,
@@ -2027,6 +2055,12 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 					logger?.warn({ err }, 'failed to record message_revoked row')
 				}
 			}
+
+			// No row of the whole key under any chat the target was looked up in: the
+			// mirror may hold it under the 1:1 chat's other PN/LID form, which jid_map
+			// does not link yet. The late-pair pass applies the record once it does.
+			if (!mirrorFailed && !outcome.revoked && !outcome.kept)
+				recordUnmatchedRevokes(revokeStanza, targetKey, decision, recordChats)
 		}
 
 		// A mirror that failed cannot say which rows it revoked: the verdict decides.
@@ -2940,6 +2974,13 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 				} catch (err) {
 					logger?.warn({ err, targetKey }, 'processMessage: REVOKE store lookup failed, treating target as unknown')
 				}
+
+				// Neither the consumer nor the mirror holds the target: the mirror may hold
+				// it under the 1:1 chat's other PN/LID form, which jid_map does not link
+				// yet, so the revoke is kept durably for the late-pair pass too, with or
+				// without an orphan queue.
+				if (!original && !knownToStore)
+					recordUnmatchedRevokes(message, targetKey, { ...decision, verdict }, recordChats)
 
 				// A revoked live location ends its share in location.db, as the app does
 				// when it deletes the original (endRevokeLocationShares): emitRevokeUpdate

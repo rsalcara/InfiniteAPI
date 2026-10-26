@@ -470,8 +470,29 @@ export type RecordRevokeResult = {
 	revokedTargets: RevokedTarget[]
 }
 
+/** A revoke {@link MessageStoreBackend.recordUnmatchedRevoke} records for the late-pair pass. */
+export type UnmatchedRevokeInput = Pick<
+	RecordRevokeInput,
+	'chatJid' | 'fromMe' | 'revokedKeyId' | 'revokeTimestamp' | 'adminJid' | 'dropOldOrTerminal'
+> & {
+	/** The revoke stanza's own key: one record per stanza, as the app keys its orphaned edits. */
+	revokeKey: { id: string; fromMe: boolean }
+}
+
 /** `revoke-drop-old`: revoke time minus original time above 72 h, in ms (Business 2.26.40.73 smali `X/18a.1.smali:1735`). */
 const REVOKE_DROP_OLD_MS = 259_200_000
+
+/**
+ * Whether `revoke-drop-old` keeps a row: the revoke more than 72 h (strictly)
+ * after the row, compared in ms; the mirror keeps both times in seconds, and
+ * 0/null is an unknown time, which keeps nothing.
+ */
+const revokeDropsOld = (revokeTimestamp: number | null, timestamp: number | null): boolean =>
+	!!revokeTimestamp &&
+	revokeTimestamp > 0 &&
+	!!timestamp &&
+	timestamp > 0 &&
+	revokeTimestamp * 1000 - timestamp * 1000 > REVOKE_DROP_OLD_MS
 
 /** A message key a deletion removed (see `MessageStoreBackend.onMessagesDeleted`). */
 export type DeletedMessageKey = {
@@ -480,6 +501,24 @@ export type DeletedMessageKey = {
 	chatForms: string[]
 	fromMe: boolean
 	keyId: string
+	/**
+	 * Only the messages of these senders (their `remote_resource` forms) were
+	 * deleted: the rows of the key the late-pair pass revoked, when every one has
+	 * a recorded sender. Absent: the key, whatever its sender.
+	 */
+	remoteResources?: string[]
+}
+
+/** The hosted form of a PN or LID user chat, and back (`X@s.whatsapp.net` and `X@hosted`, `X@lid` and `X@hosted.lid`). */
+const HOSTED_CHAT_COUNTERPART: Readonly<Record<string, string>> = {
+	's.whatsapp.net': 'hosted',
+	hosted: 's.whatsapp.net',
+	lid: 'hosted.lid',
+	'hosted.lid': 'lid'
+}
+export const hostedChatCounterpart = (jid: string): string | undefined => {
+	const match = /^([^:@_]+)@(s\.whatsapp\.net|hosted|lid|hosted\.lid)$/.exec(jid)
+	return match ? `${match[1]}@${HOSTED_CHAT_COUNTERPART[match[2]!]}` : undefined
 }
 
 /**
@@ -529,6 +568,9 @@ type StarFactRow = {
 }
 
 type TombstoneRow = { chat_jid: string; admit_if_starred: number; observed_at: number }
+
+/** The row of a `SELECT MAX(...) AS max` aggregate. */
+type Max = { max: number | null }
 
 type PendingLocationCleanupRow = {
 	chat_jid: string
@@ -700,6 +742,20 @@ export const DELETE_TOMBSTONE_RETENTION_MS = 90 * 86_400_000
 export const DELETE_TOMBSTONE_MAX_ROWS = 50_000
 
 /**
+ * Retention for unmatched revokes (`engine_unmatched_revoke`, see
+ * {@link MessageStoreBackend.recordUnmatchedRevoke}): a record older than this
+ * is evicted, in bounded pages after every write and whenever a backend is
+ * constructed, and its key is then left unrevoked under the chat's other form
+ * if the pair is learned later. The app expires its orphaned revokes by age too
+ * (`message_orphaned_edit.timestamp`, AB prop 987 days, consumer 2.26.42.2
+ * `C33856EuY.java:394-399`, `C252619p.java:296`), with a server value the engine
+ * does not track; the mirror uses the tombstone bound.
+ */
+export const UNMATCHED_REVOKE_RETENTION_MS = DELETE_TOMBSTONE_RETENTION_MS
+/** Row cap in insertion (rowid) order, as for the delete tombstones. */
+export const UNMATCHED_REVOKE_MAX_ROWS = 50_000
+
+/**
  * Bound of the per-chat eviction records (`engine_pending_range_delete_eviction`,
  * one row per chat text) that earlier revisions wrote when their bounded
  * deferral queue evicted events. This revision evicts no deferred event (one
@@ -716,7 +772,7 @@ export const PENDING_RANGE_EVICTION_RECORD_MAX_ROWS = 1024
  * Queued jid rows (`engine_delete_tombstone_alias_queue`) one
  * {@link MessageStoreBackend.reconcileLearnedPairTombstones} call drains in its
  * transaction. Each costs at most eight chat forms of indexed seeks plus the
- * tombstones of their other forms.
+ * tombstones, revoked rows and unmatched revokes of their other forms.
  */
 export const PAIR_RECONCILE_PAGE = 64
 
@@ -724,6 +780,8 @@ export const PAIR_RECONCILE_PAGE = 64
 const RETENTION_OPEN_BUDGET = 1024
 /** Rows evicted per bound by the row-cap check of a single parked star write. */
 const STAR_FACT_CAP_WRITE_BUDGET = 16
+/** Rows evicted per bound after a single unmatched-revoke write. */
+const UNMATCHED_REVOKE_WRITE_BUDGET = 16
 
 /**
  * Satellites holding a message's own content, which a revoke removes from the
@@ -1128,10 +1186,10 @@ export class MessageStoreBackend implements ChatRowResolver {
 	 * other servers have no alias form.
 	 */
 	private chatAliasForms(chatJid: string): string[] {
+		if (!this.isPairableChat(chatJid)) return [chatJid]
 		const at = chatJid.indexOf('@')
-		const kind = at > 0 ? CHAT_ALIAS_SERVER[chatJid.slice(at + 1)] : undefined
-		const user = chatJid.slice(0, Math.max(at, 0))
-		if (!kind || /[:.@]/.test(user) || !this.jidMap.getPnForLid || !this.jidMap.getLidForPn) return [chatJid]
+		const kind = CHAT_ALIAS_SERVER[chatJid.slice(at + 1)]!
+		const user = chatJid.slice(0, at)
 		const lookup = (key: string) => (kind.lid ? this.jidMap.getPnForLid!(key) : this.jidMap.getLidForPn!(key))
 		const mapped = lookup(user) ?? lookup(chatJid)
 		if (!mapped) return [chatJid]
@@ -1140,6 +1198,18 @@ export class MessageStoreBackend implements ChatRowResolver {
 		if (!mappedUser || /[:.@]/.test(mappedUser)) return [chatJid]
 		const alias = `${mappedUser}@${kind.alt}`
 		return alias === chatJid ? [chatJid] : [chatJid, alias]
+	}
+
+	/** Whether a `jid_map` pair can give `chatJid` another form: a PN or LID user chat (hosted included), see chatAliasForms. */
+	private isPairableChat(chatJid: string): boolean {
+		const at = chatJid.indexOf('@')
+		return (
+			at > 0 &&
+			!!CHAT_ALIAS_SERVER[chatJid.slice(at + 1)] &&
+			!/[:.@]/.test(chatJid.slice(0, at)) &&
+			!!this.jidMap.getPnForLid &&
+			!!this.jidMap.getLidForPn
+		)
 	}
 
 	/** Keeps the rows whose chat is `chatJid` or its alias form; resolves the alias only when needed. */
@@ -1578,13 +1648,17 @@ export class MessageStoreBackend implements ChatRowResolver {
 	/**
 	 * Registers a listener of the message rows this backend deletes: a
 	 * delete-for-me, an app-state clear/delete range (also one replayed from
-	 * the pending queue), a tombstone applied across a PN/LID pair learned later
-	 * (reconcileLearnedPairTombstones). It runs after the deleting transaction returns, once
-	 * per call, with every deleted key (`chatJid` is the form the row was stored
-	 * under, `chatForms` that jid and its PN/LID alias); a delete-for-me also
+	 * the pending queue), a tombstone or a revoke applied across a PN/LID pair
+	 * learned later (reconcileLearnedPairTombstones). It runs after the deleting
+	 * transaction returns, once per call, with every deleted key (`chatJid` is
+	 * the form the row was stored under, `chatForms` that jid and its PN/LID
+	 * alias); a delete-for-me also
 	 * reports its own key, stored or not, as the key is deleted for this account
-	 * from then on. A revoke keeps its row (a tombstone) and is not reported.
-	 * This is the engine's counterpart of the app's deleted-messages
+	 * from then on. A revoke keeps its row (a tombstone) and recordRevoke reports
+	 * nothing (processMessage ends its shares itself); a copy that the late-pair
+	 * pass revokes is reported, as the app's revoke store notifies the original
+	 * it deletes (consumer 2.26.42.2 `C252819r.java:701`), so location.db ends its
+	 * share. This is the engine's counterpart of the app's deleted-messages
 	 * notification (consumer 2.26.42.2 `C09350bu.A0V` "notifyMessagesDeleted",
 	 * observed by the live-location observer `AJJ.C1x`/`C1w`). The same keys are
 	 * queued for their location.db cleanup inside the deleting transaction
@@ -1903,14 +1977,8 @@ export class MessageStoreBackend implements ChatRowResolver {
 		let selected = isTargetSender ? candidates.filter(row => isTargetSender(row.sender)) : candidates
 		if (!selected.length && input.soleSenderFallback && new Set(candidates.map(row => row.sender)).size === 1)
 			selected = candidates
-		// revoke-drop-old compares the two times in ms, strictly above 72 h; the
-		// mirror keeps message.timestamp in seconds, and 0/null is an unknown time.
 		const dropped = ({ message_type, timestamp }: RevokeCandidateRow) =>
-			message_type === ANDROID_MESSAGE_TYPE.REVOKED ||
-			(input.revokeTimestamp > 0 &&
-				!!timestamp &&
-				timestamp > 0 &&
-				input.revokeTimestamp * 1000 - timestamp * 1000 > REVOKE_DROP_OLD_MS)
+			message_type === ANDROID_MESSAGE_TYPE.REVOKED || revokeDropsOld(input.revokeTimestamp, timestamp)
 		const revokedRows = input.dropOldOrTerminal ? selected.filter(row => !dropped(row)) : selected
 		const targets = revokedRows.map(row => row.id)
 		const result: RecordRevokeResult = {
@@ -1928,16 +1996,83 @@ export class MessageStoreBackend implements ChatRowResolver {
 
 		this.db.transaction(() => {
 			const adminRowId = input.adminJid ? this.jidMap.resolveJidRowId(input.adminJid) : null
-			// The official Android flow DELETEs the original row before reusing its
-			// _id for the tombstone, which fires the content cleanup triggers. This
-			// backend updates in place, so it removes that content explicitly.
-			this.deleteMessageSatellites(targets, MESSAGE_CONTENT_SATELLITES)
-			for (const target of targets) {
-				this.stmts.updateMessageForRevoke.run(ANDROID_MESSAGE_TYPE.REVOKED, target)
-				this.stmts.upsertMessageRevoked.run(target, input.revokedKeyId, adminRowId, input.revokeTimestamp)
-			}
+			this.revokeRows(
+				targets.map(rowId => ({ rowId, keyId: input.revokedKeyId, adminRowId, revokeTimestamp: input.revokeTimestamp }))
+			)
 		})()
 		return result
+	}
+
+	/**
+	 * Turns stored rows into revoke tombstones (see recordRevoke): their content
+	 * satellites, add-ons and UI elements go, `message_type` becomes 15 and
+	 * `message_revoked` links each row under its key id with the revoke's facts.
+	 * Runs inside the caller's transaction.
+	 */
+	private revokeRows(
+		targets: ReadonlyArray<{ rowId: number; keyId: string; adminRowId: number | null; revokeTimestamp: number }>
+	): void {
+		// The official Android flow DELETEs the original row before reusing its
+		// _id for the tombstone, which fires the content cleanup triggers. This
+		// backend updates in place, so it removes that content explicitly.
+		this.deleteMessageSatellites(
+			targets.map(target => target.rowId),
+			MESSAGE_CONTENT_SATELLITES
+		)
+		for (const { rowId, keyId, adminRowId, revokeTimestamp } of targets) {
+			this.stmts.updateMessageForRevoke.run(ANDROID_MESSAGE_TYPE.REVOKED, rowId)
+			this.stmts.upsertMessageRevoked.run(rowId, keyId, adminRowId, revokeTimestamp)
+		}
+	}
+
+	/**
+	 * Durably records a revoke of a 1:1 chat that found no row of its key under
+	 * the chat while `jid_map` did not know the chat's PN/LID pair
+	 * (`engine_unmatched_revoke`): once the pair is learned, the late-pair pass
+	 * (reconcileLearnedPairTombstones) revokes the rows of the key stored under the
+	 * chat's other form, under the drop rules when `dropOldOrTerminal` is set, and
+	 * removes the record. processMessage calls it for an authorized revoke of the
+	 * whole key (our own message, a 1:1 chat) that revoked and kept no row under
+	 * any chat it looked the target up in, whether the consumer's `getMessage`
+	 * returned the original or the revoke went to the orphan queue. Nothing is
+	 * recorded for a chat without PN/LID forms (groups, newsletters, broadcast
+	 * lists), a chat whose pair is known (the revoke already read its other form),
+	 * or a key with a row under the chat. The record is the revoke stanza's
+	 * (`revokeKey`), the target apart: two revokes of one key are two records, and
+	 * a redelivered stanza keeps its first record. The app keeps a revoke whose
+	 * original it does not find as an orphaned edit (consumer 2.26.42.2
+	 * `C252819r.java:2243-2262`, `message_orphaned_edit` with message_type 0, keyed
+	 * by the revoke's own key with the target in `revoked_key_id`, stored by `A03`
+	 * at `:2858-2908`, which skips a stanza already stored at `:2881-2883`), under
+	 * its one chat row for both forms, and a later pass re-runs every such revoke
+	 * and then deletes them (`C39421pG.java:166-292`); this record is the mirror's
+	 * counterpart for the form the revoke could not see. Returns whether a record
+	 * was written.
+	 */
+	recordUnmatchedRevoke(input: UnmatchedRevokeInput, nowMs = Date.now()): boolean {
+		const { chatJid, revokedKeyId, revokeKey } = input
+		if (!chatJid || !revokedKeyId || !revokeKey?.id) return false
+		if (!this.isPairableChat(chatJid) || this.chatAliasForms(chatJid).length > 1) return false
+		if (this.revokeCandidates(chatJid, input.fromMe ? 1 : 0, revokedKeyId).length) return false
+		return this.db.transaction(() => {
+			const written = this.rangeStatement(
+				'INSERT INTO engine_unmatched_revoke (chat_jid, revoke_from_me, revoke_key_id, from_me, key_id, ' +
+					'revoke_timestamp, admin_jid, drop_old_or_terminal, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
+					'ON CONFLICT(chat_jid, revoke_from_me, revoke_key_id) DO NOTHING'
+			).run(
+				chatJid,
+				revokeKey.fromMe ? 1 : 0,
+				revokeKey.id,
+				input.fromMe ? 1 : 0,
+				revokedKeyId,
+				input.revokeTimestamp > 0 ? input.revokeTimestamp : 0,
+				input.adminJid ?? null,
+				input.dropOldOrTerminal ? 1 : 0,
+				nowMs
+			).changes
+			this.pruneUnmatchedRevokes(nowMs, UNMATCHED_REVOKE_WRITE_BUDGET)
+			return written > 0
+		})()
 	}
 
 	/**
@@ -2237,6 +2372,33 @@ export class MessageStoreBackend implements ChatRowResolver {
 	}
 
 	/**
+	 * Evicts unmatched revokes older than {@link UNMATCHED_REVOKE_RETENTION_MS}
+	 * (age index) or first inserted more than {@link UNMATCHED_REVOKE_MAX_ROWS}
+	 * insertions ago (rowid window), at most `budget` rows per bound, as
+	 * {@link pruneDeleteTombstones} does.
+	 */
+	pruneUnmatchedRevokes(nowMs = Date.now(), budget = 256): number {
+		return this.db.transaction(() => {
+			const expired = this.rangeStatement(
+				'DELETE FROM engine_unmatched_revoke WHERE rowid IN (SELECT rowid FROM engine_unmatched_revoke ' +
+					'INDEXED BY engine_unmatched_revoke_age_idx WHERE observed_at < ? ORDER BY observed_at LIMIT ?)'
+			).run(nowMs - UNMATCHED_REVOKE_RETENTION_MS, budget).changes
+			const newest = this.rangeStatement('SELECT MAX(rowid) AS max FROM engine_unmatched_revoke').get() as
+				| { max: number | null }
+				| undefined
+			const threshold = (newest?.max ?? 0) - UNMATCHED_REVOKE_MAX_ROWS
+			const overflow =
+				threshold > 0
+					? this.rangeStatement(
+							'DELETE FROM engine_unmatched_revoke WHERE rowid IN (SELECT rowid FROM engine_unmatched_revoke ' +
+								'WHERE rowid <= ? ORDER BY rowid LIMIT ?)'
+						).run(threshold, budget).changes
+					: 0
+			return expired + overflow
+		})()
+	}
+
+	/**
 	 * The queued entries of `event`'s syncd index, oldest first: the deferred
 	 * events of the chat text `event.jid` (read through the per-chat
 	 * `engine_pending_range_delete_chat_age_idx`) whose index is the event's. This
@@ -2311,11 +2473,11 @@ export class MessageStoreBackend implements ChatRowResolver {
 
 	/**
 	 * Bounded retention pass, run whenever a backend is constructed: evicts up
-	 * to `budget` expired delete tombstones and up to `budget` expired parked
-	 * star facts (plus row-cap overflow of each) and up to `budget` eviction
-	 * records beyond their bound, so a backlog an earlier revision left over a
-	 * cap shrinks over successive opens. Deferred range events are never evicted.
-	 * Returns the evicted counts.
+	 * to `budget` expired delete tombstones, up to `budget` expired parked star
+	 * facts and up to `budget` expired unmatched revokes (plus row-cap overflow
+	 * of each) and up to `budget` eviction records beyond their bound, so a
+	 * backlog an earlier revision left over a cap shrinks over successive opens.
+	 * Deferred range events are never evicted. Returns the evicted counts.
 	 */
 	pruneRetention(
 		nowMs = Date.now(),
@@ -2323,11 +2485,13 @@ export class MessageStoreBackend implements ChatRowResolver {
 	): {
 		deleteTombstones: number
 		parkedStarFacts: number
+		unmatchedRevokes: number
 		pendingRangeEvictionRecords: number
 	} {
 		return {
 			deleteTombstones: this.pruneDeleteTombstones(nowMs, budget),
 			parkedStarFacts: this.pruneParkedStarFacts(nowMs, budget),
+			unmatchedRevokes: this.pruneUnmatchedRevokes(nowMs, budget),
 			pendingRangeEvictionRecords: this.db.transaction(() => this.prunePendingRangeEvictionRecords(budget))()
 		}
 	}
@@ -2770,41 +2934,55 @@ export class MessageStoreBackend implements ChatRowResolver {
 	}
 
 	/**
-	 * Applies explicit-key delete tombstones across a PN/LID pair `jid_map`
-	 * learned after them. The kept-deleted check and the deletes read a chat's
-	 * other form through the pair current at that moment, so a tombstone written
-	 * under one form while the pair was unknown did not reach a row of the same
-	 * key recorded (before or after it) under the other form. The
-	 * `engine_delete_tombstone_alias_queue` triggers queue the jid rows of every
-	 * `jid_map` insert, update and delete made while a tombstone exists, whoever
-	 * writes it; this drains up to `budget` queued rows in one transaction. For
-	 * every PN/LID chat form of a queued user, and the forms they now pair with,
-	 * a stored row whose key has a live tombstone under the chat's other form is
-	 * decided as keptDeletedReason decides a record: when every live tombstone of
-	 * the key keeps starred messages, star evidence (a star fact of either form,
-	 * or the row's own `starred = 1`) admits it — the tombstones of the key go and
-	 * its newest star fact is applied (attachStarFacts) — and otherwise the row is
-	 * removed as a delete-for-me removes it (removeSelectedRows: satellites,
-	 * tuple ledgers, chat aggregate), the tombstone staying. The removed keys get
-	 * their location.db cleanup queued in the transaction ({@link queueLocationCleanups})
-	 * and reach the {@link onMessagesDeleted} listeners after it. Per chat form the work is one join of the
-	 * other form's tombstones (primary-key prefix) with the message natural key,
-	 * never a scan of the chat. Returns the queued rows drained, the removed keys
-	 * (with the form each row was stored under) and whether rows remain queued.
+	 * Applies explicit-key delete tombstones and revokes across a PN/LID pair
+	 * `jid_map` learned after them. The kept-deleted check, the deletes and the
+	 * revokes read a chat's other form through the pair current at that moment,
+	 * so a tombstone or a revoke applied under one form while the pair was unknown
+	 * did not reach a row of the same key recorded (before or after it) under the
+	 * other form. The `engine_delete_tombstone_alias_queue` triggers queue the jid
+	 * rows of every `jid_map` insert, update and delete made while a tombstone, a
+	 * revoked row or an unmatched revoke exists, whoever writes it; this drains up
+	 * to `budget` queued rows in one transaction. For every PN/LID chat form of a
+	 * queued user, and the forms they now pair with:
+	 *
+	 * - a stored row whose key has a live tombstone under the chat's other form is
+	 *   decided as keptDeletedReason decides a record: when every live tombstone
+	 *   of the key keeps starred messages, star evidence (a star fact of either
+	 *   form, or the row's own `starred = 1`) admits it — the tombstones of the
+	 *   key go and its newest star fact is applied (attachStarFacts) — and
+	 *   otherwise the row is removed as a delete-for-me removes it
+	 *   (removeSelectedRows: satellites, tuple ledgers, chat aggregate), the
+	 *   tombstone staying;
+	 * - then a remaining row whose key the other form holds revoked, or for which
+	 *   a revoke under the other form found no row ({@link recordUnmatchedRevoke}),
+	 *   is revoked as recordRevoke revokes it with the pair known
+	 *   (applyOtherFormRevokes), and the unmatched revokes of the other form go.
+	 *
+	 * The removed and revoked keys get their location.db cleanup queued in the
+	 * transaction ({@link queueLocationCleanups}) and reach the
+	 * {@link onMessagesDeleted} listeners after it. Per chat form the work is one
+	 * join of the other form's tombstones (primary-key prefix), one of its
+	 * revoked rows (`engine_message_revoked_chat_idx`) and one of its unmatched
+	 * revokes (primary-key prefix), each with the message natural key, never a
+	 * scan of the chat. Returns the queued rows drained, the removed keys and the
+	 * revoked keys (with the form each row was stored under) and whether rows
+	 * remain queued.
 	 *
 	 * The app has no such pass: it keeps one chat row for both forms (the PN chat
 	 * row carries its LID in `chat.account_jid_row_id`, set by the chat LID
 	 * migration, consumer 2.26.42.2 `C463123p.java:194-226`, and re-linked by the
 	 * jid_map observer `C09690cU.java:95-106,132-141` when a LID changes), so a
-	 * deletion reaches the one copy of a key; it re-reads a parked delete-for-me
-	 * under both forms when its message arrives (`C34305F4h.java:157-169`) and
-	 * applies it to the row once inserted (`D01.java:2626-2640`). The mirror
-	 * stores the two forms as two chat rows, so the copy under the other form must
-	 * be removed here once the pair links them.
+	 * deletion or a revoke reaches the one copy of a key; it re-reads a parked
+	 * delete-for-me under both forms when its message arrives
+	 * (`C34305F4h.java:157-169`) and applies it to the row once inserted
+	 * (`D01.java:2626-2640`). The mirror stores the two forms as two chat rows, so
+	 * the copy under the other form must be removed or revoked here once the pair
+	 * links them.
 	 */
 	reconcileLearnedPairTombstones(options: { budget?: number; nowMs?: number } = {}): {
 		drained: number
 		keys: WAMessageKey[]
+		revoked: WAMessageKey[]
 		more: boolean
 	} {
 		const budget = Math.max(1, Math.floor(options.budget ?? PAIR_RECONCILE_PAGE))
@@ -2827,12 +3005,26 @@ export class MessageStoreBackend implements ChatRowResolver {
 
 			const keys: WAMessageKey[] = []
 			for (const form of forms) keys.push(...this.applyOtherFormTombstones(form, nowMs))
+			// After the removals, so a row a tombstone removed is not revoked.
+			const revoked: DeletedMessageKey[] = []
+			const pending = {
+				revoked: !!(this.rangeStatement('SELECT MAX(message_row_id) AS max FROM message_revoked').get() as Max).max,
+				unmatched: !!(this.rangeStatement('SELECT MAX(rowid) AS max FROM engine_unmatched_revoke').get() as Max).max
+			}
+			if (pending.revoked || pending.unmatched)
+				for (const form of forms) revoked.push(...this.applyOtherFormRevokes(form, pending))
 			const dequeue = this.rangeStatement('DELETE FROM engine_delete_tombstone_alias_queue WHERE jid_row_id = ?')
 			for (const { jid_row_id } of page) dequeue.run(jid_row_id)
-			// The location.db cleanup of the removed keys is owed from this commit on.
-			deleted = this.deletedKeysOf(keys)
+			// The location.db cleanup of the removed and revoked keys is owed from this
+			// commit on, a revoked key's scoped to the senders it revoked.
+			deleted = [...this.deletedKeysOf(keys), ...revoked]
 			this.queueLocationCleanups(deleted)
-			return { drained: page.length, keys, more: queued.length > budget }
+			return {
+				drained: page.length,
+				keys,
+				revoked: revoked.map(key => ({ remoteJid: key.chatJid, fromMe: key.fromMe, id: key.keyId })),
+				more: queued.length > budget
+			}
 		})()
 		this.notifyMessagesDeleted(deleted)
 		return result
@@ -2889,6 +3081,133 @@ export class MessageStoreBackend implements ChatRowResolver {
 
 		if (removedRowIds.length) this.removeSelectedRows(forms, chat, removedRowIds, false)
 		return keys
+	}
+
+	/**
+	 * reconcileLearnedPairTombstones for the revokes of one chat form: the rows
+	 * stored under `chatJid` whose key its other form holds revoked
+	 * (`message_revoked`), or for which a revoke under the other form found no
+	 * row (`engine_unmatched_revoke`), are revoked as recordRevoke revokes them
+	 * with the pair known (revokeRows, with the revoke's key id, admin and
+	 * timestamp). A row already revoked is left as it is (`revoke-drop-terminal`).
+	 * A row of someone else's message more than 72 h older than the revoke is
+	 * kept (`revoke-drop-old`): for a revoked row of the other form because
+	 * processMessage applies the drop rules to someone else's message in a user
+	 * chat, for an unmatched revoke when it was recorded under them. A revoked row
+	 * reaches only a row that may be the same sender's message (mayBeSameSender,
+	 * as the record gate decides), so a provably different sender's message that
+	 * shares the key id keeps its content (decision 25). Unmatched revokes are
+	 * read in the order they were recorded, and the first one the drop rules let
+	 * through revokes the row, as the app re-runs its orphaned revokes in storage
+	 * order and a later one then meets a revoked row (`revoke-drop-terminal`). The
+	 * other form's unmatched revokes are removed, applied or not: the pair they
+	 * waited for is known. `pending` says which of the two tables holds rows at
+	 * all, so an empty one costs no statement. Runs inside the caller's
+	 * transaction. Returns one deleted key per revoked key, scoped to the senders
+	 * of its revoked rows (senderShareForms) when every one has a recorded sender,
+	 * so location.db ends their shares only, as the app's live-location observer
+	 * stops the share of each deleted original's own sender (consumer 2.26.42.2
+	 * `AJJ.java:133-138`).
+	 */
+	private applyOtherFormRevokes(
+		chatJid: string,
+		pending: { revoked: boolean; unmatched: boolean }
+	): DeletedMessageKey[] {
+		const forms = this.chatAliasForms(chatJid)
+		const other = forms.find(form => form !== chatJid)
+		if (!other) return []
+		const chatRowId = this.tryGetChatRowId(chatJid)
+		const otherRowId = pending.revoked ? this.tryGetChatRowId(other) : null
+		type Hit = {
+			_id: number
+			from_me: number
+			key_id: string
+			timestamp: number | null
+			message_type: number | null
+			sender: string | null
+		}
+		const targets = new Map<
+			number,
+			{ rowId: number; keyId: string; adminRowId: number | null; revokeTimestamp: number }
+		>()
+		const keys = new Map<string, DeletedMessageKey & { senders: Array<string | null> }>()
+		const target = (hit: Hit, adminRowId: number | null, revokeTimestamp: number) => {
+			targets.set(hit._id, { rowId: hit._id, keyId: hit.key_id, adminRowId, revokeTimestamp })
+			const identity = JSON.stringify([hit.from_me, hit.key_id])
+			const key = keys.get(identity) ?? {
+				chatJid,
+				chatForms: forms,
+				fromMe: hit.from_me === 1,
+				keyId: hit.key_id,
+				senders: []
+			}
+			key.senders.push(hit.sender)
+			keys.set(identity, key)
+		}
+
+		if (chatRowId !== null && otherRowId !== null) {
+			// CROSS JOINs keep the order: the other form's revoked rows (partial index),
+			// their revoke link (primary key), then this form's natural key in full.
+			const revoked = this.rangeStatement(
+				'SELECT m._id, m.from_me, m.key_id, m.timestamp, m.message_type, ' +
+					'(SELECT s.raw_string FROM jid s WHERE s._id = m.sender_jid_row_id) AS sender, ' +
+					'(SELECT s.raw_string FROM jid s WHERE s._id = o.sender_jid_row_id) AS revoked_sender, ' +
+					'r.admin_jid_row_id, r.revoke_timestamp FROM message o INDEXED BY engine_message_revoked_chat_idx ' +
+					'CROSS JOIN message_revoked r ON r.message_row_id = o._id AND r.revoked_key_id = o.key_id ' +
+					'CROSS JOIN message m INDEXED BY message_natural_key_idx ON m.chat_row_id = ? ' +
+					'AND m.from_me = o.from_me AND m.key_id = o.key_id ' +
+					`WHERE o.chat_row_id = ? AND o.message_type = ${ANDROID_MESSAGE_TYPE.REVOKED}`
+			).all(chatRowId, otherRowId) as Array<
+				Hit & { revoked_sender: string | null; admin_jid_row_id: number | null; revoke_timestamp: number | null }
+			>
+			for (const hit of revoked) {
+				if (hit.message_type === ANDROID_MESSAGE_TYPE.REVOKED || targets.has(hit._id)) continue
+				if (!this.mayBeSameSender(hit.revoked_sender, hit.sender)) continue
+				if (hit.from_me === 0 && revokeDropsOld(hit.revoke_timestamp, hit.timestamp)) continue
+				target(hit, hit.admin_jid_row_id, hit.revoke_timestamp ?? 0)
+			}
+		}
+
+		if (pending.unmatched && chatRowId !== null) {
+			const unmatched = this.rangeStatement(
+				'SELECT m._id, m.from_me, m.key_id, m.timestamp, m.message_type, ' +
+					'(SELECT s.raw_string FROM jid s WHERE s._id = m.sender_jid_row_id) AS sender, ' +
+					'u.revoke_timestamp, u.admin_jid, u.drop_old_or_terminal FROM engine_unmatched_revoke u ' +
+					'CROSS JOIN message m INDEXED BY message_natural_key_idx ON m.chat_row_id = ? ' +
+					'AND m.from_me = u.from_me AND m.key_id = u.key_id WHERE u.chat_jid = ? ORDER BY u.rowid'
+			).all(chatRowId, other) as Array<
+				Hit & { revoke_timestamp: number; admin_jid: string | null; drop_old_or_terminal: number }
+			>
+			for (const hit of unmatched) {
+				if (hit.message_type === ANDROID_MESSAGE_TYPE.REVOKED || targets.has(hit._id)) continue
+				if (hit.drop_old_or_terminal === 1 && revokeDropsOld(hit.revoke_timestamp, hit.timestamp)) continue
+				target(hit, hit.admin_jid ? this.jidMap.resolveJidRowId(hit.admin_jid) : null, hit.revoke_timestamp)
+			}
+		}
+
+		if (pending.unmatched) this.rangeStatement('DELETE FROM engine_unmatched_revoke WHERE chat_jid = ?').run(other)
+		if (targets.size) this.revokeRows([...targets.values()])
+		return [...keys.values()].map(({ senders, ...key }) =>
+			senders.every(sender => !!sender)
+				? { ...key, remoteResources: [...new Set(senders.flatMap(sender => this.senderShareForms(sender!)))] }
+				: key
+		)
+	}
+
+	/**
+	 * The `remote_resource` forms of a share of `sender`: the jid as recorded,
+	 * its user identity and the identity's other PN/LID form by the current
+	 * `jid_map` pair, each with its hosted form (a share keeps the participant its
+	 * message carried), as processMessage forms them for a revoke.
+	 */
+	private senderShareForms(sender: string): string[] {
+		const forms = new Set([sender, ...this.chatAliasForms(senderIdentityOf(sender))])
+		for (const form of [...forms]) {
+			const hosted = hostedChatCounterpart(form)
+			if (hosted) forms.add(hosted)
+		}
+
+		return [...forms]
 	}
 
 	private deleteMessageRows(rowIds: number[]): void {
@@ -2980,7 +3299,7 @@ export class MessageStoreBackend implements ChatRowResolver {
  * durable, the engine's counterpart of the app's jid_map observers). A drain
  * runs its first page synchronously and the following ones on later turns of
  * the event loop. Call it after the {@link MessageStoreBackend.onMessagesDeleted}
- * listeners are registered, so they hear the rows the first drain removes.
+ * listeners are registered, so they hear the rows the first drain removes or revokes.
  * Best-effort: a failure is logged, and the queued rows stay for the next
  * drain. Returns the unsubscribe function.
  */
@@ -3000,7 +3319,7 @@ export const reconcileTombstonesOnLearnedPairs = (
 				setImmediate(drain)
 			}
 		} catch (err) {
-			logger?.warn({ err }, 'failed to reconcile msgstore delete tombstones with learned PN/LID pairs')
+			logger?.warn({ err }, 'failed to reconcile msgstore delete tombstones and revokes with learned PN/LID pairs')
 		}
 	}
 
