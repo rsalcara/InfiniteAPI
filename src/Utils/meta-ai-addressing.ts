@@ -6,9 +6,11 @@ import { jidDecode, jidEncode } from '../WABinary/jid-utils'
  * 13135550000–13135559999 and 13165550000–13165550099 (`isJidBot`).
  *
  * The app addresses a bot by its FBID `@bot` JID: a 1:1 send swaps the bot's phone device for its
- * `@bot` primary device before encrypting (`Jids/convertPNJidtoBotJidIfExists`, Business
- * `X/C19I.java:334`, Consumer `X/C25561Au.java:342`), and the Signal session address comes from
- * that device JID unchanged (recipient type 3, Business `X/AbstractC28492ChL.java:70-75`).
+ * `@bot` primary device before encrypting (`AbstractC13030hv.A02`, Business
+ * `X/AbstractC13030hv.java:36`, called from `X/C19I.java:334`, `:376` and `:413`; Consumer
+ * `AbstractC19950u6.A02`, called from `X/C25561Au.java:342`, `:388` and `:429`), and the Signal
+ * session address comes from that device JID unchanged (recipient type 3, Business
+ * `X/AbstractC28492ChL.java:70-75`).
  */
 export const BOT_PHONE_TO_FBID: Readonly<Record<string, string>> = {
 	'13135550002': '867051314767696',
@@ -259,7 +261,9 @@ export const META_AI_BOTS: Readonly<Record<MetaAiVariant, { botJid: string; phon
 
 /**
  * A bot phone JID (`@s.whatsapp.net` or `@c.us`) → the bot's primary `@bot` JID, as the app's
- * `Jids/convertPNJidtoBotJidIfExists`. Any other JID is returned unchanged.
+ * `Jids/convertPNJidtoBotJidIfExists` (Business `X/AbstractC02670Cj.java:323` for a device,
+ * returning the bot's primary device, and `:349` for a user; Consumer `X/C0DS.java:326`, `:360`).
+ * Any other JID is returned unchanged.
  */
 export const convertBotPhoneJidToBotJid = (jid: string): string => {
 	const decoded = jidDecode(jid)
@@ -268,7 +272,10 @@ export const convertBotPhoneJidToBotJid = (jid: string): string => {
 	return fbid ? jidEncode(fbid, 'bot') : jid
 }
 
-/** A bot `@bot` JID → its phone JID, as the app's `Jids/convertBotJidtoPnJid`. Any other JID is returned unchanged. */
+/**
+ * A bot `@bot` JID → its phone JID, as the app's `Jids/convertBotJidtoPnJid` (Business
+ * `X/AbstractC02670Cj.java:336`; Consumer `X/C0DS.java:343`). Any other JID is returned unchanged.
+ */
 export const convertBotJidToPhoneJid = (jid: string): string => {
 	const decoded = jidDecode(jid)
 	if (decoded?.server !== 'bot') return jid

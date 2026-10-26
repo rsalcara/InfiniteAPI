@@ -768,6 +768,38 @@ for (const multi of [false, true])
 				expect(await p.me.validateSession(AI_BOTS.business)).toMatchObject({ exists: false })
 			})
 
+			// The legacy reply-button encrypt (`useLegacyLock`) skips the record lock, and must keep a bot on
+			// its @bot address too: a bot outside the app's list, with a phone pair stored for its digits,
+			// used to be looked up as a phone there and find no session (PR #56 review).
+			it.each(drivers.flatMap(driver => [[driver, 'no phone pair'] as const, [driver, 'a phone pair'] as const]))(
+				'%s: the legacy encrypt keeps a bot outside the known list on its @bot address, with %s for its digits',
+				async (driver, digits) => {
+					const p = await pair(driver, multi)
+					const botJid = '555000000000005@bot'
+					if (digits === 'a phone pair') {
+						await p.me.lidMapping.storeLIDPNMappings([
+							{ lid: '100000000000005@lid', pn: '555000000000005@s.whatsapp.net' }
+						])
+					}
+
+					const asked: string[] = []
+					for (const method of ['getLIDForPN', 'getKnownLIDForPN'] as const) {
+						const original = p.me.lidMapping[method].bind(p.me.lidMapping)
+						jest.spyOn(p.me.lidMapping, method).mockImplementation(async (pn: string) => {
+							asked.push(pn)
+							return original(pn)
+						})
+					}
+
+					const bot = await aiBot(p, botJid)
+					const legacy = await p.me.encryptMessage({ jid: botJid, data: Buffer.from('legacy'), useLegacyLock: true })
+					expect(await bot.reads(legacy)).toBe('legacy')
+					expect(await bot.reads(await encrypt(p.me, botJid, 'ordinary'))).toBe('ordinary')
+					jest.restoreAllMocks()
+					expect(asked.filter(pn => pn.startsWith('555000000000005'))).toEqual([])
+				}
+			)
+
 			it.each(drivers)(
 				'%s: a pair stored before an encrypt takes its lock moves the encrypt to the LID row (R3-02)',
 				async driver => {

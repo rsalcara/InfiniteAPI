@@ -17,7 +17,7 @@ import { isKnownBotFbid } from '../Utils/meta-ai-addressing'
 import { createLIDMappingStoreWithSqlite } from '../Utils/multi-db-sqlite/factories'
 import { metrics } from '../Utils/prometheus-metrics.js'
 import { withLibsignalDiagnosticCapture } from '../Utils/suppress-libsignal-logs'
-import { isAnyLidUser, isAnyPnUser, jidDecode, transferDevice, WAJIDDomains } from '../WABinary'
+import { isAnyLidUser, isAnyPnUser, isJidMetaAI, jidDecode, transferDevice, WAJIDDomains } from '../WABinary'
 import type { SenderKeyStore } from './Group/group_cipher'
 import { SenderKeyName } from './Group/sender-key-name'
 import { SenderKeyRecord } from './Group/sender-key-record'
@@ -46,7 +46,10 @@ import { reconcileMigratedSession } from './session-reconcile'
  *
  * A bot is addressed by its FBID `@bot` JID, as the app keys its session (recipient type 3, Business
  * `X/AbstractC28492ChL.java:70-75`): it has no PN/LID pair, so its address is returned as it is.
- * Its address has a phone's shape (`fbid.device`), so the FBID is told apart by `isBotSignalUser`.
+ * Its address has a phone's shape (`fbid.device`), so a bot the app knows (`isKnownBotFbid`) is
+ * returned here, and the repository's entry points take the address of any `@bot` JID as it is,
+ * without calling this resolver (`isJidMetaAI`): the JID of each call decides, and nothing is
+ * remembered that could change how a phone with the same digits resolves later (PR #56 review).
  */
 async function resolveSignalAddressId(
 	id: string,
@@ -62,7 +65,7 @@ async function resolveSignalAddressId(
 	const domainType = parseInt(domainType_ || '0')
 
 	if (domainType === WAJIDDomains.LID || domainType === WAJIDDomains.HOSTED_LID) return id
-	if (domainType === WAJIDDomains.WHATSAPP && isBotSignalUser(user!)) return id
+	if (domainType === WAJIDDomains.WHATSAPP && isKnownBotFbid(user!)) return id
 
 	const pnJid = `${user!}${device !== '0' ? `:${device}` : ''}@${domainType === WAJIDDomains.HOSTED ? 'hosted' : 's.whatsapp.net'}`
 	// `localOnly` (decrypt/receive path, audit R8): never fire a USync on a
@@ -79,15 +82,6 @@ async function resolveSignalAddressId(
 
 /** The resolver Signal storage uses, for tests of its bot and PN/LID cases. */
 export const resolveSignalAddressIdForTests = resolveSignalAddressId
-
-/**
- * FBIDs of bots this process addressed by their `@bot` JID (`jidToSignalProtocolAddress`), besides
- * the ones the app knows (`isKnownBotFbid`). Bots are few, so the set stays small.
- */
-const addressedBotFbids = new Set<string>()
-
-/** Whether the user of a phone-shaped Signal address is a bot FBID. */
-const isBotSignalUser = (user: string) => isKnownBotFbid(user) || addressedBotFbids.has(user)
 
 /**
  * How many times an encrypt follows its session address moving (a PN/LID pair stored while it
@@ -629,7 +623,9 @@ export function makeLibSignalRepository(
 			// emit a USync IQ; the pinned storage below makes this the ONLY PN->LID
 			// resolution during the decrypt (loadSession/storeSession/saveIdentity
 			// all reuse `wireJid`).
-			const wireJid = await resolveSignalAddressId(addrStr, lidMapping, { localOnly: true })
+			const wireJid = isJidMetaAI(jid)
+				? addrStr
+				: await resolveSignalAddressId(addrStr, lidMapping, { localOnly: true })
 
 			// Pin the resolver for every internal storage call so they all hit `wireJid`.
 			const pinnedStorage = pinResolutionForStorage(addrStr, wireJid)
@@ -692,7 +688,11 @@ export function makeLibSignalRepository(
 
 		async encryptMessage({ jid, data, useLegacyLock }) {
 			const addr = jidToSignalProtocolAddress(jid)
-			const cipher = new libsignal.SessionCipher(storage, addr)
+			const rawAddr = addr.toString()
+			// A bot's `@bot` address is used as it is, on the legacy path below too (see
+			// `resolveSignalAddressId`); PR #56 review.
+			const isBot = isJidMetaAI(jid)
+			const cipher = new libsignal.SessionCipher(isBot ? pinResolutionForStorage(rawAddr, rawAddr) : storage, addr)
 
 			// WORKAROUND (Stage 2 #2572 regression — 2026-05-25): direct legacy
 			// text-only buttons set `useLegacyLock` to preserve their proven
@@ -738,8 +738,7 @@ export function makeLibSignalRepository(
 			// variants serialize under one session record. It is the storage's own
 			// resolution (`resolveSignalAddressId`: PN→LID, a bot `@bot` address as
 			// it is), since the pinned storage below skips it (re-audit F55-R3-01).
-			const rawAddr = addr.toString()
-			let wireAddr = await resolveSignalAddressId(rawAddr, lidMapping)
+			let wireAddr = isBot ? rawAddr : await resolveSignalAddressId(rawAddr, lidMapping)
 			for (let attempt = 1; ; attempt++) {
 				const locked = wireAddr
 				const outcome = await parsedKeys.transactWith({ records: [{ type: 'session', id: locked }] }, async () => {
@@ -749,7 +748,7 @@ export function makeLibSignalRepository(
 					// copy nothing uses any more and leave the LID one to send the same
 					// message key again (re-audit F55-R3-02). Local lookup only: the
 					// resolution above already ran any USync.
-					const current = await resolveSignalAddressId(rawAddr, lidMapping, { localOnly: true })
+					const current = isBot ? locked : await resolveSignalAddressId(rawAddr, lidMapping, { localOnly: true })
 					if (current !== locked) return { moved: current }
 					// Load and store on the row the lock covers (re-audit F55-R2-02), as
 					// decryptMessage pins its storage: the plain storage resolves on every
@@ -800,7 +799,7 @@ export function makeLibSignalRepository(
 
 		async getSessionInfo(jid) {
 			const addr = jidToSignalProtocolAddress(jid).toString()
-			const session = (await storage.loadSession(addr)) as {
+			const session = (await storage.loadSession(addr, isJidMetaAI(jid))) as {
 				getOpenSession?: () => { indexInfo?: { baseKey?: Buffer }; registrationId?: number } | undefined
 			} | null
 			if (!session) {
@@ -830,7 +829,9 @@ export function makeLibSignalRepository(
 			const addr = jidToSignalProtocolAddress(jid)
 			const canonicalJid = await resolveCanonicalJid(jid)
 			const canonicalAddr = jidToSignalProtocolAddress(canonicalJid).toString()
-			const cipher = new libsignal.SessionBuilder(storage, addr)
+			// A bot's `@bot` address is used as it is (see `resolveSignalAddressId`).
+			const builderStorage = isJidMetaAI(jid) ? pinResolutionForStorage(addr.toString(), addr.toString()) : storage
+			const cipher = new libsignal.SessionBuilder(builderStorage, addr)
 			return parsedKeys.transactWith({ records: [{ type: 'session', id: canonicalAddr }] }, async () => {
 				// libsignal runtime accepts an absent prekey (initOutgoing checks `device.preKey && ...`)
 				// but the bundled .d.ts marks it required. Retry-receipt bundles can legitimately
@@ -848,7 +849,7 @@ export function makeLibSignalRepository(
 		async validateSession(jid: string) {
 			try {
 				const addr = jidToSignalProtocolAddress(jid)
-				const session = await storage.loadSession(addr.toString())
+				const session = await storage.loadSession(addr.toString(), isJidMetaAI(jid))
 
 				if (!session) {
 					return { exists: false, reason: 'no session' }
@@ -1235,7 +1236,6 @@ const jidToSignalProtocolAddress = (jid: string): libsignal.ProtocolAddress => {
 
 	const signalUser = domainType !== WAJIDDomains.WHATSAPP ? `${user}_${domainType}` : user
 	const finalDevice = device || 0
-	if (server === 'bot') addressedBotFbids.add(user)
 
 	if (device === 99 && decoded.server !== 'hosted' && decoded.server !== 'hosted.lid') {
 		throw new Error('Unexpected non-hosted device JID with device 99. This ID seems invalid. ID:' + jid)
