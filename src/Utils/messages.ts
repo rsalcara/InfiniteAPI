@@ -34,7 +34,7 @@ import type {
 	WATextMessage
 } from '../Types'
 import { WAMessageStatus, WAProto } from '../Types'
-import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
+import { isAnyLidUser, isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
 import { sha256 } from './crypto'
 import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics'
 import type { ILogger } from './logger'
@@ -473,6 +473,16 @@ export const prepareDisappearingMessageSettingContent = (ephemeralExpiration?: n
  * @param message the message to forward
  * @param options.forceForward will show the message as forwarded even if it is from you
  */
+/** Content types whose payload is bound to a per-message secret (votes, RSVPs). */
+const FORWARD_SECRET_CONTENT_TYPES = new Set<keyof proto.IMessage>([
+	'pollCreationMessage',
+	'pollCreationMessageV2',
+	'pollCreationMessageV3',
+	'pollCreationMessageV5',
+	'pollCreationMessageV6',
+	'eventMessage'
+])
+
 export const generateForwardMessageContent = (message: WAMessage, forceForward?: boolean) => {
 	let content = message.message
 	if (!content) {
@@ -487,7 +497,20 @@ export const generateForwardMessageContent = (message: WAMessage, forceForward?:
 
 	content = proto.Message.decode(proto.Message.encode(content).finish())
 
-	let key = Object.keys(content)[0] as keyof proto.IMessage
+	// A forward is a new message: the original's messageContextInfo (its message
+	// secret, device list metadata, reporting token) belongs to the original and
+	// is never relayed. Decoding returns fields in field-number order, so the
+	// content node must be found by type, not by position: messageContextInfo
+	// (field 35) precedes ptvMessage, pollCreationMessageV3, eventMessage, …
+	delete content.messageContextInfo
+	let key = getContentType(content)
+	if (!key) {
+		throw new Boom('unable to determine message content type', { statusCode: 400 })
+	}
+
+	if (FORWARD_SECRET_CONTENT_TYPES.has(key)) {
+		content.messageContextInfo = { messageSecret: randomBytes(32) }
+	}
 
 	let score = (content?.[key] as { contextInfo: proto.IContextInfo })?.contextInfo?.forwardingScore || 0
 	score += message.key.fromMe && !forceForward ? 0 : 1
@@ -2295,6 +2318,39 @@ export const generateWAMessageContent = async (
 	return WAProto.Message.create(m)
 }
 
+/**
+ * Identity that authors our own message when it is quoted: the LID when the
+ * quoted chat is LID-addressed, otherwise undefined (the PN `userJid` applies).
+ * The key decides first (its addressing mode, or any LID among the JIDs and
+ * their alternates — a direct send routed over LID keeps the PN in `remoteJid`
+ * and the wire LID in `remoteJidAlt`); `chatAddressingMode` is how the quoted
+ * chat is addressed when the key does not tell.
+ */
+export const resolveQuotedSelfJid = (
+	quotedKey: WAMessageKey,
+	meLid: string | null | undefined,
+	chatAddressingMode?: string
+): string | undefined => {
+	if (!quotedKey.fromMe || !meLid) {
+		return undefined
+	}
+
+	let lidAddressed: boolean
+	if (quotedKey.addressingMode === 'lid' || quotedKey.addressingMode === 'pn') {
+		lidAddressed = quotedKey.addressingMode === 'lid'
+	} else if (
+		[quotedKey.participant, quotedKey.participantAlt, quotedKey.remoteJid, quotedKey.remoteJidAlt].some(jid =>
+			isAnyLidUser(jid || undefined)
+		)
+	) {
+		lidAddressed = true
+	} else {
+		lidAddressed = chatAddressingMode === 'lid'
+	}
+
+	return lidAddressed ? jidNormalizedUser(meLid) : undefined
+}
+
 export const generateWAMessageFromContent = (
 	jid: string,
 	message: WAMessageContent,
@@ -2320,8 +2376,11 @@ export const generateWAMessageFromContent = (
 	const { quoted, userJid } = options
 
 	if (quoted && !isJidNewsletter(jid)) {
+		// Our own quoted message is authored by the identity the chat addresses us
+		// by: the LID in LID-addressed groups/chats (the same identity the relay
+		// encrypts group messages as), the PN otherwise.
 		const participant = quoted.key.fromMe
-			? userJid // TODO: Add support for LIDs
+			? options.quotedSelfJid || userJid
 			: quoted.participant || quoted.key.participant || quoted.key.remoteJid
 
 		let quotedMsg = normalizeMessageContent(quoted.message)

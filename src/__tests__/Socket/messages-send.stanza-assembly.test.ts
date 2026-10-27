@@ -2357,3 +2357,65 @@ describe('messages-send group recipient count (additive)', () => {
 		expect('recipientCount' in sent!).toBe(false)
 	})
 })
+
+describe('messages-send quoted self author follows the relay metadata selection', () => {
+	const groupMeta = (mode: 'lid' | 'pn', participants: unknown = [{ id: mode === 'lid' ? remoteLid : remotePn }]) => ({
+		id: groupJid,
+		participants,
+		addressingMode: mode
+	})
+
+	const sendOwnQuote = async (input: {
+		fresh: 'lid' | 'pn'
+		cache?: ReturnType<typeof groupMeta>
+		useCachedGroupMetadata?: boolean
+	}) => {
+		const fake = makeFakeSocket()
+		activeFakeSocket = fake.sock
+		fake.sock.groupMetadata = (async () => groupMeta(input.fresh)) as any
+		const socket = makeMessagesSocket({
+			...makeConfig(fake.sock.authState),
+			cachedGroupMetadata: async () => input.cache
+		} as any)
+		try {
+			const sent = await socket.sendMessage(groupJid, { text: 'reply' }, {
+				...(input.useCachedGroupMetadata === undefined ? {} : { useCachedGroupMetadata: input.useCachedGroupMetadata }),
+				quoted: { key: { remoteJid: groupJid, fromMe: true, id: 'ORIGINAL' }, message: { conversation: 'original' } }
+			} as any)
+			const stanza = fake.sent.find(node => node.tag === 'message')
+			return {
+				quote: sent?.message?.extendedTextMessage?.contextInfo?.participant,
+				addressingMode: stanza?.attrs?.addressing_mode
+			}
+		} finally {
+			await fake.sock.end()
+		}
+	}
+
+	const selfFor = (mode: string | undefined) => (mode === 'lid' ? ownLid : ownPn)
+
+	it.each(['lid', 'pn'] as const)(
+		'ignores the cache like the relay when useCachedGroupMetadata is false (fresh %s)',
+		async fresh => {
+			const result = await sendOwnQuote({
+				fresh,
+				cache: groupMeta(fresh === 'lid' ? 'pn' : 'lid'),
+				useCachedGroupMetadata: false
+			})
+			expect(result.addressingMode).toBe(fresh)
+			expect(result.quote).toBe(selfFor(result.addressingMode))
+		}
+	)
+
+	it('uses a cache that holds a participant list, as the relay does by default', async () => {
+		const result = await sendOwnQuote({ fresh: 'pn', cache: groupMeta('lid') })
+		expect(result.addressingMode).toBe('lid')
+		expect(result.quote).toBe(ownLid)
+	})
+
+	it('falls back to fresh metadata when the cache has no participant list', async () => {
+		const result = await sendOwnQuote({ fresh: 'pn', cache: groupMeta('lid', null) })
+		expect(result.addressingMode).toBe('pn')
+		expect(result.quote).toBe(ownPn)
+	})
+})

@@ -56,6 +56,7 @@ import {
 	normalizeMessageContent,
 	parseAndInjectE2ESessions,
 	resolveDirectRecipientWireJid,
+	resolveQuotedSelfJid,
 	runDetached,
 	runDirectRecipientPreflight,
 	safeCacheSet,
@@ -3558,6 +3559,63 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		}
 	})
 
+	/**
+	 * Our identity as author of our own quoted message. When the key does not say
+	 * how the quoted chat addresses us, the relay's own routing decides: a group's
+	 * addressing mode (default 'lid' when the metadata cannot be read), or for a
+	 * direct chat the peer's known LID (`resolveDirectRecipientWireJid` routes a
+	 * PN chat over LID whenever a mapping exists). The group metadata is selected
+	 * exactly as `relayMessage` selects it, so quote and stanza agree.
+	 */
+	const resolveQuotedSelfJidForSend = async (
+		quoted: WAMessage,
+		useCachedGroupMetadata: boolean | undefined
+	): Promise<string | undefined> => {
+		const meLid = authState.creds.me?.lid
+		const quotedKey = quoted.key
+		if (!quotedKey?.fromMe || !meLid) {
+			return undefined
+		}
+
+		const fromKey = resolveQuotedSelfJid(quotedKey, meLid)
+		const chatJid = quotedKey.remoteJid
+		if (fromKey || quotedKey.addressingMode === 'pn' || !chatJid) {
+			return fromKey
+		}
+
+		if (isJidGroup(chatJid)) {
+			let addressingMode: string | undefined
+			try {
+				// relayMessage: the cache only when not disabled (`useCachedGroupMetadata !== false`)
+				// and only if it holds a participant list; otherwise fresh metadata.
+				let metadata =
+					useCachedGroupMetadata !== false && cachedGroupMetadata ? await cachedGroupMetadata(chatJid) : undefined
+				if (!metadata || !Array.isArray(metadata.participants)) {
+					metadata = await groupMetadata(chatJid)
+				}
+
+				addressingMode = metadata?.addressingMode
+			} catch (error) {
+				logger.debug({ error, chatJid }, 'quoted group addressing mode unavailable; using the relay default')
+			}
+
+			return resolveQuotedSelfJid(quotedKey, meLid, addressingMode || 'lid')
+		}
+
+		if (isAnyPnUser(chatJid)) {
+			let peerLid: string | null | undefined
+			try {
+				peerLid = await getLIDForPN(jidNormalizedUser(chatJid))
+			} catch (error) {
+				logger.debug({ error, chatJid }, 'quoted direct chat LID mapping unavailable; keeping the PN author')
+			}
+
+			return resolveQuotedSelfJid(quotedKey, meLid, isAnyLidUser(peerLid || undefined) ? 'lid' : 'pn')
+		}
+
+		return fromKey
+	}
+
 	const messageSocket = {
 		...sock,
 		getGroupReceiptAggregate: (key: WAMessageKey) => groupReceiptAggregates.get(key),
@@ -4054,9 +4112,13 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 							}
 						}
 					: options
+				const quotedSelfJid = messageOptions.quoted
+					? await resolveQuotedSelfJidForSend(messageOptions.quoted, options.useCachedGroupMetadata)
+					: undefined
 				const fullMsg = await generateWAMessage(jid, effectiveContent, {
 					logger,
 					userJid,
+					quotedSelfJid,
 					getUrlInfo: text =>
 						getUrlInfo(text, {
 							thumbnailWidth: linkPreviewImageThumbnailWidth,

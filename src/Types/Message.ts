@@ -1348,6 +1348,11 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
 }
 export type MessageGenerationOptionsFromContent = MiscMessageGenerationOptions & {
 	userJid: string
+	/**
+	 * Author of our own quoted message as the quoted chat addresses us (our LID in
+	 * LID-addressed chats). Resolved by `sendMessage`; falls back to `userJid`.
+	 */
+	quotedSelfJid?: string
 }
 
 export type WAMediaUploadFunction = (
