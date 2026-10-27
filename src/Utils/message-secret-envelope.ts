@@ -61,6 +61,45 @@ export const encryptWithMessageSecretKey = (plaintext: Uint8Array, key: Uint8Arr
 	return { iv, payload: aesEncryptGCM(plaintext, key, iv, new Uint8Array(0)) }
 }
 
+export type EventResponseCryptoContext = {
+	/** Client-visible ID of the event creation message. */
+	eventMsgId: string
+	/** `messageContextInfo.messageSecret` of the event creation message. */
+	eventEncKey: Uint8Array
+	/** Full jid of the event creator, in the same addressing as the responder. */
+	eventCreatorJid: string
+	/** Full jid of the responder, in the same addressing as the creator. */
+	responderJid: string
+}
+
+/**
+ * Inverse of `decryptEventResponse`. Android's helper (purpose "Event Response")
+ * derives the key from `eventMsgId || creator || responder || purpose || 0x01`
+ * over full jids and authenticates `eventMsgId \0 responder`, unlike the
+ * comment/reaction envelopes above. Android pairs creator and responder in one
+ * addressing (phone numbers in 1:1 chats, LID↔LID in a LID group) and its
+ * receiver tries the pair it got and then the other one. The engine sends the
+ * phone-number pair and its receive path tries both, so either side interoperates.
+ */
+export const encryptEventResponse = (
+	response: proto.Message.IEventResponseMessage,
+	{ eventMsgId, eventEncKey, eventCreatorJid, responderJid }: EventResponseCryptoContext
+) => {
+	assertMessageSecret(eventEncKey)
+	const info = Buffer.concat([
+		Buffer.from(eventMsgId),
+		Buffer.from(eventCreatorJid),
+		Buffer.from(responderJid),
+		Buffer.from('Event Response'),
+		Buffer.from([1])
+	])
+	const key = hmacSign(info, hmacSign(eventEncKey, new Uint8Array(MESSAGE_SECRET_LENGTH), 'sha256'), 'sha256')
+	const iv = randomBytes(AES_IV_LENGTH)
+	const plaintext = proto.Message.EventResponseMessage.encode(response).finish()
+	const aad = Buffer.from(`${eventMsgId}\u0000${responderJid}`)
+	return { encIv: iv, encPayload: aesEncryptGCM(plaintext, key, iv, aad) }
+}
+
 export const decryptWithMessageSecretKey = (ciphertext: Uint8Array, key: Uint8Array, iv: Uint8Array) =>
 	aesDecryptGCM(ciphertext, key, iv, new Uint8Array(0))
 

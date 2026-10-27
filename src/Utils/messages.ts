@@ -38,7 +38,12 @@ import { isAnyLidUser, isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNor
 import { sha256 } from './crypto'
 import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics'
 import type { ILogger } from './logger'
-import { assertMessageSecret, deriveMessageSecretKey, encryptWithMessageSecretKey } from './message-secret-envelope'
+import {
+	assertMessageSecret,
+	deriveMessageSecretKey,
+	encryptEventResponse,
+	encryptWithMessageSecretKey
+} from './message-secret-envelope'
 import {
 	downloadContentFromMessage,
 	encryptedStream,
@@ -160,6 +165,17 @@ const MessageTypeProto = {
 	sticker: WAProto.Message.StickerMessage,
 	document: WAProto.Message.DocumentMessage
 } as const
+
+const eventResponseType = (response: string) => {
+	switch (response) {
+		case 'going':
+			return proto.Message.EventResponseMessage.EventResponseType.GOING
+		case 'not_going':
+			return proto.Message.EventResponseMessage.EventResponseType.NOT_GOING
+		case 'maybe':
+			return proto.Message.EventResponseMessage.EventResponseType.MAYBE
+	}
+}
 
 const rawUserFromJid = (jid: string | null | undefined, fieldName: string): string => {
 	const normalized = jid ? jidNormalizedUser(jid) : undefined
@@ -1866,6 +1882,15 @@ export const generateWAMessageContent = async (
 			{ expectedImageCount, expectedVideoCount, totalItems: medias.length },
 			'Album message validated - sending will be handled by relayMessage'
 		)
+	} else if (hasNonNullishProperty(message, 'albumRoot')) {
+		const { expectedImageCount, expectedVideoCount } = message.albumRoot
+		const counts = [expectedImageCount, expectedVideoCount]
+		const total = expectedImageCount + expectedVideoCount
+		if (!counts.every(count => Number.isInteger(count) && count >= 0) || total < 2 || total > 10) {
+			throw new Boom('albumRoot expects 2 to 10 images and videos in total', { statusCode: 400 })
+		}
+
+		m.albumMessage = WAProto.Message.AlbumMessage.create({ expectedImageCount, expectedVideoCount })
 	} else if (hasNonNullishProperty(message, 'text')) {
 		// Normal text message processing
 		const extContent = { text: message.text } as WATextMessage
@@ -2146,6 +2171,57 @@ export const generateWAMessageContent = async (
 		m.eventMessage.extraGuestsAllowed = message.event.extraGuestsAllowed
 		m.eventMessage.isScheduleCall = message.event.isScheduleCall ?? false
 		m.eventMessage.location = message.event.location
+	} else if (hasNonNullishProperty(message, 'eventResponse')) {
+		const rsvp = message.eventResponse
+		const eventKey = rsvp.eventKey
+		if (!eventKey?.id) {
+			throw new Boom('eventResponse.eventKey.id is required', { statusCode: 400 })
+		}
+
+		const response = eventResponseType(rsvp.response)
+		if (response === undefined) {
+			throw new Boom('eventResponse.response must be going, not_going or maybe', { statusCode: 400 })
+		}
+
+		if (rsvp.eventMessageSecret?.length !== 32) {
+			throw new Boom('eventResponse.eventMessageSecret must be the 32-byte messageSecret of the event', {
+				statusCode: 400
+			})
+		}
+
+		const extraGuestCount = rsvp.extraGuestCount ?? 0
+		if (!Number.isInteger(extraGuestCount) || extraGuestCount < 0) {
+			throw new Boom('eventResponse.extraGuestCount must be a non-negative integer', { statusCode: 400 })
+		}
+
+		const responderJid = rsvp.responderJid || (options as MessageGenerationOptions).userJid
+		const eventCreatorJid =
+			rsvp.eventCreatorJid || (eventKey.fromMe ? responderJid : eventKey.participant || eventKey.remoteJid)
+		if (!responderJid || !eventCreatorJid) {
+			throw new Boom('eventResponse requires the event creator and responder identities', { statusCode: 400 })
+		}
+
+		// Android always sets extraGuestCount (has-bit), then encrypts the bare
+		// EventResponseMessage and carries the creation key only on the envelope.
+		const { encIv, encPayload } = encryptEventResponse(
+			{ response, timestampMs: rsvp.timestampMs ?? Date.now(), extraGuestCount },
+			{
+				eventMsgId: eventKey.id,
+				eventEncKey: rsvp.eventMessageSecret,
+				eventCreatorJid: jidNormalizedUser(eventCreatorJid),
+				responderJid: jidNormalizedUser(responderJid)
+			}
+		)
+		m.encEventResponseMessage = WAProto.Message.EncEventResponseMessage.create({
+			eventCreationMessageKey: {
+				remoteJid: eventKey.remoteJid,
+				fromMe: eventKey.fromMe,
+				id: eventKey.id,
+				participant: eventKey.participant
+			},
+			encPayload,
+			encIv
+		})
 	} else if (hasNonNullishProperty(message, 'poll')) {
 		message.poll.selectableCount ||= 0
 		message.poll.toAnnouncementGroup ||= false

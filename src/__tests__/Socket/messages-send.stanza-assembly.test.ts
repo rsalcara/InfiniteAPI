@@ -25,7 +25,7 @@ import { unpadRandomMax16 } from '../../Utils/generics'
 import { clearMessageEchoCache, rememberMessageEcho } from '../../Utils/message-echo-cache'
 import { buildMsmsgCacheKey } from '../../Utils/meta-ai-msmsg'
 import { META_AI_PUBLIC_ALIAS } from '../../Utils/meta-ai-outbound'
-import { normalizeMessageJids } from '../../Utils/process-message'
+import { decryptEventResponse, normalizeMessageJids } from '../../Utils/process-message'
 import { getMessageReportingToken } from '../../Utils/reporting-utils'
 import { clearUsernameMap } from '../../Utils/username-map'
 import { encodeBinaryNode, isJidMetaAI, jidDecode } from '../../WABinary'
@@ -446,6 +446,77 @@ describe('messages-send stanza assembly', () => {
 			expect(fake.encryptions).toHaveLength(0)
 		} finally {
 			await socket.end(new Error('encrypted CAG reaction guard test completed'))
+		}
+	})
+
+	it('sends an album root alone under the caller id, typed as media like the app (DJJ/C1AK)', async () => {
+		const fake = makeFakeSocket()
+		activeFakeSocket = fake.sock
+		const socket = makeMessagesSocket(makeConfig(fake.sock.authState) as any)
+		try {
+			const sent = await socket.sendMessage(
+				remotePn,
+				{ albumRoot: { expectedImageCount: 2, expectedVideoCount: 1 } },
+				{ messageId: 'ALBUM-ROOT-1' }
+			)
+			expect(sent!.key.id).toBe('ALBUM-ROOT-1')
+			expect(sent!.message!.albumMessage).toMatchObject({ expectedImageCount: 2, expectedVideoCount: 1 })
+			const stanza = fake.sent.find(node => node.tag === 'message' && node.attrs.id === 'ALBUM-ROOT-1')
+			expect(stanza?.attrs.type).toBe('media')
+			await expect(
+				socket.sendMessage(remotePn, { albumRoot: { expectedImageCount: 1, expectedVideoCount: 0 } })
+			).rejects.toMatchObject({ output: { statusCode: 400 } })
+		} finally {
+			await socket.end(new Error('album root stanza test completed'))
+		}
+	})
+
+	it('sends an RSVP typed as event with the response meta, encrypted over PN identities (C6YE)', async () => {
+		const fake = makeFakeSocket()
+		activeFakeSocket = fake.sock
+		const socket = makeMessagesSocket(makeConfig(fake.sock.authState) as any)
+		try {
+			const secret = Buffer.alloc(32, 0x24)
+			// A LID-addressed group stores the event creator as a LID.
+			const eventKey = { remoteJid: groupJid, fromMe: false, id: 'EVENT-RSVP', participant: remoteLid }
+			const sent = await socket.sendMessage(groupJid, {
+				eventResponse: { eventKey, eventMessageSecret: secret, response: 'going', extraGuestCount: 1 }
+			})
+			const stanza = fake.sent.find(node => node.tag === 'message' && node.attrs.id === sent!.key.id)
+			expect(stanza?.attrs.type).toBe('event')
+			expect((stanza?.content as any[]).find(child => child.tag === 'meta')?.attrs).toMatchObject({
+				event_type: 'response'
+			})
+			const envelope = sent!.message!.encEventResponseMessage!
+			expect(envelope.eventCreationMessageKey).toMatchObject(eventKey)
+			const decrypted = decryptEventResponse(envelope, {
+				eventEncKey: secret,
+				eventMsgId: 'EVENT-RSVP',
+				eventCreatorJid: remotePn,
+				responderJid: ownPn
+			})
+			expect(decrypted.response).toBe(proto.Message.EventResponseMessage.EventResponseType.GOING)
+			expect(decrypted.extraGuestCount).toBe(1)
+		} finally {
+			await socket.end(new Error('RSVP stanza test completed'))
+		}
+	})
+
+	it('refuses an RSVP whose event creator has no known phone number, before any egress', async () => {
+		const fake = makeFakeSocket()
+		activeFakeSocket = fake.sock
+		const socket = makeMessagesSocket(makeConfig(fake.sock.authState) as any)
+		try {
+			const eventKey = { remoteJid: groupJid, fromMe: false, id: 'EVENT-RSVP', participant: '199999999999999@lid' }
+			await expect(
+				socket.sendMessage(groupJid, {
+					eventResponse: { eventKey, eventMessageSecret: Buffer.alloc(32, 0x24), response: 'maybe' }
+				})
+			).rejects.toMatchObject({ output: { statusCode: 400 } })
+			expect(fake.sent).toHaveLength(0)
+			expect(fake.encryptions).toHaveLength(0)
+		} finally {
+			await socket.end(new Error('RSVP mapping guard test completed'))
 		}
 	})
 

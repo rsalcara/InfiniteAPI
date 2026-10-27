@@ -410,6 +410,30 @@ export type EventMessageOptions = {
 	messageSecret?: Uint8Array<ArrayBufferLike>
 }
 
+/**
+ * An RSVP to an event. The public envelope is always `encEventResponseMessage`:
+ * the official clients encrypt the `EventResponseMessage` with the event's
+ * `messageContextInfo.messageSecret`, purpose "Event Response".
+ */
+export type EventResponseMessageOptions = {
+	/** Key of the event creation message being answered. */
+	eventKey: WAMessageKey
+	/** 32-byte secret from the event creation message's `messageContextInfo`. */
+	eventMessageSecret: Uint8Array
+	response: 'going' | 'not_going' | 'maybe'
+	/** Guests besides the responder. The official clients always send the field (0 when none). */
+	extraGuestCount?: number
+	/** Defaults to the send time. */
+	timestampMs?: number
+	/**
+	 * Phone-number identity of the event creator. Resolved by the send path from
+	 * `eventKey` when omitted; exposed for deterministic crypto tests.
+	 */
+	eventCreatorJid?: string
+	/** Phone-number identity of the responder. Resolved by the send path from the local account. */
+	responderJid?: string
+}
+
 type SharePhoneNumber = {
 	sharePhoneNumber: boolean
 }
@@ -1042,6 +1066,7 @@ export type AnyRegularMessageContent = (
 	  }
 	| AnyMediaMessageContent
 	| { event: EventMessageOptions }
+	| { eventResponse: EventResponseMessageOptions }
 	| ({
 			poll: PollMessageOptions
 	  } & Mentionable &
@@ -1226,6 +1251,15 @@ export type AnyRegularMessageContent = (
 			 * @internal Used internally by generateWAMessage
 			 */
 			album: AlbumMessageOptions
+	  }
+	| {
+			/**
+			 * Only the album root (`albumMessage`), sent with `sendMessage` under the
+			 * caller's `messageId`. For callers that reserve each message id before
+			 * transmitting: the items then go out one by one with `albumParentKey`
+			 * set to the root's key. `sendAlbumMessage` does both in one call.
+			 */
+			albumRoot: { expectedImageCount: number; expectedVideoCount: number }
 	  }
 	| {
 			/**

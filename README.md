@@ -104,6 +104,8 @@ import makeWASocket from '@whiskeysockets/baileys'
         - [Reaction Message](#reaction-message)
         - [Pin Message](#pin-message)
         - [Poll Message](#poll-message)
+        - [Album](#album)
+        - [Event Response (RSVP)](#event-response-rsvp)
     - [Sending with Link Preview](#sending-messages-with-link-previews)
     - [Media Messages](#media-messages)
         - [Gif Message](#gif-message)
@@ -661,6 +663,30 @@ await sock.sendMessage(
             values: ['Option 1', 'Option 2', ...],
             selectableCount: 1,
             toAnnouncementGroup: false // or true
+        }
+    }
+)
+```
+
+#### Album
+`sendAlbumMessage` sends the album root and its images/videos in one call. A caller that reserves each message id before transmitting can send them one by one instead: the root with `albumRoot`, then each item with `albumParentKey` set to the root's key.
+```ts
+const root = await sock.sendMessage(jid, { albumRoot: { expectedImageCount: 2, expectedVideoCount: 0 } }, { messageId: rootId })
+await sock.sendMessage(jid, { image: { url: './1.jpg' }, albumParentKey: root.key }, { messageId: firstItemId })
+await sock.sendMessage(jid, { image: { url: './2.jpg' }, albumParentKey: root.key }, { messageId: secondItemId })
+```
+
+#### Event Response (RSVP)
+Answers an event created with `event`. The response is encrypted with the event's `messageContextInfo.messageSecret`, like the official clients do; creator and responder identities are resolved to phone numbers by the send path.
+```ts
+await sock.sendMessage(
+    jid,
+    {
+        eventResponse: {
+            eventKey: eventMessage.key, // key of the event creation message
+            eventMessageSecret: eventMessage.message.messageContextInfo.messageSecret,
+            response: 'going', // 'going' | 'not_going' | 'maybe'
+            extraGuestCount: 0
         }
     }
 )

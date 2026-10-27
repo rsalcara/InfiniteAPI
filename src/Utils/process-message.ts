@@ -2081,39 +2081,77 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 	): Promise<void> => {
 		try {
 			const meIdNormalised = jidNormalizedUser(meId)
+			const meLidNormalised = meUser.lid ? jidNormalizedUser(meUser.lid) : undefined
+			// The sender pairs creator and responder in one addressing: phone numbers
+			// in 1:1 chats, while in a LID group it encrypts with its own LID and the
+			// creator's LID (ELF.A03). Android's receiver (ELF.A04) tries the pair it
+			// got and then the other addressing; so does this, phone numbers first.
+			// Only mappings already known are used: receiving never triggers a USync.
+			const forms = async (...jids: Array<string | null | undefined>): Promise<string[]> => {
+				const all = new Set<string>()
+				for (const jid of jids) {
+					if (!jid) continue
+					const normalized = jidNormalizedUser(jid)
+					all.add(normalized)
+					const pair = isLidUser(normalized)
+						? await signalRepository.lidMapping.getPNForLID(normalized)
+						: await signalRepository.lidMapping.getKnownLIDForPN(normalized)
+					if (pair) all.add(jidNormalizedUser(pair))
+				}
 
-			// all jids need to be PN
-			const eventCreatorKey = creationMsgKey.participant || creationMsgKey.remoteJid!
-			const eventCreatorPn = isLidUser(eventCreatorKey)
-				? await signalRepository.lidMapping.getPNForLID(eventCreatorKey)
-				: eventCreatorKey
-			if (!eventCreatorPn) {
-				logger?.warn(
-					{ messageKey: responseStanza.key, eventCreatorKey },
-					'processMessage: eventCreatorPn missing, skipping'
-				)
-				return
+				return [...all].sort((left, right) => Number(isLidUser(left)) - Number(isLidUser(right)))
 			}
 
-			const eventCreatorJid = getKeyAuthor(
-				{ remoteJid: jidNormalizedUser(eventCreatorPn), fromMe: meIdNormalised === eventCreatorPn },
-				meIdNormalised
-			)
+			const own = [meIdNormalised, meLidNormalised].filter((value): value is string => !!value)
+			const responders = responseStanza.key.fromMe
+				? own
+				: await forms(
+						getKeyAuthor(responseStanza.key, meIdNormalised),
+						responseStanza.key.participantAlt || responseStanza.key.remoteJidAlt
+					)
+			// The creation key is written from the responder's side: fromMe=true there is
+			// the responder's own event; otherwise its author is participant/chat (maybe us).
+			const eventCreatorKey = creationMsgKey.participant || creationMsgKey.remoteJid!
+			const creators = creationMsgKey.fromMe
+				? responseStanza.key.fromMe
+					? own
+					: responders
+				: own.some(jid => areJidsSameUser(jid, eventCreatorKey))
+					? own
+					: await forms(eventCreatorKey)
 
-			const responderJid = getKeyAuthor(responseStanza.key, meIdNormalised)
+			// Checked after the identity lookups, as before: a replay keeps awaiting them.
 			const eventEncKey = eventMsg?.messageContextInfo?.messageSecret
-
 			if (!eventEncKey) {
 				logger?.warn({ creationMsgKey }, 'event response: missing messageSecret for decryption')
 				return
 			}
 
-			const responseMsg = decryptEventResponse(encEventResponse, {
-				eventEncKey,
-				eventCreatorJid,
-				eventMsgId: creationMsgKey.id!,
-				responderJid
-			})
+			let responseMsg: proto.Message.EventResponseMessage | undefined
+			let err: unknown
+			for (const eventCreatorJid of creators) {
+				for (const responderJid of responders) {
+					try {
+						responseMsg = decryptEventResponse(encEventResponse, {
+							eventEncKey,
+							eventCreatorJid,
+							eventMsgId: creationMsgKey.id!,
+							responderJid
+						})
+						break
+					} catch (error) {
+						// another addressing pair: AES-GCM authentication rejects a wrong one
+						err = error
+					}
+				}
+
+				if (responseMsg) break
+			}
+
+			if (!responseMsg) {
+				logger?.warn({ err, creationMsgKey, creators, responders }, 'failed to decrypt event response')
+				return
+			}
 
 			const eventResponse = {
 				eventResponseMessageKey: responseStanza.key,

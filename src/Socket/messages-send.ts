@@ -556,6 +556,25 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			}
 		}
 
+		if ('eventResponse' in content && !!content.eventResponse) {
+			const rsvp = content.eventResponse
+			const eventKey = rsvp.eventKey
+			const responderJid = await resolveSecretCryptoJid(rsvp.responderJid, userJid)
+			const eventCreatorJid = await resolveSecretCryptoJid(
+				rsvp.eventCreatorJid || (eventKey?.fromMe ? responderJid : eventKey?.participant || eventKey?.remoteJid)
+			)
+			if (!responderJid || !eventCreatorJid) {
+				throw new Boom('LID→PN mapping required to send an encrypted event response is unavailable', {
+					statusCode: 400
+				})
+			}
+
+			return {
+				...content,
+				eventResponse: { ...rsvp, responderJid, eventCreatorJid }
+			}
+		}
+
 		if ('react' in content && !!content.react?.parentMessageSecret) {
 			const react = content.react
 			const targetKey = react.key
@@ -3465,8 +3484,15 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			return 'poll'
 		}
 
-		if (normalizedMessage.eventMessage) {
+		// Android (DJJ) types an RSVP like the event it answers.
+		if (normalizedMessage.eventMessage || normalizedMessage.encEventResponseMessage) {
 			return 'event'
+		}
+
+		// Android (DJJ) sends every message that is not a text message (DIV) as
+		// media; the album root (C1AK) has no media of its own.
+		if (normalizedMessage.albumMessage) {
+			return 'media'
 		}
 
 		if (getMediaType(normalizedMessage) !== '') {
@@ -4140,6 +4166,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 				})
 				fullMsg.senderSource = currentClientSenderSource()
 				const isEventMsg = 'event' in content && !!content.event
+				const isEventResponseMsg = 'eventResponse' in content && !!content.eventResponse
 				const isDeleteMsg = 'delete' in content && !!content.delete
 				const isEditMsg = 'edit' in content && !!content.edit
 				const isPinMsg = 'pin' in content && !!content.pin
@@ -4166,6 +4193,14 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						tag: 'meta',
 						attrs: {
 							event_type: 'creation'
+						}
+					} as BinaryNode)
+				} else if (isEventResponseMsg) {
+					// Android's event-response send path (C6YE) tags the stanza the same way.
+					additionalNodes.push({
+						tag: 'meta',
+						attrs: {
+							event_type: 'response'
 						}
 					} as BinaryNode)
 				}
