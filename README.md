@@ -1291,6 +1291,38 @@ await sock.updateGroupsAddPrivacy(value)
 const ephemeral = 86400
 await sock.updateDefaultDisappearingMode(ephemeral)
 ```
+### Read Default Disappearing Mode
+```ts
+const mode = await sock.fetchDefaultDisappearingMode() // { duration, timestamp } | undefined
+```
+### Any Privacy Category
+- Every category the app uses, with the values it offers for each (`PRIVACY_CATEGORY_VALUES`); anything else is rejected with a 400. `status` is the about text; who sees status updates is `statusview`.
+
+| Category | Values |
+|---|---|
+| `last`, `profile`, `status`, `cover_photo`, `pix`, `linked_profiles` | `all`, `contacts`, `contact_blacklist`, `none` |
+| `groupadd` | `all`, `contacts`, `contact_blacklist` |
+| `online` | `all`, `match_last_seen` |
+| `readreceipts` | `all`, `none` |
+| `calladd` | `all`, `known` |
+| `messages`, `dependentaccountmessages` | `all`, `contacts` |
+| `stickers` | `contacts`, `contact_allowlist`, `none` |
+| `statusview` | `contacts`, `contact_blacklist`, `contact_allowlist`, `none` |
+| `channelview` | `all`, `with_pin`, `none` |
+| `defense`, `channelcreation`, `groupcreation` | `off`, `on_standard` |
+
+```ts
+await sock.updatePrivacySetting('statusview', 'contacts')
+```
+### "My Contacts Except…" / "Only Share With…"
+- `contact_blacklist` and `contact_allowlist` always travel with their contact list, as the app sends them: the list is read, then the category goes with the contacts added and removed and the list's digest. Contacts can be phone numbers or LIDs; their other form comes from the local mapping only.
+```ts
+const list = await sock.fetchPrivacyList('last', 'contact_blacklist') // { category, value, dhash, users }
+await sock.updatePrivacyList('last', 'contact_blacklist', ['5511999999999@s.whatsapp.net'])
+```
+### Blocklist Events
+- `blocklist.set` carries the whole list after every blocklist GET (including the one on connection).
+- `blocklist.update` carries only changes: an `account_sync` item that changes nothing is not reported, and an item without `action` is a block.
 
 ## Broadcast Lists & Stories
 

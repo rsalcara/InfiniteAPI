@@ -20,6 +20,44 @@ export type WAPrivacyCallValue = 'all' | 'known'
 
 export type WAPrivacyMessagesValue = 'all' | 'contacts'
 
+/**
+ * Privacy categories the app reads and writes (`X/AbstractC63211Sez.java`).
+ * `status` is the about text; who sees status updates is `statusview`.
+ */
+export type WAPrivacyCategory =
+	| 'last'
+	| 'online'
+	| 'profile'
+	| 'status'
+	| 'readreceipts'
+	| 'groupadd'
+	| 'calladd'
+	| 'messages'
+	| 'statusview'
+	| 'stickers'
+	| 'pix'
+	| 'cover_photo'
+	| 'linked_profiles'
+	| 'defense'
+	| 'channelview'
+	| 'channelcreation'
+	| 'groupcreation'
+	| 'dependentaccountmessages'
+
+/** Values that travel with their contact list: "my contacts except…" and "only share with…". */
+export type WAPrivacyListValue = 'contact_blacklist' | 'contact_allowlist'
+
+/** One contact of a privacy list, in the forms the server returns. */
+export type WAPrivacyListUser = { jid?: string; pnJid?: string; username?: string }
+
+export type WAPrivacyList = {
+	category: WAPrivacyCategory
+	value: WAPrivacyListValue
+	/** Digest of the list the server holds; sent back with the next change. */
+	dhash?: string
+	users: WAPrivacyListUser[]
+}
+
 /** set of statuses visible to other people; see updatePresence() in WhatsAppWeb.Send */
 export type WAPresence = 'unavailable' | 'available' | 'composing' | 'recording' | 'paused'
 

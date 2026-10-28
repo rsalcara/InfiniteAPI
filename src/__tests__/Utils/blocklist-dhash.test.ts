@@ -32,6 +32,7 @@ const makeHarness = (initial?: StoredBlocklist, responses: Array<BinaryNode | Er
 	let stored = initial
 	const sent: BinaryNode[] = []
 	const updates: Array<{ jids: string[]; type: 'add' | 'remove' }> = []
+	const snapshots: string[][] = []
 	const query = jest.fn(async (node: BinaryNode) => {
 		sent.push(node)
 		const next = responses.shift()
@@ -48,12 +49,16 @@ const makeHarness = (initial?: StoredBlocklist, responses: Array<BinaryNode | Er
 		setStored,
 		emitUpdate: (jids, type) => {
 			updates.push({ jids, type })
+		},
+		emitSet: jids => {
+			snapshots.push(jids)
 		}
 	})
 	return {
 		store,
 		sent,
 		updates,
+		snapshots,
 		query,
 		setStored,
 		getStored: () => stored,
@@ -247,7 +252,12 @@ describe('makeBlocklistStore.updateBlockStatus', () => {
 
 		await h.store.updateBlockStatus(blockItem)
 
-		expect(sentItem(h.sent[0]!)).toEqual({ tag: 'item', attrs: { ...blockItem, dhash: 'h1' } })
+		// Every block carries the opt-out marker (`X/C32791dC.java:776-817`).
+		expect(sentItem(h.sent[0]!)).toEqual({
+			tag: 'item',
+			attrs: { ...blockItem, dhash: 'h1' },
+			content: [{ tag: 'biz_opt_out', attrs: { first_message: 'none' } }]
+		})
 		expect(h.getStored()).toEqual({ jids: [A, C], dhash: 'h2' })
 		expect(h.updates).toEqual([])
 	})
@@ -324,7 +334,7 @@ describe('makeBlocklistStore.applyNotification', () => {
 			notification({ dhash: 'h2', prev_dhash: 'h1' }, [item(C, 'block'), item(A, 'unblock')])
 		)
 
-		expect(result).toEqual({ needsFullFetch: false })
+		expect(result).toEqual({ needsFullFetch: false, changes: { added: [C], removed: [A] } })
 		expect(h.getStored()).toEqual({ jids: [B, C], dhash: 'h2' })
 	})
 
@@ -333,7 +343,7 @@ describe('makeBlocklistStore.applyNotification', () => {
 
 		const result = h.store.applyNotification(notification({ dhash: 'h3', prev_dhash: 'h2' }, [item(B, 'block')]))
 
-		expect(result).toEqual({ needsFullFetch: true })
+		expect(result).toEqual({ needsFullFetch: true, changes: { added: [B], removed: [] } })
 		expect(h.getStored()).toEqual({ jids: [A, B] })
 	})
 
@@ -344,7 +354,8 @@ describe('makeBlocklistStore.applyNotification', () => {
 			notification({ action: 'modify', dhash: 'h3', prev_dhash: 'h1' }, [item(A, 'block')])
 		)
 
-		expect(result).toEqual({ needsFullFetch: true })
+		// The re-sync GET reports the changes.
+		expect(result).toEqual({ needsFullFetch: true, changes: { added: [], removed: [] } })
 		expect(h.getStored()).toEqual({ jids: [A] })
 	})
 
@@ -352,7 +363,8 @@ describe('makeBlocklistStore.applyNotification', () => {
 		const h = makeHarness(undefined)
 
 		expect(h.store.applyNotification(notification({ dhash: 'h1' }, [item(A, 'block')]))).toEqual({
-			needsFullFetch: false
+			needsFullFetch: false,
+			changes: { added: [A], removed: [] }
 		})
 		expect(h.setStored).not.toHaveBeenCalled()
 	})
@@ -422,7 +434,7 @@ describe('makeBlocklistStore: PN and LID forms of one account', () => {
 			content: [{ tag: 'item', attrs: { jid: A, pn_jid: PN_A, action: 'unblock' } }]
 		})
 
-		expect(result).toEqual({ needsFullFetch: false })
+		expect(result).toEqual({ needsFullFetch: false, changes: { added: [], removed: [A] } })
 		expect(h.getStored()).toEqual({ jids: [B], dhash: 'h2' })
 	})
 
@@ -435,7 +447,93 @@ describe('makeBlocklistStore: PN and LID forms of one account', () => {
 			content: [item(A, 'unblock')]
 		})
 
-		expect(result).toEqual({ needsFullFetch: true })
+		// Nothing to report: A was not held. The re-sync GET settles it.
+		expect(result).toEqual({ needsFullFetch: true, changes: { added: [], removed: [] } })
 		expect(h.getStored()).toEqual({ jids: [B] })
+	})
+})
+
+describe('blocklist parity with the app (Lote 3)', () => {
+	it('an unblock item carries no opt-out marker', async () => {
+		const h = makeHarness({ jids: [A], dhash: 'h1' }, [listResult([], { dhash: 'h2' })])
+
+		await h.store.updateBlockStatus({ action: 'unblock', jid: A })
+
+		expect(sentItem(h.sent[0]!)).toEqual({ tag: 'item', attrs: { action: 'unblock', jid: A, dhash: 'h1' } })
+	})
+
+	it('a block without a known phone number carries unknown_identifier', async () => {
+		const h = makeHarness({ jids: [], dhash: 'h1' }, [listResult([], { dhash: 'h2' })])
+
+		await h.store.updateBlockStatus({ action: 'block', jid: C, unknown_identifier: 'true' })
+
+		expect(sentItem(h.sent[0]!)?.attrs).toEqual({ action: 'block', jid: C, unknown_identifier: 'true', dhash: 'h1' })
+	})
+
+	it('reports only notification items that change the list; an item without action is a block', () => {
+		const h = makeHarness({ jids: [A, B], dhash: 'h1' })
+
+		const result = h.store.applyNotification({
+			tag: 'blocklist',
+			attrs: { dhash: 'h2', prev_dhash: 'h1' },
+			content: [item(A, 'block'), item(C)]
+		})
+
+		// A was already blocked (no change); C has no action, so it is a block.
+		expect(result.changes).toEqual({ added: [C], removed: [] })
+		expect(h.getStored()?.dhash).toBe('h2')
+		expect([...h.getStored()!.jids].sort()).toEqual([A, B, C].sort())
+	})
+
+	it('emits the whole list as a snapshot after a full GET', async () => {
+		const h = makeHarness(undefined, [listResult([A, B], { dhash: 'h1' })])
+
+		await h.store.fetchBlocklist()
+
+		expect(h.snapshots).toEqual([[A, B]])
+	})
+
+	it('emits the stored list as a snapshot when the GET answers "unchanged"', async () => {
+		const h = makeHarness({ jids: [A], dhash: 'h1' }, [iqResult()])
+
+		await h.store.fetchBlocklist()
+
+		expect(h.snapshots).toEqual([[A]])
+		expect(h.updates).toEqual([])
+	})
+	it('a notification applied during the async diff is in the snapshot, not the older GET list', async () => {
+		let stored: StoredBlocklist | undefined = { jids: [A], dhash: 'h1' }
+		const snapshots: string[][] = []
+		let raced = false
+		const store = makeBlocklistStore({
+			query: async () => listResult([A, B], { dhash: 'h2' }),
+			getStored: () => stored,
+			setStored: value => {
+				stored = value
+			},
+			emitUpdate: () => {},
+			emitSet: jids => {
+				snapshots.push(jids)
+			},
+			// The chats socket canonicalizes asynchronously (LID to PN lookups):
+			// a notification lands while the GET's diff is being computed.
+			canonicalize: async jid => {
+				if (!raced && stored?.dhash === 'h2') {
+					raced = true
+					store.applyNotification({
+						tag: 'blocklist',
+						attrs: { dhash: 'h3', prev_dhash: 'h2' },
+						content: [item(C, 'block')]
+					})
+				}
+
+				return jid
+			}
+		})
+
+		await store.fetchBlocklist()
+
+		expect(raced).toBe(true)
+		expect([...snapshots.at(-1)!].sort()).toEqual([A, B, C].sort())
 	})
 })

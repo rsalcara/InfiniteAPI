@@ -134,6 +134,8 @@ export type BlocklistStoreDeps = {
 	setStored: (stored: StoredBlocklist | undefined) => void
 	/** Emits `blocklist.update` for changes found while syncing. */
 	emitUpdate: (jids: string[], type: 'add' | 'remove') => void | Promise<void>
+	/** Emits `blocklist.set` with the whole list after each successful GET. */
+	emitSet?: (jids: string[]) => void | Promise<void>
 	/**
 	 * Identity the changes are compared and reported in (the chats socket maps
 	 * LID to PN), so the PN and LID forms of one account are not reported as
@@ -143,7 +145,20 @@ export type BlocklistStoreDeps = {
 	logger?: ILogger
 }
 
-export type BlocklistSetItem = { action: BlocklistItemAction; jid: string; pn_jid?: string }
+/**
+ * A block/unblock `<item>` (`X/C32791dC.java:700-817`): `jid` plus, on a block,
+ * the phone number as `pn_jid` or `unknown_identifier="true"` when it is not
+ * known.
+ */
+export type BlocklistSetItem = {
+	action: BlocklistItemAction
+	jid: string
+	pn_jid?: string
+	unknown_identifier?: 'true'
+}
+
+/** Effective changes of a notification, in the item forms the server sent. */
+export type BlocklistNotificationChanges = { added: string[]; removed: string[] }
 
 /**
  * Keeps the persisted blocklist and its dhash in step with the server. The
@@ -155,6 +170,7 @@ export const makeBlocklistStore = ({
 	getStored,
 	setStored,
 	emitUpdate,
+	emitSet,
 	canonicalize,
 	logger
 }: BlocklistStoreDeps) => {
@@ -178,6 +194,27 @@ export const makeBlocklistStore = ({
 		if (remove.length) {
 			await emitUpdate(remove, 'remove')
 		}
+	}
+
+	/**
+	 * Emits the list as it is stored when the snapshot goes out, not the list
+	 * the GET answered: a notification applied during the async diff or the
+	 * canonicalization is newer, and a snapshot carrying the older list would
+	 * undo it for the consumer.
+	 */
+	const emitSnapshot = async (fallback: readonly string[]) => {
+		if (!emitSet) {
+			return
+		}
+
+		let stored = getStored()
+		let canonical = await toCanonical(stored?.jids ?? fallback)
+		for (let attempt = 0; attempt < 3 && getStored() !== stored; attempt++) {
+			stored = getStored()
+			canonical = await toCanonical(stored?.jids ?? fallback)
+		}
+
+		await emitSet(canonical)
 	}
 
 	/** Safe path: keep the list as diff baseline, forget the dhash so the next GET is a full one. */
@@ -214,7 +251,9 @@ export const makeBlocklistStore = ({
 
 		const current = getStored()
 		if (outcome.type === 'unchanged') {
-			return [...(current?.jids ?? [])]
+			const jids = [...(current?.jids ?? [])]
+			await emitSnapshot(jids)
+			return jids
 		}
 
 		// A notification or SET that landed while the GET was in flight is newer
@@ -237,6 +276,7 @@ export const makeBlocklistStore = ({
 			await emitDiff(current.jids, outcome.jids)
 		}
 
+		await emitSnapshot(outcome.jids)
 		return [...outcome.jids]
 	}
 
@@ -258,7 +298,15 @@ export const makeBlocklistStore = ({
 					to: S_WHATSAPP_NET,
 					type: 'set'
 				},
-				content: [{ tag: 'item', attrs: { ...item, ...(dhash ? { dhash } : {}) } }]
+				content: [
+					{
+						tag: 'item',
+						attrs: { ...item, ...(dhash ? { dhash } : {}) },
+						// Every block carries the opt-out marker; `first_message` is
+						// "none" when no first-message state is known (`X/C32791dC.java:776-817`).
+						...(item.action === 'block' ? { content: [{ tag: 'biz_opt_out', attrs: { first_message: 'none' } }] } : {})
+					}
+				]
 			})
 		} catch (error) {
 			dropDhash()
@@ -311,21 +359,26 @@ export const makeBlocklistStore = ({
 	/**
 	 * Applies an account_sync `<blocklist>` notification to the stored list
 	 * (`X/C1FH.java:539-590`). Returns whether a full GET is needed to
-	 * re-sync (prev_dhash mismatch, `modify`, or no usable delta).
+	 * re-sync (prev_dhash mismatch, `modify`, or no usable delta) and the
+	 * changes the items make: like the app, an item that changes nothing is
+	 * not a change, and an item without `action` is a block. Without a local
+	 * list every item counts. A `modify` reports nothing (the GET does).
 	 */
-	const applyNotification = (node: BinaryNode): { needsFullFetch: boolean } => {
+	const applyNotification = (node: BinaryNode): { needsFullFetch: boolean; changes: BlocklistNotificationChanges } => {
 		const current = getStored()
+		const { blocked, unblocked, pnAliases } = parseBlocklistItems(node)
 		if (!current) {
-			return { needsFullFetch: false }
+			return { needsFullFetch: false, changes: { added: blocked, removed: unblocked } }
 		}
 
 		if (node.attrs.action === 'modify') {
 			dropDhash()
-			return { needsFullFetch: true }
+			return { needsFullFetch: true, changes: { added: [], removed: [] } }
 		}
 
-		const { blocked, unblocked, pnAliases } = parseBlocklistItems(node)
 		const formsOf = (jid: string) => (pnAliases[jid] ? [jid, pnAliases[jid]] : [jid])
+		const held = (jid: string) => formsOf(jid).some(form => current.jids.includes(form))
+		const changes = { added: blocked.filter(jid => !held(jid)), removed: unblocked.filter(held) }
 		// An unblock of an account the local list does not hold (in any form)
 		// means the two lists already disagree: re-sync instead of advancing.
 		const reconciled = unblocked.every(jid => formsOf(jid).some(form => current.jids.includes(form)))
@@ -355,7 +408,7 @@ export const makeBlocklistStore = ({
 		}
 
 		setStored({ jids: [...next], ...(inStep ? { dhash: node.attrs.dhash } : {}) })
-		return { needsFullFetch: !inStep }
+		return { needsFullFetch: !inStep, changes }
 	}
 
 	return { fetchBlocklist: () => fetchBlocklist(), updateBlockStatus, applyNotification }

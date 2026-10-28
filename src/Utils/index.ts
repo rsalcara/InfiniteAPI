@@ -54,6 +54,7 @@ export * from './message-ack-error'
 export { calculateNativeGroupAckRecipientCount } from './native-group-recipient-count'
 export * from './message-sender-source'
 export * from './presence-update'
+export * from './privacy'
 export { isExpectedSocketTeardownError } from './socket-teardown'
 
 // === Identity and Session Management ===

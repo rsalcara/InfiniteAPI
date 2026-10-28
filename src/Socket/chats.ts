@@ -29,7 +29,10 @@ import type {
 	WAPatchName,
 	WAPresence,
 	WAPrivacyCallValue,
+	WAPrivacyCategory,
 	WAPrivacyGroupAddValue,
+	WAPrivacyList,
+	WAPrivacyListValue,
 	WAPrivacyMessagesValue,
 	WAPrivacyOnlineValue,
 	WAPrivacyValue,
@@ -87,7 +90,7 @@ import {
 } from '../Utils/app-state-sync-key-devices'
 import { AppStateSyncKeyLifecycle } from '../Utils/app-state-sync-key-lifecycle'
 import { buildAppStateSyncKeyPeerNode } from '../Utils/app-state-sync-key-peer'
-import { makeBlocklistStore } from '../Utils/blocklist-dhash'
+import { type BlocklistSetItem, makeBlocklistStore } from '../Utils/blocklist-dhash'
 import { mintBpAccessToken } from '../Utils/bp-access-token'
 import { type ContactAutoHealScheduler, makeCompanionContactAutoHealer } from '../Utils/companion-contact-auto-healer'
 import {
@@ -140,6 +143,19 @@ import {
 	NCT_SALT_COLLECTION,
 	NCT_TOKEN_AB_PROP
 } from '../Utils/nct-token'
+import {
+	assertPrivacyValue,
+	buildDefaultDisappearingModeGetNode,
+	buildPrivacyListGetNode,
+	buildPrivacyListSetNode,
+	buildPrivacySetNode,
+	diffPrivacyList,
+	isPrivacyListValue,
+	parseDefaultDisappearingMode,
+	parsePrivacyListResponse,
+	type PrivacyListEntry,
+	readPrivacyListSetDhash
+} from '../Utils/privacy'
 import processMessage, {
 	applyProcessedHistorySync,
 	attachRevokeAuthorization,
@@ -895,6 +911,112 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		await privacyQuery('groupadd', value)
 	}
 
+	/**
+	 * Sets one privacy category to a plain value, among the values the app
+	 * offers (`Utils/privacy.ts`). A value with a contact list goes through
+	 * `updatePrivacyList`: the app never sends it alone.
+	 */
+	const updatePrivacySetting = async (category: WAPrivacyCategory, value: string) => {
+		assertPrivacyValue(category, value)
+		if (isPrivacyListValue(value)) {
+			throw new Boom(`"${value}" carries a contact list: use updatePrivacyList`, { statusCode: 400 })
+		}
+
+		await query(buildPrivacySetNode(category, value))
+		if (privacySettings) {
+			privacySettings[category] = value
+		}
+	}
+
+	const assertPrivacyList = (category: WAPrivacyCategory, value: WAPrivacyListValue) => {
+		assertPrivacyValue(category, value)
+		if (!isPrivacyListValue(value)) {
+			throw new Boom(`"${value}" has no contact list`, { statusCode: 400 })
+		}
+	}
+
+	/** Contacts of "my contacts except…" / "only share with…" in one category, as the server holds them. */
+	const fetchPrivacyList = async (category: WAPrivacyCategory, value: WAPrivacyListValue): Promise<WAPrivacyList> => {
+		assertPrivacyList(category, value)
+		return parsePrivacyListResponse(await query(buildPrivacyListGetNode(category, value)), category, value)
+	}
+
+	/**
+	 * Sets a category to "my contacts except…" or "only share with…" with
+	 * exactly these contacts. Like the app, it reads the server's list and
+	 * sends the category with the contacts added and removed and the list's
+	 * dhash; a reply without a new dhash is read again
+	 * (`X/RunnableC23059AEs.java:1433-1482`, `X/A7X.java:137-147`). Contact
+	 * forms come from the local mapping only (no USync).
+	 */
+	const updatePrivacyList = async (
+		category: WAPrivacyCategory,
+		value: WAPrivacyListValue,
+		jids: string[]
+	): Promise<WAPrivacyList> => {
+		const current = await fetchPrivacyList(category, value)
+		const wanted: PrivacyListEntry[] = []
+		for (const jid of jids) {
+			const normalized = jidNormalizedUser(jid)
+			let entry: PrivacyListEntry
+			if (isAnyLidUser(normalized)) {
+				const pn = await getPNForLID(normalized)
+				entry = { lid: normalized, ...(pn ? { pnJid: jidNormalizedUser(pn) } : {}) }
+			} else if (isAnyPnUser(normalized)) {
+				const lid = await getKnownLIDForPN(normalized)
+				entry = { pnJid: normalized, ...(lid ? { lid: jidNormalizedUser(lid) } : {}) }
+			} else {
+				throw new Boom(`Invalid jid for a privacy list: ${jid}`, { statusCode: 400 })
+			}
+
+			if (!diffPrivacyList(wanted, [entry]).add.length) continue
+			wanted.push(entry)
+		}
+
+		const existing: PrivacyListEntry[] = current.users.map(user => {
+			const pnJid = user.pnJid || (user.jid && isAnyPnUser(user.jid) ? user.jid : undefined)
+			const lid = user.jid && isAnyLidUser(user.jid) ? user.jid : undefined
+			return { ...(pnJid ? { pnJid } : {}), ...(lid ? { lid } : {}) }
+		})
+		const result = await query(
+			buildPrivacyListSetNode(category, value, diffPrivacyList(existing, wanted), current.dhash)
+		)
+		if (privacySettings) {
+			privacySettings[category] = value
+		}
+
+		const dhash = readPrivacyListSetDhash(result)
+		if (!dhash) {
+			logger.info({ category }, 'privacy list SET answered without dhash, reading the list again')
+			return fetchPrivacyList(category, value)
+		}
+
+		return {
+			category,
+			value,
+			dhash,
+			users: wanted.map(({ pnJid, lid }) => ({ ...(lid ? { jid: lid } : {}), ...(pnJid ? { pnJid } : {}) }))
+		}
+	}
+
+	/** The account's default disappearing mode, read from the server (`X/C20090u8.java:18-23`). */
+	const fetchDefaultDisappearingMode = async () => {
+		const mode = parseDefaultDisappearingMode(await query(buildDefaultDisappearingModeGetNode()))
+		if (mode) {
+			ev.emit('creds.update', {
+				accountSettings: {
+					...authState.creds.accountSettings,
+					defaultDisappearingMode: {
+						ephemeralExpiration: mode.duration,
+						ephemeralSettingTimestamp: mode.timestamp
+					}
+				}
+			})
+		}
+
+		return mode
+	}
+
 	const updateDefaultDisappearingMode = async (duration: number) => {
 		await query({
 			tag: 'iq',
@@ -957,10 +1079,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			jids,
 			async jid => {
 				const user = new USyncUser().withId(jid)
+				// Known mappings only: the app attaches the token it already holds
+				// and never runs a LID lookup first (`X/C20320ue.java:612-616`).
 				const privacyToken = await resolveUsableTcTokenForJid({
 					authState,
 					jid,
-					getLIDForPN,
+					getLIDForPN: getKnownLIDForPN,
 					getPNForLID,
 					bucketPolicy: tcTokenBucketPolicy
 				})
@@ -1049,6 +1173,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			targetJid = undefined
 		}
 
+		// The app removes it with the same IQ and an empty <picture type="image"/>
+		// (`X/C237913c.java:204-221`, `X/C132315ti.java:55-94`).
 		await query({
 			tag: 'iq',
 			attrs: {
@@ -1056,7 +1182,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				type: 'set',
 				xmlns: 'w:profile:picture',
 				...(targetJid ? { target: targetJid } : {})
-			}
+			},
+			content: [{ tag: 'picture', attrs: { type: 'image' } }]
 		})
 	}
 
@@ -1292,6 +1419,9 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		emitUpdate: (blocklist, type) => {
 			ev.emit('blocklist.update', { blocklist, type })
 		},
+		emitSet: blocklist => {
+			ev.emit('blocklist.set', { blocklist })
+		},
 		canonicalize: async jid => (await resolveLidToPn(jid, signalRepository.lidMapping, logger)) || jid,
 		logger
 	})
@@ -1299,42 +1429,36 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	/** Full list of blocked JIDs; asks only for changes when a dhash is stored. */
 	const fetchBlocklist = () => blocklistStore.fetchBlocklist()
 
+	/**
+	 * Block or unblock as the app does (`X/C32791dC.java:700-817`): the item
+	 * addresses the LID with the phone number as `pn_jid`; a block whose phone
+	 * number is unknown carries `unknown_identifier`, and a phone number whose
+	 * LID is not known locally is sent as a phone-number item. Mappings come
+	 * from the local store only: no USync to block.
+	 */
 	const updateBlockStatus = async (jid: string, action: 'block' | 'unblock') => {
 		const normalizedJid = jidNormalizedUser(jid)
-		let lid: string
-		let pn_jid: string | undefined
+		let itemAttrs: BlocklistSetItem
 
 		if (isAnyLidUser(normalizedJid)) {
-			lid = normalizedJid
+			itemAttrs = { action, jid: normalizedJid }
 			if (action === 'block') {
 				const pn = await signalRepository.lidMapping.getPNForLID(normalizedJid)
-				if (!pn) {
-					throw new Boom(`Unable to resolve PN JID for LID: ${jid}`, { statusCode: 400 })
+				if (pn) {
+					itemAttrs.pn_jid = jidNormalizedUser(pn)
+				} else {
+					itemAttrs.unknown_identifier = 'true'
 				}
-
-				pn_jid = jidNormalizedUser(pn)
 			}
 		} else if (isAnyPnUser(normalizedJid)) {
-			const mapped = await signalRepository.lidMapping.getLIDForPN(normalizedJid)
-			if (!mapped) {
-				throw new Boom(`Unable to resolve LID for PN JID: ${jid}`, { statusCode: 400 })
-			}
-
-			lid = mapped
-			if (action === 'block') {
-				pn_jid = normalizedJid
+			const mapped = await getKnownLIDForPN(normalizedJid)
+			if (mapped) {
+				itemAttrs = { action, jid: jidNormalizedUser(mapped), ...(action === 'block' ? { pn_jid: normalizedJid } : {}) }
+			} else {
+				itemAttrs = { action, jid: normalizedJid }
 			}
 		} else {
 			throw new Boom(`Invalid jid for block/unblock: ${jid}`, { statusCode: 400 })
-		}
-
-		const itemAttrs: { action: 'block' | 'unblock'; jid: string; pn_jid?: string } = {
-			action,
-			jid: lid
-		}
-
-		if (action === 'block' && pn_jid) {
-			itemAttrs.pn_jid = pn_jid
 		}
 
 		// Every known form of the account, so a local list still holding the
@@ -1351,10 +1475,10 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	}
 
 	const getBusinessProfile = async (jid: string): Promise<WABusinessProfile | void> => {
+		// No `to`, as the app builds it (`X/HLF.java:56-60`).
 		const results = await query({
 			tag: 'iq',
 			attrs: {
-				to: 's.whatsapp.net',
 				xmlns: 'w:biz',
 				type: 'get'
 			},
@@ -1834,11 +1958,13 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		// Only include tctoken for user JIDs — groups/newsletters don't use tctokens
 		const normalizedToJid = jidNormalizedUser(toJid)
 		const isUserJid = isAnyPnUser(normalizedToJid) || isAnyLidUser(normalizedToJid)
+		// As the app sends it: no `id`, and the token only from a mapping already
+		// known, never a LID lookup first (`X/C10R.java:241-266`).
 		const tcTokenContent = isUserJid
 			? await buildTcTokenFromJid({
 					authState,
 					jid: normalizedToJid,
-					getLIDForPN,
+					getLIDForPN: getKnownLIDForPN,
 					getPNForLID,
 					bucketPolicy: tcTokenBucketPolicy
 				})
@@ -1848,7 +1974,6 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			tag: 'presence',
 			attrs: {
 				to: toJid,
-				id: generateMessageTag(),
 				type: 'subscribe'
 			},
 			content: tcTokenContent
@@ -3396,6 +3521,10 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		updateReadReceiptsPrivacy,
 		updateGroupsAddPrivacy,
 		updateDefaultDisappearingMode,
+		updatePrivacySetting,
+		fetchPrivacyList,
+		updatePrivacyList,
+		fetchDefaultDisappearingMode,
 		getBusinessProfile,
 		resyncAppState,
 		chatModify,

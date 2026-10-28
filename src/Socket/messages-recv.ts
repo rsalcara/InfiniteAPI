@@ -3182,15 +3182,17 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				} else if (child!.tag === 'blocklist') {
 					// Keep the stored list + dhash in step first (`X/C1FH.java:539-590`);
 					// a delta that does not follow the stored dhash re-syncs the full list.
-					const { needsFullFetch } = blocklistNotificationStore.applyNotification(child!)
-					const blocklists = getBinaryNodeChildren(child, 'item')
-
-					for (const { attrs } of blocklists) {
-						const resolvedBlockJid =
-							(await resolveLidToPn(attrs.jid, signalRepository.lidMapping, logger)) || attrs.jid!
-						const blocklist = [resolvedBlockJid]
-						const type = attrs.action === 'block' ? 'add' : 'remove'
-						ev.emit('blocklist.update', { blocklist, type })
+					// Only items that change the list are reported; an item without
+					// `action` is a block, as the app reads it (`X/AbstractC189868Ud.java:62`).
+					const { needsFullFetch, changes } = blocklistNotificationStore.applyNotification(child!)
+					for (const [jids, type] of [
+						[changes.added, 'add'],
+						[changes.removed, 'remove']
+					] as const) {
+						for (const itemJid of jids) {
+							const resolvedBlockJid = (await resolveLidToPn(itemJid, signalRepository.lidMapping, logger)) || itemJid
+							ev.emit('blocklist.update', { blocklist: [resolvedBlockJid], type })
+						}
 					}
 
 					if (needsFullFetch) {
