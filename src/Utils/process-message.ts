@@ -765,6 +765,52 @@ export const cleanMessage = (message: WAMessage, meId: string, meLid: string) =>
 		}
 	}
 
+	// a pin names its target from the sender's side too: the app resolves it with
+	// X/DJI.A00 (X/AbstractC175517oG.java:257, both flags off; the smali, not the jadx)
+	if (content?.pinInChatMessage) {
+		const pinKey = content.pinInChatMessage.key
+		if (pinKey) {
+			if (message.key.fromMe) {
+				normaliseKey(pinKey)
+			} else {
+				resolveReceivedPinKey(pinKey)
+			}
+		}
+	}
+
+	/**
+	 * The target of a pin from someone else is in the pin's chat. In a group or
+	 * broadcast the inner participant says whose it is (ours: no participant); in
+	 * a 1:1 chat a target that is not the sender's is ours, whatever jid it names.
+	 */
+	function resolveReceivedPinKey(pinKey: WAMessageKey) {
+		const chat = message.key.remoteJid!
+		const multiParty = isJidGroup(chat) || isJidBroadcast(chat)
+		const participant = pinKey.participant ? jidNormalizedUser(pinKey.participant) : undefined
+		const ours = !!participant && (areJidsSameUser(participant, meId) || areJidsSameUser(participant, meLid))
+		pinKey.remoteJid = chat
+		if (pinKey.fromMe) {
+			// the sender's own message: its author is the participant, or the sender
+			pinKey.fromMe = false
+			const author = multiParty ? participant || message.key.participant : undefined
+			if (author) {
+				pinKey.participant = author
+			} else {
+				delete pinKey.participant
+			}
+		} else if (ours || !multiParty) {
+			pinKey.fromMe = true
+			delete pinKey.participant
+		} else {
+			pinKey.fromMe = false
+			if (participant) {
+				pinKey.participant = participant
+			} else {
+				delete pinKey.participant
+			}
+		}
+	}
+
 	function normaliseKey(msgKey: WAMessageKey) {
 		// if the reaction is from another user
 		// we've to correctly map the key to this user's perspective

@@ -7,7 +7,7 @@ export interface Label {
 	color: number
 	/** Is label has been deleted */
 	deleted: boolean
-	/** WhatsApp has 5 predefined labels (New customer, New order & etc) */
+	/** WhatsApp Business has 8 predefined labels (ids 1 to 8: New customer, New order, …) */
 	predefinedId?: string
 }
 
@@ -19,8 +19,12 @@ export interface LabelActionBody {
 	color?: number
 	/** Is label has been deleted */
 	deleted?: boolean
-	/** WhatsApp has 5 predefined labels (New customer, New order & etc) */
+	/** WhatsApp Business has 8 predefined labels (ids 1 to 8: New customer, New order, …) */
 	predefinedId?: number
+	/** Position in the label list; the app uses the label id when it has none. */
+	orderIndex?: number
+	/** False hides the label; a deleted label is never active. */
+	isActive?: boolean
 }
 
 /** WhatsApp has 20 predefined colors */

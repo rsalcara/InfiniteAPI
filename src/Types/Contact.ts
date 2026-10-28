@@ -5,8 +5,12 @@ export interface Contact {
 	lid?: string
 	/** ID in PN format (@s.whatsapp.net)  **/
 	phoneNumber?: string
-	/** name of the contact, you have saved on your WA */
-	name?: string
+	/**
+	 * name of the contact, you have saved on your WA
+	 *
+	 * null => the contact was removed from the address book (the saved name is gone)
+	 */
+	name?: string | null
 	/** name of the contact, the contact has set on their own on WA */
 	notify?: string
 	/** username associated with this contact, when provided by WA */

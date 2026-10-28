@@ -631,6 +631,8 @@ await sock.sendMessage(
 
 #### Pin Message
 - You need to pass the key of message, you can retrieve from [store](#implementing-a-data-store) or use a [key](https://baileys.whiskeysockets.io/types/WAMessageKey.html) object
+- As the app: 7 days when `time` is omitted, only the durations below (others are rejected), a STATIC expiry on pin and unpin, and no message secret on the pin.
+- A pin received from another user names its target from our side (`fromMe`, the chat as `remoteJid`, the author as `participant`), as the app resolves it, like a reaction.
 
 - Time can be:
 
@@ -1002,6 +1004,7 @@ await sock.chatModify({
     jid
 )
 ```
+- `sock.star(jid, messages, star)` stars every message given. Like the app, a star goes in `regular_high` and a group message from someone else names its sender (`participant`) in the index.
 
 ### Disappearing Messages
 
@@ -1015,6 +1018,7 @@ await sock.chatModify({
 | 90d    | 7.776.000  |
 
 - You need to pass in **Seconds**, default is 7 days
+- Only these durations are accepted (the receiver drops any other). In a 1:1 chat the setting goes as the app sends it: the protocol message keyed to the chat, with `disappearingMode`.
 
 ```ts
 // turn on disappearing messages
@@ -1054,6 +1058,22 @@ await sock.fetchMessageHistory(
 )
 ```
 - Messages will be received in `messaging.history-set` event
+- The request asks for an inline answer (`supportInlineResponse`), which the phone sends when it is small; otherwise it comes as a media upload. The phone only answers for messages before the pairing and gives no answer on errors, so set your own timeout.
+
+### Labels (WhatsApp Business)
+- A label edit carries the label's whole state, as the app writes it: send the name and color every time (a partial edit is rejected, since the phone would store the missing fields empty). Ids are positive numbers, colors 0 to 19; predefined labels use ids 1 to 8.
+```ts
+await sock.addLabel('', { id: '12', name: 'Clientes VIP', color: 3 })
+await sock.addLabel('', { id: '12', name: 'Clientes VIP', deleted: true })
+await sock.addChatLabel(jid, '12')
+```
+
+### Address Book
+- Keyed by phone number (a LID is mapped to it), always with `fullName`; `saveOnPrimaryAddressbook: true` also saves it to the phone's address book (default `false`, WhatsApp only).
+```ts
+await sock.addOrEditContact(jid, { fullName: 'Maria Souza', saveOnPrimaryAddressbook: false })
+await sock.removeContact(jid)
+```
 
 ### Fetch Status
 ```ts

@@ -820,7 +820,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				oldestMsgFromMe: oldestMsgKey.fromMe,
 				oldestMsgId: oldestMsgKey.id,
 				oldestMsgTimestampMs: oldestMsgTimestamp,
-				onDemandMsgCount: count
+				onDemandMsgCount: count,
+				// The engine reads an inline answer, which the phone sends when the
+				// payload is small (`X/C17620pd.java:603`) instead of a media upload.
+				supportInlineResponse: true
 			},
 			peerDataOperationRequestType: proto.Message.PeerDataOperationRequestType.HISTORY_SYNC_ON_DEMAND
 		}

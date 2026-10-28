@@ -469,8 +469,32 @@ export const prepareWAMessageMedia = async (
 	return obj
 }
 
-export const prepareDisappearingMessageSettingContent = (ephemeralExpiration?: number) => {
+/** Timers the app offers for disappearing messages (AB 19232 default); others are dropped by the receiver. */
+export const DISAPPEARING_MESSAGE_DURATIONS = [0, 86400, 604800, 7776000] as const
+
+/**
+ * The disappearing-messages setting of a chat. With `chatJid` it is built as the
+ * app sends it in a chat (`X/C175717oa.java:105-133`): the protocol message
+ * itself, keyed to the chat, with a `disappearingMode` saying who changed it
+ * (`CHAT_SETTING` by us when turned on, `UNKNOWN` when turned off). Without
+ * `chatJid` the previous shape is kept for existing callers.
+ */
+export const prepareDisappearingMessageSettingContent = (ephemeralExpiration?: number, chatJid?: string) => {
 	ephemeralExpiration = ephemeralExpiration || 0
+	if (chatJid) {
+		return WAProto.Message.fromObject({
+			protocolMessage: {
+				key: { remoteJid: chatJid, fromMe: true },
+				type: WAProto.Message.ProtocolMessage.Type.EPHEMERAL_SETTING,
+				ephemeralExpiration,
+				disappearingMode:
+					ephemeralExpiration > 0
+						? { trigger: WAProto.DisappearingMode.Trigger.CHAT_SETTING, initiatedByMe: true }
+						: { trigger: WAProto.DisappearingMode.Trigger.UNKNOWN }
+			}
+		})
+	}
+
 	const content: WAMessageContent = {
 		ephemeralMessage: {
 			message: {
@@ -2030,7 +2054,14 @@ export const generateWAMessageContent = async (
 					? WA_DEFAULT_EPHEMERAL
 					: 0
 				: message.disappearingMessagesInChat
-		m = prepareDisappearingMessageSettingContent(exp)
+		if (!(DISAPPEARING_MESSAGE_DURATIONS as readonly number[]).includes(exp)) {
+			throw new Boom(`Unsupported disappearing duration ${exp}: use ${DISAPPEARING_MESSAGE_DURATIONS.join(', ')}`, {
+				statusCode: 400
+			})
+		}
+
+		// A 1:1 chat gets the app's shape; a group is changed by its own IQ in the socket.
+		m = prepareDisappearingMessageSettingContent(exp, options.jid && !isJidGroup(options.jid) ? options.jid : undefined)
 	} else if (hasNonNullishProperty(message, 'groupInvite')) {
 		m.groupInviteMessage = {}
 		m.groupInviteMessage.inviteCode = message.groupInvite.inviteCode
@@ -2061,7 +2092,15 @@ export const generateWAMessageContent = async (
 		m.pinInChatMessage.type = message.type
 		m.pinInChatMessage.senderTimestampMs = Date.now()
 
-		m.messageContextInfo.messageAddOnDurationInSecs = message.type === 1 ? message.time || 86400 : 0
+		// As the app: 7 days by default (`X/C190998aA.java:10`), 24 hours, 7 or 30 days,
+		// always with a STATIC expiry, on pin and unpin alike (`X/C35611i1.java:11-36`).
+		const pinDuration = message.type === 1 ? message.time || 604800 : 0
+		if (message.type === 1 && ![86400, 604800, 2592000].includes(pinDuration)) {
+			throw new Boom(`Unsupported pin duration ${pinDuration}: use 86400, 604800 or 2592000`, { statusCode: 400 })
+		}
+
+		m.messageContextInfo.messageAddOnDurationInSecs = pinDuration
+		m.messageContextInfo.messageAddOnExpiryType = WAProto.MessageContextInfo.MessageAddonExpiryType.STATIC
 	} else if (hasNonNullishProperty(message, 'buttonReply')) {
 		switch (message.type) {
 			case 'template':
@@ -2355,7 +2394,8 @@ export const generateWAMessageContent = async (
 
 	// Add messageContextInfo with reporting token for non-carousel messages
 	// Carousel messages return early with fromObject encoding and don't need this
-	if (shouldIncludeReportingToken(m)) {
+	// The app adds no secret to a message add-on such as a pin (`X/C34931gv.java:18-21`).
+	if (shouldIncludeReportingToken(m) && !m.pinInChatMessage) {
 		m.messageContextInfo = m.messageContextInfo || {}
 		if (!m.messageContextInfo.messageSecret) {
 			m.messageContextInfo.messageSecret = randomBytes(32)

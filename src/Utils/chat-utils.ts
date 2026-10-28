@@ -16,12 +16,22 @@ import type {
 	WAPatchCreate,
 	WAPatchName
 } from '../Types'
+import type { LabelActionBody } from '../Types/Label'
 import {
 	type ChatLabelAssociation,
 	LabelAssociationType,
 	type MessageLabelAssociation
 } from '../Types/LabelAssociation'
-import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, isJidGroup, jidNormalizedUser } from '../WABinary'
+import {
+	type BinaryNode,
+	getBinaryNodeChild,
+	getBinaryNodeChildren,
+	isJidBroadcast,
+	isJidGroup,
+	isJidStatusBroadcast,
+	isPnUser,
+	jidNormalizedUser
+} from '../WABinary'
 import { aesDecrypt, aesEncrypt, hmacSign } from './crypto'
 import { toNumber } from './generics'
 import type { ILogger } from './logger'
@@ -185,12 +195,23 @@ export const isAppStateSyncIrrecoverable = (error: unknown, attempts: number): b
 	return attempts >= MAX_SYNC_ATTEMPTS || (error as { name?: unknown } | null | undefined)?.name === 'TypeError'
 }
 
+/**
+ * Encodes one or more mutations of a collection as a single patch. The app puts
+ * a mutation per message in one patch (starring several messages), so the
+ * server applies them all or none.
+ */
 export const encodeSyncdPatch = async (
-	{ type, index, syncAction, apiVersion, operation }: WAPatchCreate,
+	patchCreate: WAPatchCreate | WAPatchCreate[],
 	myAppStateKeyId: string,
 	state: LTHashState,
 	getAppStateSyncKey: FetchAppStateSyncKey
 ) => {
+	const creates = Array.isArray(patchCreate) ? patchCreate : [patchCreate]
+	const type = creates[0]?.type
+	if (!type || creates.some(create => create.type !== type)) {
+		throw new Boom('A patch carries mutations of a single collection', { statusCode: 400 })
+	}
+
 	const key = !!myAppStateKeyId ? await getAppStateSyncKey(myAppStateKeyId) : undefined
 	if (!key) {
 		throw new Boom(`myAppStateKey ("${myAppStateKeyId}") not present`, {
@@ -202,15 +223,6 @@ export const encodeSyncdPatch = async (
 
 	state = { ...state, indexValueMap: { ...state.indexValueMap } }
 
-	const indexBuffer = Buffer.from(JSON.stringify(index))
-	const dataProto = proto.SyncActionData.fromObject({
-		index: indexBuffer,
-		value: syncAction,
-		padding: new Uint8Array(0),
-		version: apiVersion
-	})
-	const encoded = proto.SyncActionData.encode(dataProto).finish()
-
 	const keyData = key.keyData
 	if (!keyData) {
 		throw new Boom('Missing keyData for encoding', { statusCode: 500 })
@@ -218,13 +230,38 @@ export const encodeSyncdPatch = async (
 
 	const keyValue = mutationKeys(keyData)
 
-	const encValue = aesEncrypt(encoded, keyValue.valueEncryptionKey)
-	const valueMac = generateMac(operation, encValue, encKeyId, keyValue.valueMacKey)
-	const indexMac = hmacSign(indexBuffer, keyValue.indexKey)
-
 	// update LT hash
 	const generator = makeLtHashGenerator(state)
-	generator.mix({ indexMac, valueMac, operation })
+	const encodedMutations = creates.map(({ index, syncAction, apiVersion, operation }) => {
+		const indexBuffer = Buffer.from(JSON.stringify(index))
+		const dataProto = proto.SyncActionData.fromObject({
+			index: indexBuffer,
+			value: syncAction,
+			padding: new Uint8Array(0),
+			version: apiVersion
+		})
+		const encoded = proto.SyncActionData.encode(dataProto).finish()
+
+		const encValue = aesEncrypt(encoded, keyValue.valueEncryptionKey)
+		const valueMac = generateMac(operation, encValue, encKeyId, keyValue.valueMacKey)
+		const indexMac = hmacSign(indexBuffer, keyValue.indexKey)
+
+		generator.mix({ indexMac, valueMac, operation })
+
+		const mutation: proto.ISyncdMutation = {
+			operation: operation,
+			record: {
+				index: {
+					blob: indexMac
+				},
+				value: {
+					blob: Buffer.concat([encValue, valueMac])
+				},
+				keyId: { id: encKeyId }
+			}
+		}
+		return { indexMac, valueMac, mutation }
+	})
 	Object.assign(state, generator.finish())
 
 	state.version += 1
@@ -232,27 +269,22 @@ export const encodeSyncdPatch = async (
 	const snapshotMac = generateSnapshotMac(state.hash, state.version, type, keyValue.snapshotMacKey)
 
 	const patch: proto.ISyncdPatch = {
-		patchMac: generatePatchMac(snapshotMac, [valueMac], state.version, type, keyValue.patchMacKey),
+		patchMac: generatePatchMac(
+			snapshotMac,
+			encodedMutations.map(({ valueMac }) => valueMac),
+			state.version,
+			type,
+			keyValue.patchMacKey
+		),
 		snapshotMac: snapshotMac,
 		keyId: { id: encKeyId },
-		mutations: [
-			{
-				operation: operation,
-				record: {
-					index: {
-						blob: indexMac
-					},
-					value: {
-						blob: Buffer.concat([encValue, valueMac])
-					},
-					keyId: { id: encKeyId }
-				}
-			}
-		]
+		mutations: encodedMutations.map(({ mutation }) => mutation)
 	}
 
-	const base64Index = indexMac.toString('base64')
-	state.indexValueMap[base64Index] = { valueMac }
+	for (const { indexMac, valueMac } of encodedMutations) {
+		const base64Index = indexMac.toString('base64')
+		state.indexValueMap[base64Index] = { valueMac }
+	}
 
 	return { patch, state }
 }
@@ -743,6 +775,52 @@ export const decodePatches = async (
 	return { state: newState, mutationMap }
 }
 
+/**
+ * The sender a message mutation names in its index (star, delete for me): the
+ * participant of a group, broadcast or status message from someone else, or
+ * "0" (`X/C16860oH.java:421-437`).
+ */
+const appStateMessageParticipant = (jid: string, key: { fromMe?: boolean | null; participant?: string | null }) =>
+	!key.fromMe && key.participant && (isJidGroup(jid) || isJidBroadcast(jid) || isJidStatusBroadcast(jid))
+		? key.participant
+		: '0'
+
+/**
+ * A label edit carries the label's whole state, as the app writes it
+ * (`X/FH7.java:54-102`): the phone stores what it gets, so a missing name or
+ * color would be saved empty. A deleted label goes with `deleted` and
+ * `isActive: false` (`X/FH8.java:5-6`).
+ */
+const labelEditActionOf = (label: LabelActionBody): proto.SyncActionValue.ILabelEditAction => {
+	if (!/^\d+$/.test(String(label.id)) || Number(label.id) <= 0) {
+		throw new Boom(`Label id must be a positive number: ${label.id}`, { statusCode: 400 })
+	}
+
+	const deleted = !!label.deleted
+	if (!deleted && !label.name?.trim()) {
+		throw new Boom('A label edit carries its whole state: name is required', { statusCode: 400 })
+	}
+
+	const color = deleted ? 0 : (label.color ?? 0)
+	if (!Number.isInteger(color) || color < 0 || color > 19) {
+		throw new Boom(`Label color must be 0 to 19: ${label.color}`, { statusCode: 400 })
+	}
+
+	return {
+		name: label.name?.trim() ?? '',
+		color,
+		...(label.predefinedId ? { predefinedId: label.predefinedId } : {}),
+		orderIndex: label.orderIndex ?? Number(label.id),
+		deleted,
+		type: label.predefinedId
+			? proto.SyncActionValue.LabelEditAction.ListType.PREDEFINED
+			: proto.SyncActionValue.LabelEditAction.ListType.CUSTOM,
+		isActive: deleted ? false : (label.isActive ?? true),
+		isImmutable: false,
+		muteEndTimeMs: 0
+	}
+}
+
 export const chatModificationToAppPatch = (mod: ChatModification, jid: string) => {
 	const OP = proto.SyncdMutation.SyncdOperation
 	const getMessageRange = (lastMessages: LastMessageList) => {
@@ -829,7 +907,7 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 					messageTimestamp: timestamp
 				}
 			},
-			index: ['deleteMessageForMe', jid, key.id!, key.fromMe ? '1' : '0', '0'],
+			index: ['deleteMessageForMe', jid, key.id!, key.fromMe ? '1' : '0', appStateMessageParticipant(jid, key)],
 			type: 'regular_high',
 			apiVersion: 3,
 			operation: OP.SET
@@ -859,10 +937,9 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 			operation: OP.SET
 		}
 	} else if ('contact' in mod) {
+		// A removal carries only the timestamp, as the app sends it (`X/C190048Uv.java:29-92`).
 		patch = {
-			syncAction: {
-				contactAction: mod.contact || {}
-			},
+			syncAction: mod.contact ? { contactAction: mod.contact } : {},
 			index: ['contact', jid],
 			type: 'critical_unblock_low',
 			apiVersion: 2,
@@ -884,14 +961,16 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 			throw new Boom('Missing star message key', { statusCode: 400 })
 		}
 
+		// The app's star: `regular_high`, the sender in the index for group, broadcast
+		// and status messages (`X/C28481ChA.java`, `X/AbstractC32335ELq.java:12-21`).
 		patch = {
 			syncAction: {
 				starAction: {
 					starred: !!mod.star.star
 				}
 			},
-			index: ['star', jid, key.id, key.fromMe ? '1' : '0', '0'],
-			type: 'regular_low',
+			index: ['star', jid, key.id, key.fromMe ? '1' : '0', appStateMessageParticipant(jid, key)],
+			type: 'regular_high',
 			apiVersion: 2,
 			operation: OP.SET
 		}
@@ -938,12 +1017,7 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 	} else if ('addLabel' in mod) {
 		patch = {
 			syncAction: {
-				labelEditAction: {
-					name: mod.addLabel.name,
-					color: mod.addLabel.color,
-					predefinedId: mod.addLabel.predefinedId,
-					deleted: mod.addLabel.deleted
-				}
+				labelEditAction: labelEditActionOf(mod.addLabel)
 			},
 			index: ['label_edit', mod.addLabel.id],
 			type: 'regular',
@@ -1314,6 +1388,13 @@ export const processSyncAction = (
 	} else if (action?.contactAction) {
 		const results = processContactAction(action.contactAction, id, logger)
 		emitSyncActionResults(ev, results)
+	} else if (type === 'contact' && syncAction.operation === proto.SyncdMutation.SyncdOperation.REMOVE) {
+		// A removal carries only the timestamp (`X/C190048Uv.java:29-92`): the contact
+		// leaves the address book, and its saved name with it. `null`, not undefined,
+		// so the event buffer keeps it when it merges this upsert with another one.
+		if (id) {
+			ev.emit('contacts.upsert', [{ id, name: null, ...(isPnUser(id) ? { phoneNumber: id } : {}) }])
+		}
 	} else if (action?.pushNameSetting) {
 		const name = action?.pushNameSetting?.name
 		if (name && me?.name !== name) {

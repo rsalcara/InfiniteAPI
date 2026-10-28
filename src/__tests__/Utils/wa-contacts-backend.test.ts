@@ -74,6 +74,19 @@ describe('WaContactsBackend', () => {
 		expect(backend.getByJid(PN)!.username).toBe('renato2')
 	})
 
+	it('clears the saved name only on an address-book removal, never on a null displayName', () => {
+		backend.upsertRow({ jid: PN, waName: 'Renato', displayName: 'Renato Cliente' })
+
+		// null alone keeps it (copying a row onto its pair)
+		backend.upsertRow({ jid: PN, displayName: null })
+		expect(backend.getByJid(PN)!.display_name).toBe('Renato Cliente')
+
+		// the contact left the address book: the saved name goes, the push name stays
+		backend.upsertRow({ jid: PN, displayNameRemoved: true })
+		expect(backend.getByJid(PN)!.display_name).toBeNull()
+		expect(backend.getByJid(PN)!.wa_name).toBe('Renato')
+	})
+
 	it('copyFieldsTo backfill never clears the target username when source has none', () => {
 		// PN row has a username; LID row will be created with a different set later.
 		backend.upsertRow({ jid: LID, username: 'lidname' })

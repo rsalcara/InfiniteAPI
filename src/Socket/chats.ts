@@ -2039,8 +2039,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const appPatch = async (patchCreate: WAPatchCreate) => {
-		const name = patchCreate.type
+	const appPatch = async (patchCreate: WAPatchCreate | WAPatchCreate[]) => {
+		// Several mutations of one collection go in a single patch, as the app sends them.
+		const creates = Array.isArray(patchCreate) ? patchCreate : [patchCreate]
+		if (!creates.length) {
+			throw new Boom('Missing app patch', { statusCode: 400 })
+		}
+
+		const name = creates[0]!.type
 		const myAppStateKeyId = authState.creds.myAppStateKeyId
 		if (!myAppStateKeyId) {
 			throw new Boom('App state key not present!', { statusCode: 400 })
@@ -2054,17 +2060,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				// Shape only — never `syncAction`: its value is the payload (the
 				// account NCT salt on `nct_salt_sync`), and a log line is no place
 				// for a secret. Jids in `index` are fine (logs may carry them).
-				logger.debug(
-					{
-						patch: {
-							type: patchCreate.type,
-							index: patchCreate.index,
-							operation: patchCreate.operation,
-							apiVersion: patchCreate.apiVersion
-						}
-					},
-					'applying app patch'
-				)
+				const shapes = creates.map(({ type, index, operation, apiVersion }) => ({ type, index, operation, apiVersion }))
+				logger.debug({ patch: shapes.length === 1 ? shapes[0] : shapes }, 'applying app patch')
 
 				await resyncAppState([name], false)
 
@@ -2281,40 +2278,70 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	/**
 	 * Star or Unstar a message
 	 */
-	const star = (jid: string, messages: { id: string; fromMe?: boolean }[], star: boolean) => {
-		return chatModify(
-			{
-				star: {
-					messages,
-					star
-				}
-			},
-			jid
-		)
+	const star = async (
+		jid: string,
+		messages: { id: string; fromMe?: boolean; participant?: string }[],
+		star: boolean
+	) => {
+		if (!messages.length) {
+			throw new Boom('Missing star message key', { statusCode: 400 })
+		}
+
+		// Every message is starred, one mutation per message in a single patch, as the
+		// app sends it: the server applies them all or none.
+		await appPatch(messages.map(message => chatModificationToAppPatch({ star: { messages: [message], star } }, jid)))
 	}
 
 	/**
 	 * Add or Edit Contact
 	 */
-	const addOrEditContact = (jid: string, contact: proto.SyncActionValue.IContactAction) => {
+	const addOrEditContact = async (jid: string, contact: proto.SyncActionValue.IContactAction) => {
+		const pn = await addressBookPhoneJid(jid)
+		const fullName = contact.fullName?.trim()
+		if (!fullName) {
+			throw new Boom('A contact needs fullName', { statusCode: 400 })
+		}
+
+		// As the app writes it (`X/C190048Uv.java:29-92`): always the full name and
+		// whether the phone saves it to its address book; the first name only when it
+		// is not the first word of the full name; the LID when known; never `pnJid`.
+		const firstName = contact.firstName?.trim()
+		const lidJid = contact.lidJid || (await getKnownLIDForPN(pn)) || undefined
 		return chatModify(
 			{
-				contact
+				contact: {
+					fullName,
+					...(firstName && firstName !== fullName.split(/\s+/)[0] ? { firstName } : {}),
+					...(lidJid ? { lidJid } : {}),
+					...(contact.username ? { username: contact.username } : {}),
+					saveOnPrimaryAddressbook: contact.saveOnPrimaryAddressbook ?? false
+				}
 			},
-			jid
+			pn
 		)
 	}
 
 	/**
 	 * Remove Contact
 	 */
-	const removeContact = (jid: string) => {
+	const removeContact = async (jid: string) => {
 		return chatModify(
 			{
 				contact: null
 			},
-			jid
+			await addressBookPhoneJid(jid)
 		)
+	}
+
+	/** The address book is keyed by phone number; the app drops a LID index (`X/C190028Ut.java:60-113`). */
+	const addressBookPhoneJid = async (jid: string) => {
+		const normalized = jidNormalizedUser(jid)
+		const pn = isAnyLidUser(normalized) ? await getPNForLID(normalized) : normalized
+		if (!pn || !isAnyPnUser(pn)) {
+			throw new Boom(`The address book needs a phone number: ${jid}`, { statusCode: 400 })
+		}
+
+		return jidNormalizedUser(pn)
 	}
 
 	/**
@@ -3117,7 +3144,14 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				lid = c.lid ? jidNormalizedUser(c.lid) : (await signalRepository.lidMapping.getKnownLIDForPN(id)) || undefined
 			}
 
-			const fields = { waName: c.notify, displayName: c.name, status: c.status, username: c.username }
+			// `name: null`: the contact left the address book, so its saved name goes.
+			const fields = {
+				waName: c.notify,
+				displayName: c.name ?? undefined,
+				...(c.name === null ? { displayNameRemoved: true } : {}),
+				status: c.status,
+				username: c.username
+			}
 			if (pn) {
 				waContactsBackend.upsertRow({ jid: pn, ...fields })
 			}

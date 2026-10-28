@@ -77,6 +77,11 @@ export type WaContactRow = {
 	waName?: string | null
 	/** the name saved locally (mobile `display_name`). */
 	displayName?: string | null
+	/**
+	 * The contact left the address book: the saved name is cleared (a null
+	 * `displayName` alone keeps it, as when copying a row onto its pair).
+	 */
+	displayNameRemoved?: boolean
 	status?: string | null
 	/**
 	 * @username (column added by wa.db migration v1). Distinct tri-state:
@@ -117,14 +122,15 @@ export class WaContactsBackend {
 			// signal). So it is driven by a separate "provided" flag —
 			// `CASE WHEN <provided> THEN excluded.username ELSE username END` — where
 			// `undefined` → keep, `null` → clear, string → set. is_whatsapp_user is
-			// always 1. Requires the UNIQUE jid index (wa.db mig v2).
+			// always 1. `display_name` is cleared only by an explicit address-book
+			// removal flag. Requires the UNIQUE jid index (wa.db mig v2).
 			upsert: this.db.prepare(
 				'INSERT INTO wa_contacts (jid, is_whatsapp_user, wa_name, display_name, status, username) ' +
 					'VALUES (?, 1, ?, ?, ?, ?) ' +
 					'ON CONFLICT(jid) DO UPDATE SET ' +
 					'  is_whatsapp_user = 1, ' +
 					'  wa_name = COALESCE(excluded.wa_name, wa_name), ' +
-					'  display_name = COALESCE(excluded.display_name, display_name), ' +
+					'  display_name = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(excluded.display_name, display_name) END, ' +
 					'  status = COALESCE(excluded.status, status), ' +
 					'  username = CASE WHEN ? = 1 THEN excluded.username ELSE username END'
 			),
@@ -139,16 +145,18 @@ export class WaContactsBackend {
 	 * Upsert one contact row by jid. For wa_name/display_name/status, an omitted
 	 * (undefined) OR null field is left untouched. For `username`, `undefined`
 	 * leaves it untouched while an explicit `null` CLEARS it (the username-delete
-	 * signal) — distinguished by the `username_provided` flag.
+	 * signal) — distinguished by the `username_provided` flag. `displayNameRemoved`
+	 * clears the saved name (the contact left the address book).
 	 */
 	upsertRow(row: WaContactRow): void {
 		const usernameProvided = row.username !== undefined ? 1 : 0
 		this.stmts.upsert.run(
 			row.jid,
 			nz(row.waName),
-			nz(row.displayName),
+			row.displayNameRemoved ? null : nz(row.displayName),
 			nz(row.status),
 			nz(row.username),
+			row.displayNameRemoved ? 1 : 0,
 			usernameProvided
 		)
 	}

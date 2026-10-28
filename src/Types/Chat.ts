@@ -151,7 +151,7 @@ export type ChatModification =
 	  }
 	| {
 			star: {
-				messages: { id: string; fromMe?: boolean }[]
+				messages: { id: string; fromMe?: boolean; participant?: string }[]
 				star: boolean
 			}
 	  }
