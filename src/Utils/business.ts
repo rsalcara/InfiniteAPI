@@ -14,6 +14,7 @@ import type {
 	WAMediaUpload,
 	WAMediaUploadFunction
 } from '../Types'
+import type { UpdateBussinesProfileProps } from '../Types/Bussines'
 import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString } from '../WABinary'
 import { generateMessageIDV2 } from './generics'
 import {
@@ -23,6 +24,106 @@ import {
 	MEDIA_TMP_FILE_MODE,
 	removeTmpFiles
 } from './messages-media'
+
+/** A business profile edit, as the app sends it: no `to`, the IQ id added by `query`. */
+export const businessProfileIq = (content: BinaryNode[]): BinaryNode => ({
+	tag: 'iq',
+	attrs: {
+		type: 'set',
+		xmlns: 'w:biz'
+	},
+	content: [
+		{
+			tag: 'business_profile',
+			attrs: {
+				v: '3',
+				mutation_type: 'delta'
+			},
+			content
+		}
+	]
+})
+
+/** A coordinate as the app writes it (`Double.toString`), "0.0" when unknown. */
+const businessCoordinate = (value: number | undefined) =>
+	typeof value === 'number' && Number.isFinite(value)
+		? Number.isInteger(value)
+			? value.toFixed(1)
+			: String(value)
+		: '0.0'
+
+/** The opening hours of the business profile (`X/AbstractC37140GRs`): minutes, timezone when set. */
+const businessHoursNode = (hours: NonNullable<UpdateBussinesProfileProps['hours']>): BinaryNode => ({
+	tag: 'business_hours',
+	attrs: hours.timezone ? { timezone: hours.timezone } : {},
+	content: hours.days.map((dayConfig): BinaryNode => {
+		const attrs: Record<string, string> = { day_of_week: dayConfig.day, mode: dayConfig.mode }
+		if (dayConfig.mode === 'specific_hours') {
+			attrs.open_time = dayConfig.openTimeInMinutes
+			attrs.close_time = dayConfig.closeTimeInMinutes
+		}
+
+		return { tag: 'business_hours_config', attrs }
+	})
+})
+
+/**
+ * The fields of a business profile edit, one IQ each, as the app sends them
+ * (`X/C27421C9a.A02`), in its order: description, categories, address, hours,
+ * email, websites. The address always goes with its latitude and longitude
+ * ("0.0" when unknown); an empty list of websites sends an empty `<website/>`
+ * and `hours: null` an empty `<business_hours/>`, which clear them.
+ */
+export const businessProfileEditFields = (args: UpdateBussinesProfileProps): BinaryNode[][] => {
+	const fields: BinaryNode[][] = []
+	if (args.description !== undefined && args.description !== null) {
+		fields.push([{ tag: 'description', attrs: {}, content: args.description }])
+	}
+
+	if (args.categories !== undefined) {
+		if (args.categories.length < 1 || args.categories.length > 3) {
+			throw new Boom('A business profile has 1 to 3 categories', { statusCode: 400 })
+		}
+
+		fields.push([
+			{
+				tag: 'categories',
+				attrs: {},
+				content: args.categories.map(id => ({ tag: 'category', attrs: { id: String(id) } }))
+			}
+		])
+	}
+
+	if (args.address !== undefined && args.address !== null) {
+		fields.push([
+			{ tag: 'address', attrs: {}, content: args.address },
+			{ tag: 'latitude', attrs: {}, content: businessCoordinate(args.latitude) },
+			{ tag: 'longitude', attrs: {}, content: businessCoordinate(args.longitude) }
+		])
+	}
+
+	if (args.hours !== undefined) {
+		fields.push([args.hours ? businessHoursNode(args.hours) : { tag: 'business_hours', attrs: {} }])
+	}
+
+	if (args.email !== undefined && args.email !== null) {
+		fields.push([{ tag: 'email', attrs: {}, content: args.email }])
+	}
+
+	if (args.websites !== undefined) {
+		fields.push(
+			args.websites.length
+				? args.websites.map(website => ({ tag: 'website', attrs: {}, content: website }))
+				: [{ tag: 'website', attrs: {} }]
+		)
+	}
+
+	if (!fields.length) {
+		throw new Boom('A business profile edit needs at least one field', { statusCode: 400 })
+	}
+
+	return fields
+}
 
 export const parseCatalogNode = (node: BinaryNode) => {
 	const catalogNode = getBinaryNodeChild(node, 'product_catalog')
@@ -115,6 +216,16 @@ export const toProductNode = (productId: string | undefined, product: ProductCre
 			tag: 'retailer_id',
 			attrs: {},
 			content: Buffer.from(product.retailerId)
+		})
+	}
+
+	// The product link, which the app sends with the product (its `url`) and the
+	// catalog reads back (parseProductNode `url`).
+	if (typeof product.url !== 'undefined') {
+		content.push({
+			tag: 'url',
+			attrs: {},
+			content: Buffer.from(product.url)
 		})
 	}
 

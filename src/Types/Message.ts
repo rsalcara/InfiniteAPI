@@ -1111,6 +1111,22 @@ export type AnyRegularMessageContent = (
 	  }
 	| {
 			/**
+			 * Shares the whole catalog as the app does today: its link (wa.me/c/<number>) in a
+			 * text with an image preview, which the receiver shows with "View catalog".
+			 */
+			productCatalog: {
+				/** The preview image. */
+				catalogImage: WAMediaUpload
+				/** The preview title. */
+				title?: string
+				/** The text before the link. */
+				description?: string
+				/** The catalog owner (a phone-number jid); ours when left out. */
+				businessOwnerJid?: string
+			}
+	  }
+	| {
+			/**
 			 * Native Flow Buttons - Modern button message format
 			 * Reply-only sets with 1-16 options use the legacy reply envelope.
 			 * Sets with 17-30 reply options are represented as a single-select list.

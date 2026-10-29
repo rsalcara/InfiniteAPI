@@ -2856,20 +2856,31 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 					const isCTAOnly = hasCTA && !hasQuickReply
 
 					if (buttonType === 'list') {
+						// A list of catalog products goes as the app sends it, with the type only
+						// (smali `X/EjC.2`: `biz > list type="product_list"`); every other list keeps
+						// the node it has always had.
+						const isProductList = listMsg?.listType === proto.Message.ListMessage.ListType.PRODUCT_LIST
 						deferredNodes.push({
 							tag: 'biz',
 							attrs: {},
 							content: [
 								{
 									tag: 'list',
-									attrs: {
-										type: 'product_list',
-										v: '2'
-									}
+									attrs: isProductList
+										? { type: 'product_list' }
+										: {
+												type: 'product_list',
+												v: '2'
+											}
 								}
 							]
 						})
-						logger.info({ msgId, to: destinationJid }, '[BIZ NODE] Injected biz > list (product_list, v=2)')
+						logger.info(
+							{ msgId, to: destinationJid, isProductList },
+							isProductList
+								? '[BIZ NODE] Injected biz > list (product_list)'
+								: '[BIZ NODE] Injected biz > list (product_list, v=2)'
+						)
 					} else {
 						// Legacy buttonsMessage uses the same outer business routing
 						// contributor as the proven #710 wire shape. The message payload

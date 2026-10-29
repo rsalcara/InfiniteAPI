@@ -1068,6 +1068,22 @@ await sock.addLabel('', { id: '12', name: 'Clientes VIP', deleted: true })
 await sock.addChatLabel(jid, '12')
 ```
 
+### WhatsApp Business: profile, catalog and quick replies
+- `updateBussinesProfile` sends one field per request, as the app: description, categories (1 to 3 ids), address (with `latitude`/`longitude`), hours (`null` clears them), email and websites (an empty list clears them). `getBusinessProfile` also returns every website, the categories with their ids, the coordinates and the cover photo id.
+- A product message always names the catalog owner (yours by default) and the product's image count; `productCatalog` shares the whole catalog as the app does today: its link (`https://wa.me/c/<number>`) after the description, with an image preview titled `title`, which the receiver shows with a "View catalog" button.
+- `catalogGraphql: 'app'` in the socket config sends the catalog through the Android app's GraphQL operations, with the app's operation names and doc ids (`CATALOG_GRAPHQL_PERSISTED_OPERATIONS`): your own catalog with the account's Business user token on graph.facebook.com, other businesses' catalogs with the app token on graph.whatsapp.com. It also enables what only GraphQL has: `createCatalog`, `getProduct`, `getProducts`, `getCollection`, `createCollection`, `updateCollection`, `deleteCollections`, `productVisibility`, `productAppeal`, `reportProduct`, `setCatalogCartEnabled`, `getCatalogCategories`, `getCatalogPromotions` and `getLinkedCatalogEligibility`. The token comes from the canonical credential of a QR pairing; without it reads and product edits use the `w:biz:catalog` IQs and the GraphQL-only operations answer 412. A function instead of `'app'` replaces the transport. Without `catalogGraphql`, everything uses the IQs and the GraphQL-only operations answer 501.
+- Quick replies use an integer id (the phone ignores any other), send their usage count and keywords, and a removal carries only `deleted`. Quick replies changed on the phone arrive as `quick-replies.update`.
+```ts
+await sock.updateBussinesProfile({ description: 'Loja', websites: ['https://loja.example'], categories: ['133436743388217'] })
+await sock.sendMessage(jid, { productCatalog: { catalogImage: { url: 'https://loja.example/capa.jpg' }, title: 'Catálogo' } })
+await sock.addOrEditQuickReply({ id: '1', shortcut: 'pix', message: 'Nossa chave Pix é o CNPJ.' })
+// with catalogGraphql: 'app'
+const { collection } = await sock.createCollection('Verão', ['7001', '7002'])
+await sock.productVisibility(['7002'], true)
+await sock.productAppeal('7003', 'O produto segue as políticas de comércio')
+await sock.deleteCollections([collection!.id])
+```
+
 ### Address Book
 - Keyed by phone number (a LID is mapped to it), always with `fullName`; `saveOnPrimaryAddressbook: true` also saves it to the phone's address book (default `false`, WhatsApp only).
 ```ts

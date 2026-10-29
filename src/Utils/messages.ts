@@ -34,7 +34,14 @@ import type {
 	WATextMessage
 } from '../Types'
 import { WAMessageStatus, WAProto } from '../Types'
-import { isAnyLidUser, isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
+import {
+	isAnyLidUser,
+	isJidGroup,
+	isJidNewsletter,
+	isJidStatusBroadcast,
+	jidDecode,
+	jidNormalizedUser
+} from '../WABinary'
 import { sha256 } from './crypto'
 import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics'
 import type { ILogger } from './logger'
@@ -1127,6 +1134,8 @@ const LIST_LIMITS = {
 const MAX_MEDIA_QUICK_REPLY_BUTTONS = 10
 const MAX_LEGACY_QUICK_REPLY_BUTTONS = 16
 const MAX_QUICK_REPLY_OPTIONS = LIST_LIMITS.MAX_TOTAL_ROWS
+/** The catalog-share preview thumbnail, as wide as the link previews. */
+const CATALOG_PREVIEW_THUMBNAIL_WIDTH = 192
 
 const truncateUtf16 = (value: string, maxLength: number): string => {
 	if (value.length <= maxLength) return value
@@ -2179,13 +2188,44 @@ export const generateWAMessageContent = async (
 		m.ptvMessage = videoMessage
 	} else if (hasNonNullishProperty(message, 'product')) {
 		const { imageMessage } = await prepareWAMessageMedia({ image: message.product.productImage }, options)
+		// As the app sends it (`X/E46.A00`): the catalog owner always (the receiver drops a
+		// product without it; ours by default) and the product's image count.
+		const ownerJid = message.businessOwnerJid || (options as MessageGenerationOptions).userJid
 		m.productMessage = WAProto.Message.ProductMessage.create({
 			...message,
+			...(ownerJid ? { businessOwnerJid: jidNormalizedUser(ownerJid) } : {}),
 			product: {
 				...message.product,
+				productImageCount: message.product.productImageCount ?? 1,
 				productImage: imageMessage
 			}
 		})
+	} else if (hasNonNullishProperty(message, 'productCatalog')) {
+		// Share the whole catalog as the app does today: the catalog link in a text with an
+		// image preview (`X/C32220EGx` convertCatalogToTextMessageForPreview). The receiver
+		// shows "View catalog" under the preview of a wa.me/c link (`X/C28337Cep`, deep link
+		// 6); the old ProductMessage.catalog is deprecated and shows as unsupported
+		// (`X/C33118Egf`).
+		const { catalogImage, title, description, businessOwnerJid } = message.productCatalog
+		const ownerJid = businessOwnerJid || (options as MessageGenerationOptions).userJid
+		const owner = ownerJid ? jidDecode(jidNormalizedUser(ownerJid)) : undefined
+		if (!owner?.user || owner.server !== 's.whatsapp.net') {
+			throw new Boom('A catalog share needs the phone number of the catalog owner (businessOwnerJid)', {
+				statusCode: 400
+			})
+		}
+
+		const link = `https://wa.me/c/${owner.user}`
+		const { stream } = await getStream(catalogImage, options.options)
+		const { buffer: jpegThumbnail } = await extractImageThumb(stream, CATALOG_PREVIEW_THUMBNAIL_WIDTH)
+		m.extendedTextMessage = {
+			// The description, then the link on its own line, unless it already has it.
+			text: !description ? link : description.includes(link) ? description : `${description}\n${link}`,
+			matchedText: link,
+			...(title ? { title } : {}),
+			jpegThumbnail,
+			previewType: proto.Message.ExtendedTextMessage.PreviewType.IMAGE
+		}
 	} else if (hasNonNullishProperty(message, 'listReply')) {
 		m.listResponseMessage = { ...message.listReply }
 	} else if (hasNonNullishProperty(message, 'event')) {

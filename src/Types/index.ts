@@ -83,6 +83,12 @@ export type WABusinessProfile = {
 	}
 	website: string[]
 	category?: string
+	/** Every category with its id (an edit sends the ids). */
+	categories?: { id: string; name?: string }[]
+	latitude?: number
+	longitude?: number
+	/** The cover photo (its id removes it). */
+	coverPhoto?: { id: string; url?: string }
 	wid?: string
 	address?: string
 }

@@ -2,6 +2,7 @@ import type { Boom } from '@hapi/boom'
 import { proto } from '../../WAProto/index.js'
 import type { AuthenticationCreds, LIDMapping } from './Auth'
 import type { AuthStateCapabilities } from './AuthCapabilities'
+import type { QuickReplyUpdate } from './Bussines'
 import type { WACallEvent } from './Call'
 import type { Chat, ChatUpdate, PresenceData } from './Chat'
 import type { Contact } from './Contact'
@@ -269,6 +270,8 @@ export type BaileysEventMap = {
 	/** Receive an update on a call, including when the call was received, rejected, accepted */
 	call: WACallEvent[]
 	'labels.edit': Label
+	/** a quick reply (message shortcut) the phone created, edited or removed */
+	'quick-replies.update': QuickReplyUpdate
 	'labels.association': { association: LabelAssociation; type: 'add' | 'remove' }
 
 	/** Newsletter-related events */

@@ -1,6 +1,7 @@
 import type { Agent } from 'https'
 import type { URL } from 'url'
 import { proto } from '../../WAProto/index.js'
+import type { CatalogGraphqlTransport } from '../Utils/business-graphql'
 import type { InboundDecryptJournal } from '../Utils/inbound-decrypt-journal'
 import type { ILogger } from '../Utils/logger'
 import type { AuthenticationState, LIDMapping, SignalAuthState, TransactionCapabilityOptions } from './Auth'
@@ -174,6 +175,19 @@ export type SocketConfig = {
 	 * from the primary's).
 	 */
 	nctSaltFallback?: 'mint' | 'off'
+	/**
+	 * The catalog as the Android app sends it (its GraphQL catalog). `'app'` uses
+	 * the engine's transport (`makeAppCatalogGraphqlTransport`: own catalog with
+	 * the account's Business user token, other businesses with the app token,
+	 * mutations on graph.facebook.com); a function replaces it. When set,
+	 * `getCatalog`, `getCollections`, `productCreate`, `productUpdate` and
+	 * `productDelete` build the app's variables and go through it — falling back
+	 * to the `w:biz:catalog` IQs when the account holds no token — and the
+	 * GraphQL-only operations (catalog creation, collections, visibility, appeal,
+	 * report, cart) become available. When unset everything uses the IQs and the
+	 * GraphQL-only operations answer 501.
+	 */
+	catalogGraphql?: CatalogGraphqlTransport | 'app'
 	/**
 	 * Controls what happens when the optional start-chat lookup is unavailable.
 	 * `observe` preserves existing send behavior; `require-known` is intended

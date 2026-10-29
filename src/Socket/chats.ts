@@ -1509,13 +1509,33 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				? getBinaryNodeChildren(businessHours, 'business_hours_config')
 				: undefined
 			const websiteStr = website?.content?.toString()
+			// Every website, the categories with their ids, the coordinates and the cover
+			// (Lote 5): what an edit needs to send the profile back as the app does.
+			const websites = getBinaryNodeChildren(profiles, 'website')
+				.map(node => node.content?.toString())
+				.filter((value): value is string => !!value)
+			const categories = getBinaryNodeChildren(getBinaryNodeChild(profiles, 'categories'), 'category')
+				.filter(node => node.attrs?.id)
+				.map(node => ({ id: node.attrs.id!, name: node.content?.toString() || undefined }))
+			const coordinate = (tag: string) => {
+				const value = Number(getBinaryNodeChild(profiles, tag)?.content?.toString())
+				return Number.isFinite(value) ? value : undefined
+			}
+
+			const cover = getBinaryNodeChild(profiles, 'cover_photo')
 			return {
 				wid: profiles.attrs?.jid,
 				address: address?.content?.toString(),
 				description: description?.content?.toString() || '',
-				website: websiteStr ? [websiteStr] : [],
+				website: websites.length ? websites : websiteStr ? [websiteStr] : [],
 				email: email?.content?.toString(),
 				category: category?.content?.toString(),
+				...(categories.length ? { categories } : {}),
+				...(coordinate('latitude') !== undefined ? { latitude: coordinate('latitude') } : {}),
+				...(coordinate('longitude') !== undefined ? { longitude: coordinate('longitude') } : {}),
+				...(cover?.attrs?.id
+					? { coverPhoto: { id: cover.attrs.id, ...(cover.attrs.url ? { url: cover.attrs.url } : {}) } }
+					: {}),
 				business_hours: {
 					timezone: businessHours?.attrs?.timezone,
 					business_config: businessHoursConfig?.map(({ attrs }) => attrs as unknown as WABusinessHoursConfig)

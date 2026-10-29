@@ -999,17 +999,31 @@ export const chatModificationToAppPatch = (mod: ChatModification, jid: string) =
 			operation: OP.SET
 		}
 	} else if ('quickReply' in mod) {
+		const reply = mod.quickReply
+		// The reply's integer id: the phone ignores one that is not a 32-bit integer
+		// (`X/AbstractC34734FIc`).
+		const id = reply.id || reply.timestamp || String(Math.floor(Date.now() / 1000))
+		if (!/^\d+$/.test(id) || Number(id) < 1 || Number(id) > 2147483647) {
+			throw new Boom(`Quick reply id must be a positive 32-bit integer: ${id}`, { statusCode: 400 })
+		}
+
+		// As the app builds it (`X/G6X.A03`): deleted and count always; message, shortcut,
+		// keywords and label ids only when there are any. A removal carries deleted and
+		// count only (`X/C39134HFm.ADF`).
 		patch = {
 			syncAction: {
-				quickReplyAction: {
-					count: 0,
-					deleted: mod.quickReply.deleted || false,
-					keywords: [],
-					message: mod.quickReply.message || '',
-					shortcut: mod.quickReply.shortcut || ''
-				}
+				quickReplyAction: reply.deleted
+					? { deleted: true, count: 0 }
+					: {
+							deleted: false,
+							count: reply.count ?? 0,
+							...(reply.message !== undefined && reply.message !== null ? { message: reply.message } : {}),
+							...(reply.shortcut !== undefined && reply.shortcut !== null ? { shortcut: reply.shortcut } : {}),
+							...(reply.keywords?.length ? { keywords: reply.keywords } : {}),
+							...(reply.associatedLabelIds?.length ? { associatedLabelIds: reply.associatedLabelIds } : {})
+						}
 			},
-			index: ['quick_reply', mod.quickReply.timestamp || String(Math.floor(Date.now() / 1000))],
+			index: ['quick_reply', id],
 			type: 'regular',
 			apiVersion: 2,
 			operation: OP.SET
@@ -1475,6 +1489,20 @@ export const processSyncAction = (
 		}
 
 		emitMessageRangeDelete('deleteChat', action?.deleteChatAction?.messageRange)
+	} else if (action?.quickReplyAction && type === 'quick_reply' && id) {
+		// A quick reply the phone created, edited or removed (app-state `quick_reply`,
+		// `X/G6X`): the store is the phone's, a companion only mirrors it.
+		const reply = action.quickReplyAction
+		ev.emit('quick-replies.update', {
+			id,
+			...(reply.shortcut ? { shortcut: reply.shortcut } : {}),
+			...(reply.message ? { message: reply.message } : {}),
+			keywords: reply.keywords ?? [],
+			count: reply.count ?? 0,
+			deleted: !!reply.deleted || syncAction.operation === proto.SyncdMutation.SyncdOperation.REMOVE,
+			associatedLabelIds: reply.associatedLabelIds ?? [],
+			...(action.timestamp != null ? { timestamp: toNumber(action.timestamp) } : {})
+		})
 	} else if (action?.labelEditAction) {
 		const { name, color, deleted, predefinedId } = action.labelEditAction
 
