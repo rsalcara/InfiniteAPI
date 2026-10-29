@@ -105,10 +105,17 @@ transporte não transforma o processo em telefone principal. O critério oficial
 zero em companions. A validação ocorre antes do relay para não devolver um
 `messageId` de uma mensagem que o servidor descartará silenciosamente.
 
+Em 29/10/2026, um canal Android nativo vinculado por QR mandou o compartilhamento
+com a mensagem igual à do app: o servidor aceitou o envio e não entregou a quem
+recebe. O bloqueio vale, portanto, para todo dispositivo vinculado, Android ou web.
+
 Além dessa restrição, a biblioteca não coleta GPS nem executa o ciclo contínuo
 de saída do telefone principal (`IQ start` -> atualizações criptografadas em
 `<ib><location>` -> notificação final). Gerar apenas o payload inicial e
-distribuir a chave `location@broadcast` não equivale a esse ciclo.
+distribuir a chave `location@broadcast` não equivale a esse ciclo. A cifra
+fast-ratchet do app (`X/SfY`, `X/RrZ`, `X/C14440kG.A0T`, em
+`src/Signal/fast-ratchet.ts`) e as stanzas desse ciclo
+(`src/Utils/live-location.ts`) já existem, ainda não ligadas ao socket.
 
 Portanto:
 

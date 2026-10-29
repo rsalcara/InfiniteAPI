@@ -11,7 +11,8 @@ describe('assertCanStartLiveLocation', () => {
 		expect(() => assertCanStartLiveLocation(deviceId)).not.toThrow()
 	})
 
-	it('rejects a QR/pair-code companion before any relay is attempted', () => {
+	// From a linked Android device the server accepts the share and does not deliver it (2026-10-29).
+	it('rejects a QR/pair-code companion, Android or web, before any relay is attempted', () => {
 		try {
 			assertCanStartLiveLocation(24)
 			throw new Error('expected linked-device rejection')
