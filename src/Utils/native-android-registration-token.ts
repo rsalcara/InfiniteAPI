@@ -23,7 +23,10 @@ import { nativeAndroidRegistrationAppVersion } from './native-android-registrati
  *    (`NO_WRAP`): standard alphabet, padding kept.
  *
  * Variant sources verified 1:1:
- * - business: W4B 2.26.36.72 `X.FDh` -> `X/C34391FDh`.
+ * - business: W4B 2.26.40.73 (the pinned build) `X/C49965LxZ.A01`, salt in
+ *   `X/LQG.A00`, signatures from `X/C1NE.A06` (`getSigningCertificateHistory()`
+ *   on SDK 28+), output `X/C6G2.A19` (`Base64.encodeToString(hmac, 2)`); the
+ *   same chain as W4B 2.26.36.72 `X.FDh` -> `X/C34391FDh`.
  * - consumer: Messenger 2.26.37.6 `X/C34840FUs` and 2.26.38.10 `X/C39898Hdz`
  *   (same chain; salt constant in `X/AbstractC34151F0n.A00` / `X/H8T.A00`),
  *   cert from `X/C35521hO.A08` / `X/C1KB.A08`.

@@ -38,20 +38,31 @@ export type NativeAndroidRegistrationUserAgentParts = {
 }
 
 /**
- * Official client build of W4B 2.26.36.72 — the build the server's token
- * validation answers today. Wire evidence 2026-10-12: a request announcing
- * 2.26.39.72 with material extracted from the official 39.72 APK (xxhdpi
- * logo byte-identical to the validated one, same lineage cert, documented
- * dex-md5 rule) answers `bad_token`, while the same flow on 2.26.36.72
- * material answers `no_routes` minutes apart. 39.72 is a 2-day-old staged
- * rollout — the prepared material/fixtures stay in the tree
- * (`w4b-2.26.39.72/`) for the switch back once the server registers the
- * build. The app registers and logs in with the SAME build, so a
- * registration-seeded identity carries this version and every later
- * ClientPayload.userAgent.appVersion matches the registration User-Agent
- * byte for byte.
+ * Official client build pinned for the business (W4B) registration flow.
+ *
+ * Moved to 2.26.40.73 (2026-10-19): the previous 2.26.36.72 build ages out of
+ * the Play-Integrity-fresh window as its install date recedes, so the whole
+ * chain is tracked forward to the current build. Material for this build was
+ * extracted from the official 2.26.40.73 APK (xxhdpi about_logo byte-identical
+ * to the validated one, same `history[0]` lineage cert — both unchanged since
+ * 36.72 — and the build's own classes.dex MD5), so only the dex-md5 and the
+ * announced version move. The app registers and logs in with the SAME build,
+ * so a registration-seeded identity carries this version and every later
+ * ClientPayload.userAgent.appVersion matches the registration User-Agent byte
+ * for byte.
+ *
+ * The primary registration announces exclusively this build: token material
+ * whose manifest names any other build (the previous 36.72, the prepared
+ * 39.72, a newer one) is refused by `validateMaterialManifest`, so the token,
+ * the User-Agent and the creds always describe 2.26.40.73. Material checked
+ * against the official APK set (base.apk classes.dex MD5 76d201bd…,
+ * split_config.xxhdpi `drawable-xxhdpi-v4/about_logo.png` sha256 bcf87af0…,
+ * "Brian Acton" cert signing the v1 block and present in the lineage).
+ *
+ * Wire note (2026-10-12): 2.26.39.72 material answered `bad_token` while
+ * 2.26.36.72 answered `no_routes` — the server registers new builds with a lag.
  */
-export const NATIVE_ANDROID_REGISTRATION_APP_VERSION: NativeAndroidAppVersion = [2, 26, 36, 72]
+export const NATIVE_ANDROID_REGISTRATION_APP_VERSION: NativeAndroidAppVersion = [2, 26, 40, 73]
 /**
  * Official client build of the consumer APK (com.whatsapp 2.26.40.7). Pinned
  * to the SAME build the consumer token material comes from
@@ -59,8 +70,8 @@ export const NATIVE_ANDROID_REGISTRATION_APP_VERSION: NativeAndroidAppVersion = 
  * that build's `classes.dex`, so a User-Agent announcing another version
  * describes a different client than the one the token proves and the server
  * answers `bad_token` ("a token that does not belong to the client sending
- * it"). Business keeps 2.26.36.72 for the same reason — that is the build its
- * material is read from and the pair that already registers.
+ * it"). Business pins 2.26.40.73 for the same reason — that is the build its
+ * material is read from.
  */
 export const NATIVE_ANDROID_REGISTRATION_CONSUMER_APP_VERSION: NativeAndroidAppVersion = [2, 26, 40, 7]
 /** Official client version embedded in the registration User-Agent. */
@@ -81,8 +92,9 @@ export const nativeAndroidRegistrationAppVersion = (
 const sanitizeUserAgentPart = (value: string): string => value.replace(/[^,\.\w\-\(\)]/g, '_')
 
 /**
- * Official registration User-Agent (`X.0d3.A00`, W4B 2.26.36.72):
- * `WhatsApp/2.26.36.72 SMBA/<release> Device/<manufacturer>-<model>`, each
+ * Official registration User-Agent (W4B 2.26.40.73 `X/C18440qy.A00`, same
+ * builder as 2.26.36.72 `X.0d3.A00`):
+ * `WhatsApp/2.26.40.73 SMBA/<release> Device/<manufacturer>-<model>`, each
  * device part sanitized with the APK's `[^,\.\w\-\(\)]` -> `_` rule. The
  * registration platform selector rejects requests without it. The consumer
  * build names itself `Android` (live native registration capture) — the
@@ -137,12 +149,35 @@ export const buildNativeAndroidRegistrationUserAgent = (
  */
 export const mapAttestedDeviceProfile = (
 	raw: Record<string, string> | undefined
-): Pick<NativeAndroidDeviceProfile, 'manufacturer' | 'deviceModelType' | 'osVersion'> | undefined => {
-	const manufacturer = raw?.manufacturer?.trim()
-	const model = (raw?.model ?? raw?.deviceModelType)?.trim()
-	const osVersion = (raw?.androidVersion ?? raw?.osVersion)?.trim()
+):
+	| (Pick<NativeAndroidDeviceProfile, 'manufacturer' | 'deviceModelType' | 'osVersion'> &
+			Partial<Pick<NativeAndroidDeviceProfile, 'device' | 'deviceBoard' | 'osBuildNumber'>>)
+	| undefined => {
+	// The companion (InfiniteAPI-Connector) reports the device's full `Build.*`
+	// tuple so the engine announces the EXACT real hardware instead of a
+	// catalog sorteio. Core identity (manufacturer/model/osVersion) is required;
+	// the rest override the persisted profile's Build fields when present so the
+	// announced device is coherent (no Xiaomi model over a Samsung build).
+	const clean = (value: string | undefined): string | undefined => {
+		const trimmed = value?.trim()
+		return trimmed && trimmed.toLowerCase() !== 'unknown' ? trimmed : undefined
+	}
+
+	const manufacturer = clean(raw?.manufacturer)
+	const model = clean(raw?.model ?? raw?.deviceModelType)
+	const osVersion = clean(raw?.androidVersion ?? raw?.osVersion)
 	if (!manufacturer || !model || !osVersion) return undefined
-	return { manufacturer, deviceModelType: model, osVersion }
+	const device = clean(raw?.device)
+	const deviceBoard = clean(raw?.deviceBoard) ?? device
+	const osBuildNumber = clean(raw?.osBuildNumber) ?? clean(raw?.buildId)
+	return {
+		manufacturer,
+		deviceModelType: model,
+		osVersion,
+		...(device ? { device } : {}),
+		...(deviceBoard ? { deviceBoard } : {}),
+		...(osBuildNumber ? { osBuildNumber } : {})
+	}
 }
 
 export type NativeAndroidRegistrationDeviceAttestationOptions = {

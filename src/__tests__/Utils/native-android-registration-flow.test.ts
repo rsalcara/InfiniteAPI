@@ -403,9 +403,9 @@ describe('native_android registration flow self-computed token', () => {
 	it('sends the wire-verified classic token computed in the motor', async () => {
 		const flow = singleShotFlow({ tokenMaterial: captureMaterial() })
 		const code = await flow.requestCode({ method: 'sms' })
-		// Golden /v2/code capture: in=1531997072 -> token=hEjVbznrgA3o2tS3JoE4vuRVxVg=
+		// Pinned-build (2.26.40.73) token for in=1531997072, computed in the motor
 		// percent-encoded by the official encoder ('=' -> %3D).
-		expect(code.request.body).toContain('&token=hEjVbznrgA3o2tS3JoE4vuRVxVg%3D')
+		expect(code.request.body).toContain('&token=FBla5HUyewkIItChmK3vCogdYa0%3D')
 		expect(code.request.body).not.toContain('&token=1531997072')
 	})
 
@@ -423,7 +423,7 @@ describe('native_android registration flow self-computed token', () => {
 		// Same `in=1531997072` as the golden business capture, consumer variant:
 		// recomputed 1:1 from the 2.26.38.10 com.whatsapp install material.
 		expect(code.request.body).toContain(`token=${percentEncodeRegistrationString('B+sKKrrUz4S/mlayTyhjAPfS+Bc=')}`)
-		expect(code.request.body).not.toContain('&token=hEjVbznrgA3o2tS3JoE4vuRVxVg%3D')
+		expect(code.request.body).not.toContain('&token=FBla5HUyewkIItChmK3vCogdYa0%3D')
 	})
 
 	it('keys the WA_TWO_FA token on the login digits, like the in-APK hook', async () => {
@@ -680,12 +680,12 @@ describe('native_android registration attested device identity (audit gap D)', (
 
 		const uaFor = (endpoint: string) => userAgents.filter(entry => entry.endpoint === endpoint).map(entry => entry.ua)
 		// `session_start` fires before any attestation: the persisted profile.
-		expect(uaFor('/v2/pre_pn_client_log')).toEqual(['WhatsApp/2.26.36.72 SMBA/14 Device/Xiaomi-23127PN0CC'])
+		expect(uaFor('/v2/pre_pn_client_log')).toEqual(['WhatsApp/2.26.40.73 SMBA/14 Device/Xiaomi-23127PN0CC'])
 		// Every funnel event after the first attestation names the TEE hardware.
 		const clientLogs = uaFor('/v2/client_log')
 		expect(clientLogs.length).toBeGreaterThan(0)
 		for (const ua of clientLogs) {
-			expect(ua).toBe('WhatsApp/2.26.36.72 SMBA/16 Device/Xiaomi-25078PC3EG')
+			expect(ua).toBe('WhatsApp/2.26.40.73 SMBA/16 Device/Xiaomi-25078PC3EG')
 		}
 	})
 })

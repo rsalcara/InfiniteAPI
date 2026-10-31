@@ -72,9 +72,13 @@ const currentBusinessManifest = (): NativeAndroidRegistrationMaterialManifest =>
 })
 
 describe('native android classic registration token', () => {
-	it('reproduces the real wire token byte-for-byte (golden /v2/code capture)', () => {
-		// Captured query: cc=55&token=hEjVbznrgA3o2tS3JoE4vuRVxVg=&in=1531997072
-		expect(buildClassicRegistrationToken('1531997072', captureMaterial())).toBe('hEjVbznrgA3o2tS3JoE4vuRVxVg=')
+	it('computes the registration token for the pinned build (2.26.40.73 material)', () => {
+		// Golden vector for the pinned build: deterministically computed from the
+		// 2.26.40.73 material (xxhdpi about_logo + history[0] cert — both byte-
+		// identical to 36.72 — and the 40.73 classes.dex MD5 76d201bd…). The
+		// 36.72 real /v2/code capture was token=hEjVbznrgA3o2tS3JoE4vuRVxVg= for
+		// the same in=1531997072; the algorithm is unchanged, only the dex moved.
+		expect(buildClassicRegistrationToken('1531997072', captureMaterial())).toBe('FBla5HUyewkIItChmK3vCogdYa0=')
 	})
 
 	it('pins the official PBKDF2 salt', () => {
@@ -153,7 +157,7 @@ describe('native android classic registration token', () => {
 
 	it('binds fixed material through the builder wrapper', () => {
 		const build = createClassicRegistrationTokenBuilder(captureMaterial())
-		expect(build('1531997072')).toBe('hEjVbznrgA3o2tS3JoE4vuRVxVg=')
+		expect(build('1531997072')).toBe('FBla5HUyewkIItChmK3vCogdYa0=')
 		expect(() =>
 			createClassicRegistrationTokenBuilder({ ...captureMaterial(), classesDexMd5: new Uint8Array(3) })
 		).toThrow(/classesDexMd5/)
@@ -204,7 +208,7 @@ describe('native android registration material manifest (audit gap A)', () => {
 	const captureManifest = (): NativeAndroidRegistrationMaterialManifest => ({
 		appVariant: 'business',
 		packageName: NATIVE_ANDROID_REGISTRATION_PACKAGES.business,
-		version: '2.26.36.72',
+		version: '2.26.40.73',
 		hashes: computeMaterialManifestHashes(captureMaterial())
 	})
 
@@ -241,7 +245,7 @@ describe('native android registration material manifest (audit gap A)', () => {
 	})
 
 	it('parses manifest.version into the 4-tuple app version', () => {
-		expect(materialManifestAppVersion(captureManifest())).toEqual([2, 26, 36, 72])
+		expect(materialManifestAppVersion(captureManifest())).toEqual([2, 26, 40, 73])
 		expect(materialManifestAppVersion(currentBusinessManifest())).toEqual([2, 26, 39, 72])
 		expect(materialManifestAppVersion({ ...captureManifest(), version: '2.26.40.7' })).toEqual([2, 26, 40, 7])
 	})
@@ -253,13 +257,18 @@ describe('native android registration material manifest (audit gap A)', () => {
 		expect(() => validateMaterialManifest(manifest, material, 'business')).not.toThrow()
 		expect(() => validateMaterialManifest(manifest, material)).not.toThrow()
 
-		// The prepared 2.26.39.72 extraction is NOT yet authorized: the wire
-		// answers bad_token for it (staged rollout) — its manifest fails
-		// closed even against its own correct material until the constant
-		// switches over.
+		// The primary registration is pinned exclusively to 2.26.40.73: the
+		// 2.26.39.72 extraction fails closed even against its own correct
+		// material, and so does any other build (the previous 36.72 pin, the
+		// newer 42.2), whatever the hashes say.
 		expect(() => validateMaterialManifest(currentBusinessManifest(), currentBusinessMaterial(), 'business')).toThrow(
 			/version is not the authorized build/
 		)
+		for (const version of ['2.26.36.72', '2.26.39.72', '2.26.42.2']) {
+			expect(() => validateMaterialManifest({ ...manifest, version }, material, 'business')).toThrow(
+				/version is not the authorized build/
+			)
+		}
 
 		// Material from the other variant must never sign this flow's token.
 		expect(() => validateMaterialManifest(manifest, material, 'consumer')).toThrow(/appVariant/)
@@ -293,7 +302,7 @@ describe('native android registration material manifest (audit gap A)', () => {
 	it('refuses to mint a token when the attached manifest does not pin the material', () => {
 		const material = captureMaterial()
 		expect(buildClassicRegistrationToken('1531997072', { ...material, manifest: captureManifest() })).toBe(
-			'hEjVbznrgA3o2tS3JoE4vuRVxVg='
+			'FBla5HUyewkIItChmK3vCogdYa0='
 		)
 		expect(() =>
 			buildClassicRegistrationToken('1531997072', {
