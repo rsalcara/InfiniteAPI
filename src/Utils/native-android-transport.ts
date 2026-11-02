@@ -50,6 +50,7 @@ export type {
 	NativeAndroidRegistrationHttpResponse
 } from './native-android-registration-client'
 export * from './native-android-registration-response'
+export * from './native-android-registration-method-gate'
 export * from './native-android-registration-auth'
 export * from './native-android-registration-flow'
 export * from './native-android-registration-environment'

@@ -36,6 +36,7 @@ import {
 	buildNativeAndroidRegisterRequest,
 	buildNativeAndroidRegOnboardAbpropRequest,
 	buildNativeAndroidRequestCodeRequest,
+	composeNativeAndroidClientMetrics,
 	type NativeAndroidRegisterInput,
 	type NativeAndroidRegistrationCommon,
 	type NativeAndroidRegistrationEndpoint,
@@ -209,6 +210,13 @@ export type NativeAndroidRequestCodeCall = Omit<NativeAndroidRequestCodeInput, '
 	 * The flow never fabricates a token (audit A07).
 	 */
 	token?: string
+	/** Tentativa corrente do fluxo (vai em `client_metrics.attempts`). */
+	attempts?: number
+	/**
+	 * `getSimState() == 1` do aparelho. Vai em `client_metrics.is_sim_absent` só no
+	 * pedido de voz: `VerifyPhoneNumber.A5Y` é o único escritor do campo no APK.
+	 */
+	isSimAbsent?: boolean
 }
 
 export type NativeAndroidRegistrationFlow = {
@@ -680,11 +688,17 @@ export const createNativeAndroidRegistrationFlow = (
 			lastRequestedMethod = input.method
 			const verifyScreen = `verify_${input.method}`
 			await sendClientFunnel(verifyScreen, 'request_code', 'request_code_attempt')
+			const environment = flowEnvironment(input.environment ?? options.environment) ?? {}
+			const clientMetrics = composeNativeAndroidClientMetrics(
+				environment.client_metrics,
+				input.attempts,
+				input.method === 'voice' ? input.isSimAbsent : undefined
+			)
 			const request = buildNativeAndroidRequestCodeRequest(common, {
 				...input,
 				token,
 				advertisingId: input.advertisingId ?? options.advertisingId,
-				environment: flowEnvironment(input.environment ?? options.environment)
+				environment: clientMetrics === undefined ? environment : { ...environment, client_metrics: clientMetrics }
 			})
 			const codeStartedAt = Date.now()
 			const http = await client(wireRequest(request))

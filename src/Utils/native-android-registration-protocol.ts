@@ -93,9 +93,15 @@ export type NativeAndroidRequestCodeEnvironment = {
 	_ge?: string | Uint8Array
 	prefer_sms_over_flash?: boolean
 	sim_type?: number
+	/**
+	 * `client_metrics` — JSON compacto do app (`attempts`,
+	 * `app_campaign_download_source`, `is_sim_absent`). O motor só encaminha o
+	 * valor do ambiente; `composeNativeAndroidClientMetrics` ajusta os campos
+	 * que o chamador conhece sem reescrever o resto.
+	 */
+	client_metrics?: string
 	sim_mcc?: string
 	simnum?: number
-	client_metrics?: string
 	_gi?: string | Uint8Array
 	education_screen_displayed?: boolean
 	network_radio_type?: number
@@ -144,6 +150,35 @@ export type NativeAndroidRegistrationCodeMethod =
 	| 'email_otp'
 	| 'send_sms'
 	| 'silent_auth'
+
+/**
+ * Compõe `client_metrics` preservando o JSON de base do ambiente e
+ * sobrescrevendo apenas `attempts`/`is_sim_absent` quando o chamador os
+ * conhece. Sem base e sem valores devolve `undefined` (campo fica de fora).
+ */
+export const composeNativeAndroidClientMetrics = (
+	base: string | undefined,
+	attempts: number | undefined,
+	isSimAbsent: boolean | undefined
+): string | undefined => {
+	if (attempts === undefined && isSimAbsent === undefined) return base
+	let parsed: Record<string, unknown> = {}
+	if (base) {
+		try {
+			const decoded = JSON.parse(base) as unknown
+			if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+				parsed = decoded as Record<string, unknown>
+			}
+		} catch {
+			// base inválida: o chamador manda attempts/is_sim_absent, então um
+			// JSON novo é mais honesto que descartar os dois.
+		}
+	}
+
+	if (attempts !== undefined) parsed.attempts = attempts
+	if (isSimAbsent !== undefined) parsed.is_sim_absent = isSimAbsent
+	return JSON.stringify(parsed)
+}
 
 export type NativeAndroidRequestCodeInput = {
 	token: string
