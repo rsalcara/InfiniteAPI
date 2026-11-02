@@ -198,10 +198,21 @@ export const generateMessageIDV2 = (userId?: string): string => {
 export const generateMessageID = () => '3EB0' + randomBytes(18).toString('hex').toUpperCase()
 
 export function bindWaitForEvent<T extends keyof BaileysEventMap>(ev: BaileysEventEmitter, event: T) {
-	return async (check: (u: BaileysEventMap[T]) => Promise<boolean | undefined>, timeoutMs?: number) => {
+	return async (
+		check: (u: BaileysEventMap[T]) => Promise<boolean | undefined>,
+		timeoutMs?: number,
+		signal?: AbortSignal
+	) => {
 		let listener: (item: BaileysEventMap[T]) => void
 		let closeListener: (state: Partial<ConnectionState>) => void
+		let abortListener: (() => void) | undefined
 		await promiseTimeout<void>(timeoutMs, (resolve, reject) => {
+			if (signal) {
+				abortListener = () => reject(signal.reason)
+				if (signal.aborted) abortListener()
+				else signal.addEventListener('abort', abortListener, { once: true })
+			}
+
 			closeListener = ({ connection, lastDisconnect }) => {
 				if (connection === 'close') {
 					reject(
@@ -221,6 +232,7 @@ export function bindWaitForEvent<T extends keyof BaileysEventMap>(ev: BaileysEve
 		}).finally(() => {
 			ev.off(event, listener)
 			ev.off('connection.update', closeListener)
+			if (signal && abortListener) signal.removeEventListener('abort', abortListener)
 		})
 	}
 }

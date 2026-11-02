@@ -3570,6 +3570,9 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		: rawWaUploadToServer
 
 	const waitForMsgMediaUpdate = bindWaitForEvent(ev, 'messages.media-update')
+	// The phone may never answer a media retry: without a limit the caller and
+	// this listener wait for as long as the socket lives.
+	const MEDIA_RETRY_TIMEOUT_MS = 60_000
 
 	// Release per-socket caches on close to prevent leaks (adapted from #2191). Only close+flush
 	// caches we created ourselves — never a consumer-provided cache (it may be reused across
@@ -3700,7 +3703,7 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		getUSyncDevices,
 		messageRetryManager,
 		updateMemberLabel,
-		updateMediaMessage: async (message: WAMessage) => {
+		updateMediaMessage: async (message: WAMessage, options?: { timeoutMs?: number; signal?: AbortSignal }) => {
 			const content = assertMediaContent(message.message)
 			const mediaKey = content.mediaKey
 			if (!mediaKey) {
@@ -3713,38 +3716,42 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 			let error: Error | undefined = undefined
 			await Promise.all([
 				sendNode(node),
-				waitForMsgMediaUpdate(async update => {
-					const result = update.find(c => c.key.id === message.key.id)
-					if (result) {
-						if (result.error) {
-							error = result.error
-						} else {
-							try {
-								const media = decryptMediaRetryData(result.media!, mediaKey, result.key.id!)
-								if (media.result !== proto.MediaRetryNotification.ResultType.SUCCESS) {
-									const resultStr = proto.MediaRetryNotification.ResultType[media.result!]
-									throw new Boom(`Media re-upload failed by device (${resultStr})`, {
-										data: media,
-										statusCode: getStatusCodeForMediaRetry(media.result!) || 404
-									})
+				waitForMsgMediaUpdate(
+					async update => {
+						const result = update.find(c => c.key.id === message.key.id)
+						if (result) {
+							if (result.error) {
+								error = result.error
+							} else {
+								try {
+									const media = decryptMediaRetryData(result.media!, mediaKey, result.key.id!)
+									if (media.result !== proto.MediaRetryNotification.ResultType.SUCCESS) {
+										const resultStr = proto.MediaRetryNotification.ResultType[media.result!]
+										throw new Boom(`Media re-upload failed by device (${resultStr})`, {
+											data: media,
+											statusCode: getStatusCodeForMediaRetry(media.result!) || 404
+										})
+									}
+
+									content.directPath = media.directPath
+									// Upstream #2432: route the rebuilt URL through this socket's
+									// `mediaHost` so a regional CDN host published in media_conn is
+									// honored. Defaults to `DEF_MEDIA_HOST` until media_conn refresh,
+									// preserving the historical URL shape for the default case.
+									content.url = getUrlFromDirectPath(content.directPath!, mediaHost)
+
+									logger.debug({ directPath: media.directPath, key: result.key }, 'media update successful')
+								} catch (err) {
+									error = err as Error
 								}
-
-								content.directPath = media.directPath
-								// Upstream #2432: route the rebuilt URL through this socket's
-								// `mediaHost` so a regional CDN host published in media_conn is
-								// honored. Defaults to `DEF_MEDIA_HOST` until media_conn refresh,
-								// preserving the historical URL shape for the default case.
-								content.url = getUrlFromDirectPath(content.directPath!, mediaHost)
-
-								logger.debug({ directPath: media.directPath, key: result.key }, 'media update successful')
-							} catch (err) {
-								error = err as Error
 							}
-						}
 
-						return true
-					}
-				})
+							return true
+						}
+					},
+					options?.timeoutMs ?? MEDIA_RETRY_TIMEOUT_MS,
+					options?.signal
+				)
 			])
 
 			if (error) {

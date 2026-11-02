@@ -53,6 +53,7 @@ import {
 } from './message-secret-envelope'
 import {
 	downloadContentFromMessage,
+	downloadPlainContent,
 	encryptedStream,
 	extractImageThumb,
 	generateThumbnail,
@@ -3051,6 +3052,7 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 	options: MediaDownloadOptions,
 	ctx?: DownloadMediaMessageContext
 ) => {
+	const isChannelMessage = isJidNewsletter(message.key.remoteJid ?? undefined)
 	const result = await downloadMsg().catch(async error => {
 		// HTTP failures from `getHttpStream` are thrown as `Boom` (see
 		// `messages-media.ts:386`), which exposes the response code on
@@ -3065,7 +3067,7 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 			(typeof error?.output?.statusCode === 'number' ? error.output.statusCode : undefined) ??
 			(typeof error?.status === 'number' ? (error.status as number) : undefined)
 
-		if (ctx && httpStatus !== undefined && REUPLOAD_REQUIRED_STATUS.includes(httpStatus)) {
+		if (ctx && !isChannelMessage && httpStatus !== undefined && REUPLOAD_REQUIRED_STATUS.includes(httpStatus)) {
 			ctx.logger.info({ key: message.key, httpStatus }, 'sending reupload media request...')
 			// request reupload
 			message = await ctx.reuploadRequest(message)
@@ -3088,12 +3090,16 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 		let mediaType = contentType?.replace('Message', '') as MediaType
 		const media = mContent[contentType!]
 
-		if (!media || typeof media !== 'object' || (!('url' in media) && !('thumbnailDirectPath' in media))) {
+		if (
+			!media ||
+			typeof media !== 'object' ||
+			(!('url' in media) && !('directPath' in media) && !('thumbnailDirectPath' in media))
+		) {
 			throw new Boom(`"${contentType}" message is not a media message`)
 		}
 
 		let download: DownloadableMessage
-		if ('thumbnailDirectPath' in media && !('url' in media)) {
+		if ('thumbnailDirectPath' in media && !('url' in media) && !('directPath' in media)) {
 			download = {
 				directPath: media.thumbnailDirectPath,
 				mediaKey: media.mediaKey
@@ -3103,7 +3109,11 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 			download = media
 		}
 
-		const stream = await downloadContentFromMessage(download, mediaType, options)
+		// Channel media is unencrypted even when the message carries a media key: the
+		// bytes fail the media HMAC and match `fileSha256` as they come.
+		const stream = isChannelMessage
+			? await downloadPlainContent(download as Parameters<typeof downloadPlainContent>[0], options)
+			: await downloadContentFromMessage(download, mediaType, options)
 		if (type === 'buffer') {
 			const bufferArray: Buffer[] = []
 			for await (const chunk of stream) {

@@ -18,7 +18,7 @@ import * as https from 'https'
 import type { IAudioMetadata } from 'music-metadata'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { Readable, Transform } from 'stream'
+import { pipeline, Readable, Transform } from 'stream'
 import type { ReadableStream as NodeWebReadableStream } from 'stream/web'
 import { URL } from 'url'
 import { proto } from '../../WAProto/index.js'
@@ -903,31 +903,129 @@ export const downloadContentFromMessage = async (
 	// allowlist are still rejected (the old behavior `startsWith('https://mmg.whatsapp.net/')`
 	// was stricter — this allowlist accepts regional balancers like
 	// `mmg-fna.whatsapp.net` and `media-gru1-1.cdn.whatsapp.net` too).
-	const urlHost = extractHost(url)
-	const isTrustedWhatsappUrl = !!url && !!urlHost && WHATSAPP_HOST_SUFFIX.test(urlHost)
-
-	let downloadUrl: string | undefined
-	if (isTrustedWhatsappUrl) {
-		// Preserve the server-signed URL verbatim — query params included.
-		downloadUrl = url
-	} else if (directPath) {
-		// Fallback: build the URL from `directPath`. Honor `opts.host` if a
-		// caller passed one (trusted); otherwise `getUrlFromDirectPath`
-		// defaults to `DEF_MEDIA_HOST`. The sender-controlled host parsed
-		// from `url` is NOT used here as a fallback — that was a separate
-		// upstream #2432 path that we deliberately drop in favor of the
-		// signed-URL preservation above (the two are mutually exclusive:
-		// either we have a trusted full URL, or we build one from scratch).
-		downloadUrl = getUrlFromDirectPath(directPath, opts.host)
-	}
-
-	if (!downloadUrl) {
-		throw new Boom('No valid media URL or directPath present in message', { statusCode: 400 })
-	}
-
+	const downloadUrl = resolveMediaDownloadUrl(url, directPath, opts.host)
 	const keys = getMediaKeys(mediaKey, type)
 
-	return downloadEncryptedContent(downloadUrl, keys, opts)
+	return withDirectPathFallback(downloadUrl, directPath, opts.host, target =>
+		downloadEncryptedContent(target, keys, opts)
+	)
+}
+
+/**
+ * `*.whatsapp.net` hosts that never serve media. Stickers can carry
+ * `https://a.whatsapp.net/...`, which has no DNS record, next to a valid
+ * `directPath`: the allowlist accepts the host and the download dies with
+ * ENOTFOUND, while the same path answers on the media host.
+ */
+const NON_MEDIA_WHATSAPP_HOSTS = new Set(['a.whatsapp.net'])
+
+const resolveMediaDownloadUrl = (
+	url: string | null | undefined,
+	directPath: string | null | undefined,
+	host: string | undefined
+): string => {
+	const urlHost = extractHost(url)
+	if (url && urlHost && WHATSAPP_HOST_SUFFIX.test(urlHost) && !(directPath && NON_MEDIA_WHATSAPP_HOSTS.has(urlHost))) {
+		// Preserve the server-signed URL verbatim — query params included.
+		return url
+	}
+
+	if (directPath) {
+		// Fallback: build the URL from `directPath`. Honor `host` if a caller
+		// passed one (trusted); otherwise `getUrlFromDirectPath` defaults to
+		// `DEF_MEDIA_HOST`. The sender-controlled host parsed from `url` is NOT
+		// used here as a fallback — that was a separate upstream #2432 path that
+		// we deliberately drop in favor of the signed-URL preservation above (the
+		// two are mutually exclusive: either we have a trusted full URL, or we
+		// build one from scratch).
+		return getUrlFromDirectPath(directPath, host)
+	}
+
+	throw new Boom('No valid media URL or directPath present in message', { statusCode: 400 })
+}
+
+const isUnknownHostError = (error: unknown): boolean => {
+	const failure = error as { code?: unknown; cause?: { code?: unknown } } | null | undefined
+	return failure?.code === 'ENOTFOUND' || failure?.cause?.code === 'ENOTFOUND'
+}
+
+/**
+ * A host without DNS does not mean the media is gone: the same path may answer on the media
+ * host. Only that failure moves on. HTTP errors, a bad hash or an abort say nothing about the
+ * host and go to the caller as they are.
+ */
+const withDirectPathFallback = async <T>(
+	downloadUrl: string,
+	directPath: string | null | undefined,
+	host: string | undefined,
+	download: (target: string) => Promise<T>
+): Promise<T> => {
+	try {
+		return await download(downloadUrl)
+	} catch (error) {
+		if (!directPath || !isUnknownHostError(error)) throw error
+		return download(getUrlFromDirectPath(directPath, host))
+	}
+}
+
+/**
+ * Downloads channel (newsletter) media, which travels unencrypted: the plain
+ * bytes are at `directPath`, and `fileSha256` proves their integrity when the
+ * message carries it.
+ */
+export const downloadPlainContent = async (
+	{
+		url,
+		directPath,
+		fileSha256
+	}: {
+		url?: string | null
+		directPath?: string | null
+		fileSha256?: Uint8Array | string | null
+	},
+	opts: MediaDownloadOptions = {}
+) => {
+	const downloadUrl = resolveMediaDownloadUrl(url, directPath, opts.host)
+	const expected = !fileSha256?.length
+		? null
+		: typeof fileSha256 === 'string'
+			? Buffer.from(fileSha256, 'base64')
+			: Buffer.from(fileSha256)
+	const hash = expected ? Crypto.createHash('sha256') : null
+	const fetched = await withDirectPathFallback(downloadUrl, directPath, opts.host, target =>
+		getHttpStream(target, {
+			...(opts.options || {}),
+			headers: { ...normalizeRequestHeaders(opts.options?.headers), Origin: DEFAULT_ORIGIN }
+		})
+	)
+	const output = new Transform({
+		transform(chunk, _, callback) {
+			hash?.update(chunk)
+			callback(null, chunk)
+		},
+		final(callback) {
+			if (expected && hash) {
+				const actual = hash.digest()
+				if (actual.length !== expected.length || !Crypto.timingSafeEqual(actual, expected)) {
+					callback(new Boom('media hash verification failed', { statusCode: 401 }))
+					return
+				}
+			}
+
+			callback()
+		}
+	})
+	return pipeBody(fetched, output)
+}
+
+/**
+ * Connects the HTTP body to its transform. `Readable.pipe` does not forward a
+ * source failure: a connection dropped or aborted mid-download would leave the
+ * consumer waiting forever on a stream that never ends.
+ */
+const pipeBody = (source: Readable, output: Transform): Transform => {
+	pipeline(source, output, () => undefined)
+	return output
 }
 
 /**
@@ -1107,7 +1205,7 @@ export const downloadEncryptedContent = async (
 			}
 		}
 	})
-	return fetched.pipe(output, { end: true })
+	return pipeBody(fetched, output)
 }
 
 export function extensionForMediaMessage(message: WAMessageContent) {
