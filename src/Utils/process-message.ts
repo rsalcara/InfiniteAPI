@@ -33,6 +33,7 @@ import {
 	isHostedPnUser,
 	isJidBroadcast,
 	isJidGroup,
+	isJidMetaAI,
 	isJidNewsletter,
 	isJidStatusBroadcast,
 	isLidUser,
@@ -717,9 +718,9 @@ const REAL_MSG_REQ_ME_STUB_TYPES = new Set([WAMessageStubType.GROUP_PARTICIPANT_
 
 // Self-only protocol types must originate from our own device; an attacker could otherwise spoof
 // one from a third party to manipulate local state (history sync, app-state keys, LID migration,
-// PDO responses). Cross-user types (REVOKE / EDIT / EPHEMERAL_SETTING / member label) are NOT in
-// this set — they legitimately arrive from others. (upstream #2557/whatsmeow). Module-level so it
-// isn't reallocated on every processed protocol message.
+// PDO responses). Cross-user types (REVOKE / EDIT / EPHEMERAL_SETTING / EPHEMERAL_SYNC_RESPONSE /
+// member label) are NOT in this set — they legitimately arrive from others. (upstream
+// #2557/whatsmeow). Module-level so it isn't reallocated on every processed protocol message.
 const SELF_ONLY_PROTOCOL_TYPES = new Set<proto.Message.ProtocolMessage.Type>([
 	proto.Message.ProtocolMessage.Type.HISTORY_SYNC_NOTIFICATION,
 	proto.Message.ProtocolMessage.Type.APP_STATE_SYNC_KEY_REQUEST,
@@ -727,6 +728,10 @@ const SELF_ONLY_PROTOCOL_TYPES = new Set<proto.Message.ProtocolMessage.Type>([
 	proto.Message.ProtocolMessage.Type.LID_MIGRATION_MAPPING_SYNC,
 	proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE
 ])
+
+// The app reads an ephemeral setting timestamp below this as seconds, above it as ms
+// (X/C175677oW.java:93-100).
+const EPHEMERAL_SETTING_TIMESTAMP_MS_FROM = Date.UTC(2010, 1, 1)
 
 /** Cleans a received message to further processing */
 export const cleanMessage = (message: WAMessage, meId: string, meLid: string) => {
@@ -1919,6 +1924,29 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 	if (await hydrateMessageSecretEnvelope(message, processContext)) return
 	ensureNormalizedRevokeTargetKey(message, meId, meUser.lid)
 
+	/**
+	 * Whether a disappearing setting is the chat's current one. Best-effort like the other
+	 * msgstore writes here: without a store, or on its failure, the setting still applies.
+	 */
+	const applyChatEphemeralSetting = (
+		chatJid: string,
+		protocol: proto.Message.IProtocolMessage,
+		settingTimestampMs: number
+	): boolean => {
+		if (!messageStoreBackend) return true
+		try {
+			return messageStoreBackend.applyChatEphemeralSetting({
+				chatJid,
+				expiration: protocol.ephemeralExpiration || 0,
+				afterReadDuration: protocol.afterReadDuration || 0,
+				settingTimestampMs
+			})
+		} catch (err) {
+			logger?.warn({ err, chatJid }, 'multi-db-sqlite: chat disappearing setting not stored')
+			return true
+		}
+	}
+
 	const chat: Partial<Chat> = { id: jidNormalizedUser(getChatId(message.key)) }
 	const isUnavailableViewOnce = isUnavailableViewOnceMessage(message)
 	const isRealMsg = isRealMessage(message)
@@ -3095,9 +3123,53 @@ const processMessage = async (message: WAMessage, processContext: ProcessMessage
 			case proto.Message.ProtocolMessage.Type.EPHEMERAL_SETTING:
 				Object.assign(chat, {
 					ephemeralSettingTimestamp: toNumber(message.messageTimestamp),
-					ephemeralExpiration: protocolMsg.ephemeralExpiration || null
+					ephemeralExpiration: protocolMsg.ephemeralExpiration || null,
+					afterReadDuration: protocolMsg.afterReadDuration || null
+				})
+				// Kept so a late sync response cannot undo this change. An older setting still
+				// goes out as before: only the sync response has the app's ordering rule here.
+				applyChatEphemeralSetting(chat.id!, protocolMsg, toNumber(message.messageTimestamp) * 1000)
+				break
+			case proto.Message.ProtocolMessage.Type.EPHEMERAL_SYNC_RESPONSE: {
+				// A contact replies with its chat timer when a message of ours carried an old or
+				// missing setting. The app takes it only from the contact, in 1:1, never dated
+				// after the envelope and at least as new as its own setting
+				// (X/C12I.java:5476, X/AnonymousClass197.java:69-90, in ms). Without a usable time
+				// there is nothing to order by, and applying it would overwrite any timer.
+				const { remoteJid } = message.key
+				const isOneToOne = isAnyPnUser(remoteJid!) || isAnyLidUser(remoteJid!) || isJidMetaAI(remoteJid!)
+				const settingTimestamp = toNumber(protocolMsg.ephemeralSettingTimestamp)
+				const settingTimestampMs =
+					settingTimestamp < EPHEMERAL_SETTING_TIMESTAMP_MS_FROM ? settingTimestamp * 1000 : settingTimestamp
+				if (
+					isFromOwnAccount ||
+					!isOneToOne ||
+					settingTimestampMs <= 0 ||
+					settingTimestampMs > toNumber(message.messageTimestamp) * 1000
+				) {
+					logger?.debug(
+						{ msgId: message.key.id, remoteJid, settingTimestamp },
+						'ignoring EPHEMERAL_SYNC_RESPONSE that does not apply'
+					)
+					break
+				}
+
+				if (!applyChatEphemeralSetting(chat.id!, protocolMsg, settingTimestampMs)) {
+					logger?.debug(
+						{ msgId: message.key.id, remoteJid, settingTimestamp },
+						'ignoring EPHEMERAL_SYNC_RESPONSE older than the setting the chat holds'
+					)
+					break
+				}
+
+				Object.assign(chat, {
+					ephemeralSettingTimestamp: Math.floor(settingTimestampMs / 1000),
+					ephemeralExpiration: protocolMsg.ephemeralExpiration || null,
+					afterReadDuration: protocolMsg.afterReadDuration || null
 				})
 				break
+			}
+
 			case proto.Message.ProtocolMessage.Type.PEER_DATA_OPERATION_REQUEST_RESPONSE_MESSAGE:
 				const response = protocolMsg.peerDataOperationRequestResponseMessage
 				if (response) {

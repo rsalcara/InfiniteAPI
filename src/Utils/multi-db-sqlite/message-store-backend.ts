@@ -865,6 +865,8 @@ export class MessageStoreBackend implements ChatRowResolver {
 		upsertChatStub: SqliteStatementLike
 		getChatRowIdByJidRowId: SqliteStatementLike
 		updateChatAggregate: SqliteStatementLike
+		getChatEphemeralSettingTime: SqliteStatementLike
+		setChatEphemeralSetting: SqliteStatementLike
 		upsertMessage: SqliteStatementLike
 		getMessageByNaturalKey: SqliteStatementLike
 		getMessageByKeyId: SqliteStatementLike
@@ -935,6 +937,11 @@ export class MessageStoreBackend implements ChatRowResolver {
 					'sort_timestamp = MAX(COALESCE(sort_timestamp, 0), ?), ' +
 					'last_message_sort_id = CASE WHEN ? >= COALESCE(sort_timestamp, -1) THEN ? ELSE last_message_sort_id END, ' +
 					'unseen_message_count = COALESCE(unseen_message_count, 0) + ? WHERE _id = ?'
+			),
+			getChatEphemeralSettingTime: this.db.prepare('SELECT ephemeral_setting_timestamp AS at FROM chat WHERE _id = ?'),
+			setChatEphemeralSetting: this.db.prepare(
+				'UPDATE chat SET ephemeral_expiration = ?, ephemeral_after_read_duration = ?, ephemeral_setting_timestamp = ? ' +
+					'WHERE _id = ?'
 			),
 			upsertMessage: this.db.prepare(
 				'INSERT INTO message (chat_row_id, from_me, key_id, sender_jid_row_id, status, timestamp, ' +
@@ -1114,6 +1121,34 @@ export class MessageStoreBackend implements ChatRowResolver {
 			if (!row) throw new Error(`MessageStoreBackend: failed to materialize chat row for jid_row_id ${rowId}`)
 			return row._id
 		})(jidRowId)
+	}
+
+	/**
+	 * Stores a chat's disappearing setting unless the chat already holds a newer one
+	 * in either PN/LID form, and tells whether this setting is the chat's current one.
+	 * The app takes a sync response only with a setting time at least as new as its
+	 * own (W4B 2.26.40.73 `X/AnonymousClass197.java:83`), kept in ms
+	 * (`X/C175677oW.java:97-100`). History sync does not write here yet, so a chat
+	 * only known from history holds nothing to compare with.
+	 */
+	applyChatEphemeralSetting(input: {
+		chatJid: string
+		expiration: number
+		afterReadDuration: number
+		settingTimestampMs: number
+	}): boolean {
+		for (const { id } of this.chatRowsFor(this.chatAliasForms(input.chatJid))) {
+			const held = this.stmts.getChatEphemeralSettingTime.get(id) as { at: number | null } | undefined
+			if ((held?.at ?? 0) > input.settingTimestampMs) return false
+		}
+
+		this.stmts.setChatEphemeralSetting.run(
+			input.expiration,
+			input.afterReadDuration,
+			input.settingTimestampMs,
+			this.resolveChatRowId(input.chatJid)
+		)
+		return true
 	}
 
 	/**
