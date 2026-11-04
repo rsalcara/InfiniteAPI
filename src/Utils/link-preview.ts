@@ -1,15 +1,44 @@
 import type { WAMediaUploadFunction, WAUrlInfo } from '../Types'
 import type { ILogger } from './logger'
 import { prepareWAMessageMedia } from './messages'
-import { extractImageThumb, getHttpStream } from './messages-media'
+import { extractImageThumb, getOutboundHttpStream } from './messages-media'
+import { getOutboundUrlGuard } from './outbound-url-guard'
 
 const THUMBNAIL_WIDTH_PX = 192
+/** Enough for the head of a page, where the preview comes from. */
+const MAX_GUARDED_PAGE_BYTES = 2 * 1024 * 1024
 
 /** Fetches an image and generates a thumbnail for it */
 const getCompressedJpegThumbnail = async (url: string, { thumbnailWidth, fetchOpts }: URLGenerationOptions) => {
-	const stream = await getHttpStream(url, fetchOpts)
+	const stream = await getOutboundHttpStream(url, fetchOpts)
 	const result = await extractImageThumb(stream, thumbnailWidth)
 	return result
+}
+
+/** The page read through the guard: the fetch inside link-preview-js is out of its reach. */
+const getGuardedLinkPreview = async (url: string, fetchOpts: URLGenerationOptions['fetchOpts']) => {
+	const { getPreviewFromContent } = await import('link-preview-js')
+	let final: { url: URL; headers: Record<string, string> } | undefined
+	const stream = await getOutboundHttpStream(url, {
+		...fetchOpts,
+		signal: AbortSignal.timeout(fetchOpts.timeout),
+		onResponse: response => {
+			final = response
+		}
+	})
+	const chunks: Buffer[] = []
+	let size = 0
+	for await (const chunk of stream) {
+		chunks.push(chunk)
+		size += chunk.length
+		if (size >= MAX_GUARDED_PAGE_BYTES) break
+	}
+
+	return getPreviewFromContent({
+		url: final!.url.toString(),
+		headers: final!.headers,
+		data: Buffer.concat(chunks).toString()
+	})
 }
 
 export type URLGenerationOptions = {
@@ -42,37 +71,41 @@ export const getUrlInfo = async (
 		let retries = 0
 		const maxRetry = 5
 
-		const { getLinkPreview } = await import('link-preview-js')
 		let previewLink = text
 		if (!text.startsWith('https://') && !text.startsWith('http://')) {
 			previewLink = 'https://' + previewLink
 		}
 
-		const info = await getLinkPreview(previewLink, {
-			...opts.fetchOpts,
-			followRedirects: 'follow',
-			handleRedirects: (baseURL: string, forwardedURL: string) => {
-				const urlObj = new URL(baseURL)
-				const forwardedURLObj = new URL(forwardedURL)
-				if (retries >= maxRetry) {
-					return false
-				}
+		const info = getOutboundUrlGuard()
+			? await getGuardedLinkPreview(previewLink, opts.fetchOpts)
+			: await (
+					await import('link-preview-js')
+				).getLinkPreview(previewLink, {
+					...opts.fetchOpts,
+					followRedirects: 'follow',
+					handleRedirects: (baseURL: string, forwardedURL: string) => {
+						const urlObj = new URL(baseURL)
+						const forwardedURLObj = new URL(forwardedURL)
+						if (retries >= maxRetry) {
+							return false
+						}
 
-				if (
-					forwardedURLObj.hostname === urlObj.hostname ||
-					forwardedURLObj.hostname === 'www.' + urlObj.hostname ||
-					'www.' + forwardedURLObj.hostname === urlObj.hostname
-				) {
-					retries += 1
-					return true
-				} else {
-					return false
-				}
-			},
-			headers: opts.fetchOpts?.headers as {}
-		})
+						if (
+							forwardedURLObj.hostname === urlObj.hostname ||
+							forwardedURLObj.hostname === 'www.' + urlObj.hostname ||
+							'www.' + forwardedURLObj.hostname === urlObj.hostname
+						) {
+							retries += 1
+							return true
+						} else {
+							return false
+						}
+					},
+					headers: opts.fetchOpts?.headers as {}
+				})
 		if (info && 'title' in info && info.title) {
-			const [image] = info.images
+			// A page decides this URL, so it must never become a path on this disk.
+			const image = info.images.find(candidate => /^https?:\/\//i.test(candidate))
 
 			const urlInfo: WAUrlInfo = {
 				'canonical-url': info.url,
@@ -82,9 +115,9 @@ export const getUrlInfo = async (
 				originalThumbnailUrl: image
 			}
 
-			if (opts.uploadImage) {
+			if (opts.uploadImage && image) {
 				const { imageMessage } = await prepareWAMessageMedia(
-					{ image: { url: image! } },
+					{ image: { url: image } },
 					{
 						upload: opts.uploadImage,
 						mediaTypeOverride: 'thumbnail-link',

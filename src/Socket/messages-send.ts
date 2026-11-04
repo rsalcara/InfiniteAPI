@@ -390,15 +390,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 	 * out as text. Non-newsletter JIDs and non-text content always return
 	 * the original.
 	 *
-	 * Security note (residual risk, accepted): `getUrlInfo` fetches the
-	 * page to extract og:image, and the upload step later fetches the
-	 * og:image URL itself. Both reuse the same fetch path Baileys uses
-	 * everywhere else, so no NEW SSRF surface is introduced — but the
-	 * 3s timeout, opt-in flag, and the fact that only newsletter owners
-	 * can trigger this make the residual risk acceptable for the feature.
-	 * Hosts that need strict egress filtering should set
-	 * `autoImageFromLinkInNewsletter: false` and produce their own image
-	 * messages upstream of `sendMessage`.
+	 * Security note: `getUrlInfo` fetches the page to extract og:image, and
+	 * the upload step later fetches the og:image URL itself. Both go through
+	 * `setOutboundUrlGuard`, which is what a host that needs egress filtering
+	 * should set.
 	 */
 	const tryUpgradeNewsletterLinkToImage = async (
 		jid: string,

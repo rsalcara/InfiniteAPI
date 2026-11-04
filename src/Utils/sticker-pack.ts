@@ -8,7 +8,8 @@ import type { MediaType } from '../Defaults/index.js'
 import type { StickerPack, WAMediaUpload, WAMediaUploadFunction } from '../Types/Message.js'
 import { generateMessageIDV2 } from './generics.js'
 import type { ILogger } from './logger.js'
-import { encryptedStream, getImageProcessingLibrary } from './messages-media.js'
+import { encryptedStream, getImageProcessingLibrary, getOutboundHttpStream } from './messages-media.js'
+import { getOutboundUrlGuard } from './outbound-url-guard.js'
 
 /**
  * Verifica se um buffer é um arquivo WebP válido
@@ -216,6 +217,27 @@ const generateSha256Hash = (buffer: Buffer): string => {
 		.replace(/=/g, '') // Remove padding
 }
 
+/** Reads a download up to the limit of the sticker pack. */
+const readLimitedBody = async (body: AsyncIterable<Uint8Array>, context: string, maxSize: number, url: string) => {
+	const chunks: Buffer[] = []
+	let totalSize = 0
+	for await (const chunk of body) {
+		const buffer = Buffer.from(chunk)
+		totalSize += buffer.length
+		// SECURITY: Enforce size limit during download
+		if (totalSize > maxSize) {
+			throw new Boom(`${context} download (${(totalSize / 1024).toFixed(2)}KB) exceeded ${maxSize / 1024}KB limit`, {
+				statusCode: 413,
+				data: { url }
+			})
+		}
+
+		chunks.push(buffer)
+	}
+
+	return Buffer.concat(chunks)
+}
+
 /**
  * Converte WAMediaUpload para Buffer com limites de segurança
  * Suporta Buffer, Stream, URL e Data URLs
@@ -284,6 +306,15 @@ const mediaToBuffer = async (
 		const timeoutId = setTimeout(() => controller.abort(), TIMEOUT)
 
 		try {
+			if (getOutboundUrlGuard()) {
+				return await readLimitedBody(
+					await getOutboundHttpStream(url, { signal: controller.signal }),
+					context,
+					MAX_SIZE,
+					url
+				)
+			}
+
 			const response = await fetch(url, {
 				signal: controller.signal
 			})
@@ -304,30 +335,12 @@ const mediaToBuffer = async (
 				)
 			}
 
-			// SECURITY: Stream download with size validation
-			const chunks: Buffer[] = []
-			let totalSize = 0
-
 			if (!response.body) {
 				throw new Boom(`${context} URL response has no body`, { statusCode: 400, data: { url } })
 			}
 
-			for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-				const buffer = Buffer.from(chunk)
-				totalSize += buffer.length
-
-				// SECURITY: Enforce size limit during download
-				if (totalSize > MAX_SIZE) {
-					throw new Boom(
-						`${context} download (${(totalSize / 1024).toFixed(2)}KB) exceeded ${MAX_SIZE / 1024}KB limit`,
-						{ statusCode: 413, data: { url } }
-					)
-				}
-
-				chunks.push(buffer)
-			}
-
-			return Buffer.concat(chunks)
+			// SECURITY: Stream download with size validation
+			return await readLimitedBody(response.body as unknown as AsyncIterable<Uint8Array>, context, MAX_SIZE, url)
 		} finally {
 			clearTimeout(timeoutId)
 		}

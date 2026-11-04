@@ -16,11 +16,13 @@ import {
 import * as http from 'http'
 import * as https from 'https'
 import type { IAudioMetadata } from 'music-metadata'
+import type { Socket } from 'net'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { pipeline, Readable, Transform } from 'stream'
 import type { ReadableStream as NodeWebReadableStream } from 'stream/web'
 import { URL } from 'url'
+import * as zlib from 'zlib'
 import { proto } from '../../WAProto/index.js'
 import {
 	DEFAULT_ORIGIN,
@@ -47,6 +49,7 @@ import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildBuffer, jidNorma
 import { aesDecryptGCM, aesEncryptGCM, hkdf } from './crypto'
 import { generateMessageIDV2 } from './generics'
 import type { ILogger } from './logger'
+import { getOutboundUrlGuard, type OutboundUrlGuard } from './outbound-url-guard'
 import { isFetchDispatcher } from './proxy-route'
 
 /**
@@ -408,7 +411,11 @@ export const getStream = async (item: WAMediaUpload, opts?: RequestInit & { maxC
 	}
 
 	if (urlStr.startsWith('http://') || urlStr.startsWith('https://')) {
-		return { stream: await getHttpStream(item.url, opts), type: 'remote' } as const
+		return { stream: await getOutboundHttpStream(item.url, opts), type: 'remote' } as const
+	}
+
+	if (getOutboundUrlGuard()) {
+		throw new Boom('Refused to read a media URL as a local file', { statusCode: 400 })
 	}
 
 	return { stream: createReadStream(item.url), type: 'file' } as const
@@ -540,9 +547,113 @@ const requestSignal = (
 	}
 }
 
+export type HttpStreamOptions = RequestInit & {
+	isStream?: true
+	timeout?: number
+	urlGuard?: OutboundUrlGuard
+	/** Reports the URL and headers of the response finally read, after any redirect. */
+	onResponse?: (response: { url: URL; headers: Record<string, string> }) => void
+}
+
+// What fetch does on its own and Node's request does not. A URL behind a guard must get the
+// answer it got with fetch, or the guard refuses more than it was asked to.
+const GUARDED_REQUEST_HEADERS = {
+	accept: '*/*',
+	'accept-language': '*',
+	'accept-encoding': 'gzip',
+	'sec-fetch-mode': 'cors',
+	'user-agent': 'node'
+}
+const GUARDED_CONNECT_TIMEOUT_MS = 10_000
+const GUARDED_IDLE_TIMEOUT_MS = 300_000
+const GUARDED_MAX_CONTENT_CODINGS = 5
+
+// Um agente pode entregar o TLSSocket depois de conectar TCP, mas antes de concluir TLS.
+// O estado secureConnecting do Node distingue essa espera; @types/node omite a propriedade.
+const guardedSocketConnecting = (socket: Socket, isTls: boolean) =>
+	socket.connecting || (isTls && 'secureConnecting' in socket && socket.secureConnecting === true)
+
+/** Node's request waits for the operating system on a dead address and forever on a silent server. */
+const limitGuardedRequest = (request: http.ClientRequest, url: string | URL, isTls: boolean, timeout?: number) => {
+	const timedOut = () => new Error(`Timed out fetching stream from ${url}`)
+	const giveUp = () => request.destroy(timedOut())
+	const connecting = setTimeout(giveUp, GUARDED_CONNECT_TIMEOUT_MS)
+	// As with fetch, the timeout of the caller covers the wait for the answer, not the body.
+	const answering = timeout ? setTimeout(giveUp, timeout) : undefined
+	const connectedEvent = isTls ? 'secureConnect' : 'connect'
+	let socket: Socket | undefined
+	let response: http.IncomingMessage | undefined
+	let waiting = true
+
+	const onConnected = () => {
+		clearTimeout(connecting)
+		socket?.removeListener(connectedEvent, onConnected)
+	}
+
+	const stopWaiting = () => {
+		if (!waiting) return
+		waiting = false
+		onConnected()
+		clearTimeout(answering)
+		request.removeListener('socket', onSocket)
+		request.removeListener('response', onResponse)
+		request.removeListener('error', stopWaiting)
+		request.removeListener('close', stopWaiting)
+	}
+
+	const onSocket = (assigned: Socket) => {
+		socket = assigned
+		if (guardedSocketConnecting(socket, isTls)) socket.once(connectedEvent, onConnected)
+		else onConnected()
+	}
+
+	const onResponse = (received: http.IncomingMessage) => {
+		response = received
+		stopWaiting()
+	}
+
+	request.once('socket', onSocket)
+	request.once('response', onResponse)
+	request.once('error', stopWaiting)
+	request.once('close', stopWaiting)
+	request.setTimeout(GUARDED_IDLE_TIMEOUT_MS, () => (response ?? request).destroy(timedOut()))
+}
+
+const decodeGuardedResponse = (response: http.IncomingMessage): Readable => {
+	const codings = (response.headers['content-encoding'] ?? '')
+		.toLowerCase()
+		.split(',')
+		.map(coding => coding.trim())
+		.filter(Boolean)
+		.reverse()
+	if (codings.length > GUARDED_MAX_CONTENT_CODINGS) {
+		throw new Boom(`Too many content encodings: ${codings.length}`, { statusCode: 502 })
+	}
+
+	const decoders: Transform[] = []
+	for (const coding of codings) {
+		if (coding === 'gzip' || coding === 'x-gzip' || coding === 'deflate') {
+			decoders.push(zlib.createUnzip({ flush: zlib.constants.Z_SYNC_FLUSH, finishFlush: zlib.constants.Z_SYNC_FLUSH }))
+		} else if (coding === 'br') {
+			decoders.push(
+				zlib.createBrotliDecompress({
+					flush: zlib.constants.BROTLI_OPERATION_FLUSH,
+					finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH
+				})
+			)
+		} else {
+			return response
+		}
+	}
+
+	if (!decoders.length) return response
+	pipeline([response, ...decoders], () => {})
+	return decoders.at(-1)!
+}
+
 const getHttpStreamWithNodeAgent = async (
 	url: string | URL,
-	options: RequestInit & { isStream?: true; timeout?: number },
+	options: HttpStreamOptions,
 	redirectCount = 0
 ): Promise<Readable> => {
 	if (redirectCount > MAX_HTTP_REDIRECTS) {
@@ -550,24 +661,32 @@ const getHttpStreamWithNodeAgent = async (
 	}
 
 	const parsedUrl = new URL(url.toString())
+	await options.urlGuard?.assertUrl(parsedUrl)
 	const requestModule = parsedUrl.protocol === 'https:' ? https : http
-	assertNodeAgentProtocol(options.agent!, parsedUrl)
+	if (options.agent) assertNodeAgentProtocol(options.agent, parsedUrl)
+	const lookup = options.urlGuard?.lookup
 
 	return new Promise((resolve, reject) => {
 		const request = requestModule.request(
 			parsedUrl,
 			{
 				method: 'GET',
-				headers: normalizeRequestHeaders(options.headers),
-				agent: options.agent,
+				headers: {
+					...(options.urlGuard ? GUARDED_REQUEST_HEADERS : {}),
+					...normalizeRequestHeaders(options.headers)
+				},
+				// No pooled connection: each URL connects to the address its own lookup accepted.
+				agent: options.agent ?? (options.urlGuard ? false : undefined),
+				...(lookup ? { lookup } : {}),
 				signal: options.signal ?? undefined
 			},
 			response => {
-				request.setTimeout(0)
+				if (!options.urlGuard) request.setTimeout(0)
 				const statusCode = response.statusCode ?? 0
 				const location = response.headers.location
 				if (statusCode >= 300 && statusCode < 400 && location) {
-					response.resume()
+					// Not read to its end: a body with no end would keep the connection after the answer.
+					response.destroy()
 					let redirectUrl: URL
 					try {
 						redirectUrl = parseRedirectUrl(location, parsedUrl)
@@ -585,7 +704,7 @@ const getHttpStreamWithNodeAgent = async (
 				}
 
 				if (statusCode < 200 || statusCode >= 300) {
-					response.resume()
+					response.destroy()
 					reject(
 						new Boom(`Failed to fetch stream from ${url}`, {
 							statusCode,
@@ -595,12 +714,33 @@ const getHttpStreamWithNodeAgent = async (
 					return
 				}
 
-				resolve(response)
+				options.onResponse?.({
+					url: parsedUrl,
+					headers: Object.fromEntries(
+						Object.entries(response.headers).map(([name, value]) => [
+							name,
+							Array.isArray(value) ? value.join(', ') : (value ?? '')
+						])
+					)
+				})
+				if (!options.urlGuard) {
+					resolve(response)
+					return
+				}
+
+				try {
+					resolve(decodeGuardedResponse(response))
+				} catch (error) {
+					response.destroy()
+					reject(error)
+				}
 			}
 		)
 
 		request.once('error', reject)
-		if (options.timeout !== undefined) {
+		if (options.urlGuard) {
+			limitGuardedRequest(request, url, parsedUrl.protocol === 'https:', options.timeout)
+		} else if (options.timeout !== undefined) {
 			request.setTimeout(options.timeout, () => {
 				request.destroy(new Error(`Timed out fetching stream from ${url}`))
 			})
@@ -612,7 +752,7 @@ const getHttpStreamWithNodeAgent = async (
 
 const getHttpStreamWithFetch = async (
 	url: string | URL,
-	options: RequestInit & { isStream?: true; timeout?: number },
+	options: HttpStreamOptions,
 	redirectCount = 0
 ): Promise<Readable> => {
 	if (redirectCount > MAX_HTTP_REDIRECTS) {
@@ -620,6 +760,7 @@ const getHttpStreamWithFetch = async (
 	}
 
 	const parsedUrl = new URL(url.toString())
+	await options.urlGuard?.assertUrl(parsedUrl)
 	let response: Response
 	const requestAbort = requestSignal(options.signal, options.timeout)
 	try {
@@ -676,23 +817,28 @@ const getHttpStreamWithFetch = async (
 			? response.body
 			: Readable.fromWeb(response.body as unknown as NodeWebReadableStream)
 	readable.once('close', requestAbort.cleanup)
+	options.onResponse?.({ url: parsedUrl, headers: normalizeRequestHeaders(response.headers) })
 	return readable
 }
 
-export const getHttpStream = async (
-	url: string | URL,
-	options: RequestInit & { isStream?: true; timeout?: number } = {}
-) => {
+export const getHttpStream = async (url: string | URL, options: HttpStreamOptions = {}) => {
 	if (isFetchDispatcher(options.agent)) {
 		const { agent, ...fetchOptions } = options
 		return getHttpStreamWithFetch(url, { ...fetchOptions, dispatcher: agent })
 	}
 
-	if (options.agent) {
+	// Node's request is what lets a guard decide the address of the connection.
+	if (options.agent || options.urlGuard) {
 		return getHttpStreamWithNodeAgent(url, options)
 	}
 
 	return getHttpStreamWithFetch(url, options)
+}
+
+/** For URLs that do not come from WhatsApp: they go through the guard of this process, if any. */
+export const getOutboundHttpStream = async (url: string | URL, options: HttpStreamOptions = {}) => {
+	const urlGuard = getOutboundUrlGuard()
+	return getHttpStream(url, urlGuard ? { ...options, urlGuard } : options)
 }
 
 type EncryptedStreamOptions = {
