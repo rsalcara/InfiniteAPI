@@ -22,11 +22,12 @@ export { makeWASocket, makeWASocketAutoVersion, suppressLibsignalLogs }
 // isJidUser é um alias para isPersonJid (mantém retrocompatibilidade)
 export { isPersonJid as isJidUser } from './Utils/history'
 
-// VoIP (voice calls) — outbound 1:1 calls via WhatsApp Web's WASM stack.
-// Peer deps `@roamhq/wrtc` and `qrcode-terminal` are OPTIONAL — only
-// consumers placing voice calls need to install them. `ffmpeg` on PATH is
-// also required for MP3/WAV source decoding.
+// VoIP — individual calls via WhatsApp Web's WASM stack.
+// `@roamhq/wrtc` is required by the relay transport; file playback also
+// requires `ffmpeg` on PATH. Messaging-only consumers can omit both.
 export { VoipClient, ActiveCall, CallState } from './Voip/index'
+export { ManagedVoipClient } from './Voip/managed-client'
+export { normalizePlaybackVideo } from './Voip/media-normalize'
 // audit EXP-01: every public surface type of the VoIP module reachable from
 // the root entry. Earlier we only exposed a handful, forcing consumers to
 // reach into `lib/Voip/types` for `IncomingCallHandle`, `VideoConfig`, etc.
@@ -41,6 +42,8 @@ export type {
 	IncomingCallHandle,
 	LiveAudioSource,
 	LiveVideoSource,
+	MediaCapabilities,
+	PlaybackOptions,
 	RelayListUpdate,
 	VideoConfig,
 	VideoFrame,

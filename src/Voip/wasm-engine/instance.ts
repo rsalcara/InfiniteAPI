@@ -3,7 +3,7 @@
  *
  * Loads the WhatsApp Web VoIP WASM stack inside a Node.js `vm.Context`,
  * spawns a 20-thread `worker_threads` pool to mirror the browser's pthread
- * model, and exposes a callback-based JS bridge. Audio-only (no video).
+ * model, and exposes a callback-based audio/video JS bridge.
  *
  */
 import { randomFillSync } from 'node:crypto'
@@ -45,6 +45,45 @@ export type WasmAudioConfig = {
 	bitsPerSample: number
 	framesPerChunk: number
 }
+
+export type WasmEngineCapabilities = {
+	videoInput: boolean
+	videoOutputFormats: Array<import('../types.js').VideoFrameFormat>
+	acceptCall: boolean
+}
+
+// Verified in WAWebVoipMediaEnums and the capture call site in the bundled JS.
+const VIDEO_FORMAT = { nv12: 0, i420: 1, rgba: 3, h264: 100 } as const
+/** The phone uplinks NV12 (interleaved UV); the browser needs planar I420. */
+const nv12ToI420 = (data: Uint8Array, width: number, height: number): Uint8Array => {
+	const ySize = width * height
+	const uvSize = ySize / 2
+	const out = new Uint8Array(ySize + uvSize)
+	out.set(data.subarray(0, ySize), 0)
+	const uv = data.subarray(ySize)
+	const u = out.subarray(ySize, ySize + uvSize / 2)
+	const v = out.subarray(ySize + uvSize / 2)
+	for (let i = 0; i < uvSize / 2; i++) {
+		u[i] = uv[i * 2] ?? 128
+		v[i] = uv[i * 2 + 1] ?? 128
+	}
+
+	return out
+}
+
+const validTimestamp = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
+const videoByteLength = (width: number, height: number, rgba: boolean): number =>
+	rgba ? width * height * 4 : width * height + 2 * Math.ceil(width / 2) * Math.ceil(height / 2)
+const validDimensions = (width: unknown, height: unknown): boolean =>
+	Number.isSafeInteger(width) &&
+	Number.isSafeInteger(height) &&
+	(width as number) > 0 &&
+	(height as number) > 0 &&
+	Number.isSafeInteger(videoByteLength(width as number, height as number, true))
+
+type EmbindFunction = Function & { argCount?: number; numArguments?: number }
+const bindingArity = (fn: unknown): number | undefined =>
+	typeof fn === 'function' ? ((fn as EmbindFunction).argCount ?? (fn as EmbindFunction).numArguments) : undefined
 
 export type WasmEngineCallbacks = {
 	onSignalingXmpp?: (peerJid: string, callId: string, xmlPayload: Uint8Array) => void
@@ -174,6 +213,10 @@ type WasmVoipInstance = {
 	initVoipStack: (...args: unknown[]) => void
 	/** Arity differs between WASM builds (7 vs 8 arguments). */
 	startVoipCall: (...args: unknown[]) => unknown
+	acceptCall?: (isMicEnabled: boolean, isCameraEnabled: boolean) => unknown
+	onVideoDataFromJs?: (...args: number[]) => void
+	/** Official WebCodecs passthrough: already encoded H.264/H.265 frames. */
+	onEncodedVideoDataFromJsForStream?: (...args: number[]) => number
 	endCall: (reason: number, sendTerminate: boolean) => void
 	setCallMute: (muted: boolean) => number
 	updateNetworkMedium?: (networkMedium: number, networkMtu: number) => void
@@ -238,12 +281,6 @@ type PortWorker = {
 	addEventListener?(event: 'message', listener: (event: { data?: WorkerMessage } | null | undefined) => void): unknown
 }
 
-/** Globals the WASM bundle looks the callback dictionaries up on. */
-type VoipCallbackGlobals = {
-	WhatsAppVoipWasmCallbacks?: unknown
-	WhatsAppVoipWasmWorkerCompatibleCallbacks?: unknown
-}
-
 /** Babel-compiled class constructor, as seen by `babelHelpers.inheritsLoose`. */
 type BabelClass = { prototype: { constructor?: unknown }; __proto__?: unknown }
 
@@ -305,7 +342,11 @@ class NodeWorkerMessagePort {
 	workerID = 0
 	pthread_ptr = 0
 
-	constructor(worker: PortWorker, name = 'WAWebVoipWebWasmWorker') {
+	constructor(
+		worker: PortWorker,
+		name = 'WAWebVoipWebWasmWorker',
+		private readonly notifyCallback: (name: string, data: CallbackPayload) => void = () => {}
+	) {
 		this.#worker = worker
 		this.name = name
 		this.fullyConnected = new Promise((resolve, reject) => {
@@ -334,7 +375,7 @@ class NodeWorkerMessagePort {
 		this.fullyConnected.catch(() => {})
 		if (typeof worker.on === 'function') {
 			worker.on('message', data => this.#handleMessage(data))
-			worker.on('error', () => {})
+			worker.on('error', error => this.#handleMessage({ type: 'cmd', cmd: 'error', error: error.message }))
 		} else if (typeof worker.addEventListener === 'function') {
 			worker.addEventListener('message', ev => this.#handleMessage(ev?.data ?? ev))
 		}
@@ -380,7 +421,7 @@ class NodeWorkerMessagePort {
 
 			if (data.__name) {
 				callbackName = data.__name
-				callbackArgs = {}
+				callbackArgs = { ...data.args }
 				for (const key in data) {
 					if (key !== 'type' && key !== '__name' && key !== 'prototype' && key !== 'args' && !key.startsWith('__')) {
 						callbackArgs[key] = data[key]
@@ -429,7 +470,7 @@ class NodeWorkerMessagePort {
 				if (data.eventDataJson !== undefined) listenerData.eventDataJson = data.eventDataJson
 			}
 
-			WasmEngine.notifyGlobalCallbackListeners(callbackName, listenerData)
+			this.notifyCallback(callbackName, listenerData)
 			return
 		}
 
@@ -448,26 +489,28 @@ class NodeWorkerMessagePort {
 }
 
 export class WasmEngine {
-	static readonly #globalCallbackListeners = new Map<string, Set<(data: CallbackPayload) => void>>()
-	static #globalCallbacksRegistered = false
+	readonly #callbackListeners = new Map<string, Set<(data: CallbackPayload) => void>>()
+	#destroyed = false
+	/** One endCall per call: a repeated endCall can deadlock an active drain. */
+	#endCalled = false
+	#videoOutputAvailable = false
+	#videoInputAvailable = false
 
 	/** `T` is the argument shape the named WASM callback is known to send. */
-	static registerGlobalCallbackListener = <T = CallbackPayload>(
-		callbackName: string,
-		handler: (data: T) => void
-	): void => {
+	#registerCallbackListener = <T = CallbackPayload>(callbackName: string, handler: (data: T) => void): void => {
 		const key = `callback:${callbackName}`
-		let set = WasmEngine.#globalCallbackListeners.get(key)
+		let set = this.#callbackListeners.get(key)
 		if (!set) {
 			set = new Set()
-			WasmEngine.#globalCallbackListeners.set(key, set)
+			this.#callbackListeners.set(key, set)
 		}
 
 		set.add(handler as (data: CallbackPayload) => void)
 	}
 
-	static notifyGlobalCallbackListeners = (callbackName: string, data: CallbackPayload): void => {
-		const set = WasmEngine.#globalCallbackListeners.get(`callback:${callbackName}`)
+	#notifyCallbackListeners = (callbackName: string, data: CallbackPayload): void => {
+		if (this.#destroyed) return
+		const set = this.#callbackListeners.get(`callback:${callbackName}`)
 		if (!set) return
 		for (const handler of set) {
 			try {
@@ -485,6 +528,7 @@ export class WasmEngine {
 	#unusedWorkers: NodeWorkerMessagePort[] = []
 	#runningWorkers: NodeWorkerMessagePort[] = []
 	readonly #pthreads: Record<number, NodeWorkerMessagePort> = {}
+	readonly #dedicatedWorkers = new Set<Worker>()
 	#nextWorkerID = 1
 
 	#wasmModule: WebAssembly.Module | null = null
@@ -494,6 +538,7 @@ export class WasmEngine {
 
 	#audioPlaybackLoopInterval: NodeJS.Timeout | null = null
 	#audioPlaybackBuffer: number | null = null
+	#audioPlaybackConfig: WasmAudioConfig | null = null
 	#isPlaybackActive = false
 
 	#voipStackInitialized = false
@@ -534,6 +579,7 @@ export class WasmEngine {
 
 	initialize = async (): Promise<void> => {
 		if (this.#initialized) throw new Error('WasmEngine already initialized')
+		if (this.#destroyed) throw new Error('WasmEngine was destroyed; create a new engine')
 
 		const storageDir = voipStorageDir()
 		try {
@@ -607,12 +653,7 @@ export class WasmEngine {
 			throw new Error(`No compatible WASM loader found. Tried: ${loaderModuleNames.join(', ')}`)
 		}
 
-		// Always re-register: each `WasmEngine` instance carries its own
-		// closures (over `this.#config.callbacks`). After a disconnect→
-		// reconnect cycle the static listener map still held closures over
-		// the destroyed instance, so events from the fresh engine were
-		// routed to dead handlers. `destroy()` now clears the map; init
-		// repopulates it for the live instance.
+		// Worker ports and VM callbacks share only this engine's dispatcher.
 		this.#registerGlobalCallbacks()
 		await this.#initPThreadPool()
 		const workersLoadingPromise = this.#loadWasmModuleToAllWorkers()
@@ -625,26 +666,51 @@ export class WasmEngine {
 		})
 
 		const [instance] = await Promise.all([readyPromise, workersLoadingPromise])
+		if (this.#destroyed) throw new Error('WasmEngine destroyed during initialization')
 		this.#instance = instance
 		this.#initialized = true
+		this.#videoInputAvailable =
+			typeof instance.onVideoDataFromJs === 'function' && bindingArity(instance.onVideoDataFromJs) === 7
+		// Check the compiled module's actual import, not a string in the binary.
+		this.#videoOutputAvailable = WebAssembly.Module.imports(this.#wasmModule).some(
+			entry => entry.kind === 'function' && entry.name === 'renderVideoFrame_js'
+		)
+		if (this.#isPlaybackActive) this.#startAudioPlaybackLoop()
 	}
 
 	isInitialized = (): boolean => this.#initialized
 
 	destroy = (): void => {
+		const trace = (message: string) => {
+			if (process.env.CALL_TRACE === '1') process.stderr.write(`[call-trace] destroy ${message}\n`)
+		}
+
+		this.#destroyed = true
+		this.#h264FrameCallback = null
 		this.#stopAudioPlaybackLoop()
-		if (this.#instance && typeof this.#instance.endCall === 'function') {
+		// The call already sent its terminate (endCall once per call); a second
+		// endCall into an active encoder drain can block the event loop.
+		if (this.#instance && typeof this.#instance.endCall === 'function' && !this.#endCalled) {
+			trace('endCall begin')
+			this.#endCalled = true
 			try {
 				this.#instance.endCall(0, false)
 			} catch {}
+
+			trace('endCall done')
 		}
 
+		trace('terminate begin')
 		for (const worker of [...this.#runningWorkers, ...this.#unusedWorkers]) {
 			try {
 				worker.terminate()
 			} catch {}
 		}
 
+		trace('terminate done')
+
+		for (const worker of this.#dedicatedWorkers) void worker.terminate()
+		this.#dedicatedWorkers.clear()
 		this.#runningWorkers = []
 		this.#unusedWorkers = []
 		this.#instance = null
@@ -653,12 +719,12 @@ export class WasmEngine {
 		this.#wasmModule = null
 		this.#wasmMemory = null
 		this.#initialized = false
-		// Clear closures that captured `this.#config.callbacks` so a later
-		// re-init can register its own listeners against the live instance.
-		// Same scope as the listeners themselves (process-wide singleton);
-		// no other live engine to step on in practice.
-		WasmEngine.#globalCallbackListeners.clear()
-		WasmEngine.#globalCallbacksRegistered = false
+		this.#callbackListeners.clear()
+		this.#videoInputAvailable = false
+		this.#videoOutputAvailable = false
+		this.#audioPlaybackConfig = null
+		this.#voipStackInitialized = false
+		for (const key of Object.keys(this.#pthreads)) delete this.#pthreads[Number(key)]
 	}
 
 	initVoipStack = (selfJid: string, meUserJid: string, selfLid: string): void => {
@@ -780,6 +846,8 @@ export class WasmEngine {
 		extraData?: Uint8Array
 	}): unknown => {
 		this.#ensureInitialized()
+
+		this.#endCalled = false
 		if (!options.participants.length) {
 			throw new Error('startGroupCall: at least one participant JID is required')
 		}
@@ -847,52 +915,95 @@ export class WasmEngine {
 		}
 	}
 
-	/**
-	 * Register a callback for incoming video frames.
-	 *
-	 * Two paths:
-	 *   1. The WASM build exports `setVideoFrameCallback` (video-enabled
-	 *      builds). We install a translator that adapts the
-	 *      `globalThis.VideoFrame`-shaped object the WASM hands us into the
-	 *      public `VideoFrame` type and invokes the consumer's callback.
-	 *      Returns `true`.
-	 *   2. The WASM build does NOT export it. We store the callback into
-	 *      `#h264FrameCallback` so anything calling `_onH264Packet(...)` (a
-	 *      future RTP demuxer in relay-transport, or a custom path on the
-	 *      consumer side) can drive raw NALU delivery. Returns `false` so
-	 *      the consumer knows the in-tree wiring won't deliver frames
-	 *      automatically — they need to feed `_onH264Packet` themselves or
-	 *      pre-shim `globalThis.VideoFrame` before `connect()`.
-	 *
-	 * Earlier versions returned `true` unconditionally and stashed the
-	 * callback into a slot that nothing currently feeds — that was a silent
-	 * fail. The signature above makes the contract honest.
-	 */
-	setOnVideoFrameCallback = (cb: (frame: import('../types.js').VideoFrame) => void): boolean => {
-		this.#ensureInitialized()
-		// Stash for the raw-NALU side path regardless — keeps the seam in
-		// place so a future relay-transport-side RTP demuxer can drive it
-		// without re-registering.
+	/** Capabilities describe wired runtime entry points, not successful call negotiation. */
+	getCapabilities = (): WasmEngineCapabilities => ({
+		videoInput: this.#initialized && this.#videoInputAvailable,
+		videoOutputFormats: this.#initialized && this.#videoOutputAvailable ? ['yuv420', 'rgba', 'h264-raw'] : [],
+		acceptCall:
+			this.#initialized &&
+			typeof this.#instance?.acceptCall === 'function' &&
+			bindingArity(this.#instance.acceptCall) === 2
+	})
+
+	/** Incoming frames use the loader's renderVideoFrame_js → worker callback. */
+	setOnVideoFrameCallback = (cb: ((frame: import('../types.js').VideoFrame) => void) | null): boolean => {
+		if (cb) this.#ensureInitialized()
 		this.#h264FrameCallback = cb
-		const setFn = (this.#instance as Record<string, unknown>).setVideoFrameCallback
-		if (typeof setFn !== 'function') return false
-		;(setFn as (...args: unknown[]) => unknown).call(this.#instance, (raw: unknown) => {
-			const wf = raw as {
-				format?: string
-				data?: Uint8Array
-				codedWidth?: number
-				codedHeight?: number
-				timestamp?: number
-			}
-			cb({
-				format: 'rgba',
-				data: Buffer.from(wf.data ?? new Uint8Array(0)),
-				timestamp: wf.timestamp ?? 0,
-				width: wf.codedWidth ?? 0,
-				height: wf.codedHeight ?? 0
-			})
+		return this.#initialized && this.#videoOutputAvailable
+	}
+
+	/** Verified in WAWebVoipWorkerHandler: acceptCall(micEnabled, cameraEnabled). */
+	acceptCall = (isMicEnabled = true, isCameraEnabled = false): unknown => {
+		this.#endCalled = false
+		this.#ensureInitialized()
+		if (!this.getCapabilities().acceptCall)
+			throw new Error('WASM does not expose the verified acceptCall(bool, bool) binding')
+		return this.#instance!.acceptCall!(isMicEnabled, isCameraEnabled)
+	}
+
+	#remoteVideoCallbacks = 0
+	#remoteVideoDrops = 0
+	#remoteVideoDelivered = 0
+	#onVideoFrame = (raw: CallbackPayload): void => {
+		this.#remoteVideoCallbacks += 1
+		if (this.#remoteVideoCallbacks <= 3 && process.env.CALL_TRACE === '1') {
+			process.stderr
+				.write(`[call-trace] remote-video n=${this.#remoteVideoCallbacks} format=${raw.format} width=${raw.width} height=${raw.height} bytes=${(raw.frameBuffer as ArrayBufferLike | undefined)?.byteLength ?? -1} user=${String(raw.userJid).slice(0, 24)}
+`)
+		}
+
+		if (!this.#h264FrameCallback || raw.userJid === 'selfPreviewJid' || !validTimestamp(raw.timestamp)) {
+			this.#remoteVideoDrops += 1
+			return
+		}
+
+		const bytes = raw.frameBuffer
+		if (!(bytes instanceof ArrayBuffer) && !ArrayBuffer.isView(bytes)) return
+		const data = ArrayBuffer.isView(bytes)
+			? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+			: new Uint8Array(bytes)
+		if (!data.length) return
+		const format =
+			raw.format === VIDEO_FORMAT.i420 || raw.format === VIDEO_FORMAT.nv12
+				? 'yuv420'
+				: raw.format === VIDEO_FORMAT.rgba
+					? 'rgba'
+					: raw.format === VIDEO_FORMAT.h264
+						? 'h264-raw'
+						: null
+		if (!format) return
+		if (
+			format !== 'h264-raw' &&
+			(!validDimensions(raw.width, raw.height) ||
+				data.length !== videoByteLength(raw.width as number, raw.height as number, format === 'rgba'))
+		)
+			return
+		this.#videoOutputAvailable = true
+		const payload =
+			format === 'yuv420' && raw.format === VIDEO_FORMAT.nv12
+				? nv12ToI420(data, raw.width as number, raw.height as number)
+				: data
+		this.#remoteVideoDelivered += 1
+		if (this.#remoteVideoDelivered <= 3 && process.env.CALL_TRACE === '1') {
+			process.stderr.write(`[call-trace] remote-video delivered format=${format}
+`)
+		}
+
+		const degrees = Number(raw.orientation)
+		const orientation = [0, 90, 180, 270].includes(degrees) ? degrees : 0
+		if (this.#remoteVideoDelivered <= 3 && process.env.CALL_TRACE === '1') {
+			process.stderr.write(`[call-trace] remote-video delivered format=${format} orientation=${orientation}
+`)
+		}
+
+		this.#h264FrameCallback({
+			format,
+			data: Buffer.from(payload),
+			timestamp: raw.timestamp,
+			...(format === 'h264-raw'
+				? { isKeyframe: raw.isKeyFrame === true || raw.isKeyFrame === 1 }
+				: { width: raw.width as number, height: raw.height as number, orientation })
 		})
-		return true
 	}
 
 	/** @internal — call this from your RTP demuxer when a video packet arrives
@@ -921,6 +1032,9 @@ export class WasmEngine {
 		extraData?: Uint8Array
 	}): unknown => {
 		this.#ensureInitialized()
+		// A fresh call resets end-call idempotency: one endCall per call, so the
+		// destroy() teardown never issues a second endCall into an active drain.
+		this.#endCalled = false
 		const peers = this.#makeStringList(options.peerList ?? [options.peerJid])
 		const tcToken = this.#createUint8List(options.extraData)
 		const isLidCall = options.isLidCall ?? options.peerJid.includes('@lid')
@@ -957,8 +1071,19 @@ export class WasmEngine {
 		}
 	}
 
+	/** The WASM reported the call ended (event 38): further endCall is a no-op. */
+	markEnded = (): void => {
+		this.#endCalled = true
+	}
+
 	endCall = (reason = 0, sendTerminate = true): void => {
 		this.#ensureInitialized()
+		if (this.#endCalled) {
+			if (process.env.CALL_TRACE === '1') process.stderr.write('[call-trace] endCall skipped (already sent)\n')
+			return
+		}
+
+		this.#endCalled = true
 		this.#instance!.endCall(reason, sendTerminate)
 	}
 
@@ -1096,14 +1221,23 @@ export class WasmEngine {
 	sendAudioData = (data: Float32Array, ptr: number): void => {
 		this.#ensureInitialized()
 		if (!data || data.length === 0 || !ptr) return
-		if (typeof this.#instance!.onAudioDataFromJs !== 'function') return
+		if (typeof this.#instance!.onAudioDataFromJs !== 'function') {
+			if (process.env.CALL_TRACE === '1') process.stderr.write('[call-trace] audio-binding-missing\n')
+			return
+		}
+
 		try {
 			const heapF32 = this.#instance!.GROWABLE_HEAP_F32?.()
-			if (!heapF32) return
+			if (!heapF32) {
+				if (process.env.CALL_TRACE === '1') process.stderr.write('[call-trace] audio-heap-missing\n')
+				return
+			}
+
 			const index = Math.floor(ptr / 4)
 			if (index < 0 || index + data.length > heapF32.length) return
 			heapF32.set(data, index)
 			this.#instance!.onAudioDataFromJs(ptr, data.length)
+			if (process.env.CALL_TRACE === '1') process.stderr.write(`[call-trace] audio-up ${data.length}\n`)
 		} catch {}
 	}
 
@@ -1117,17 +1251,19 @@ export class WasmEngine {
 		try {
 			this.#ensureInitialized()
 			if (!frame || !(frame.data instanceof Uint8Array) || frame.data.byteLength === 0) return false
-			if (!Number.isInteger(frame.width) || !Number.isInteger(frame.height) || frame.width <= 0 || frame.height <= 0)
-				return false
-			if (frame.timestamp !== undefined && (!Number.isFinite(frame.timestamp) || frame.timestamp < 0)) return false
-			const timestamp = frame.timestamp === undefined ? 0 : Math.trunc(frame.timestamp)
+			if (!validDimensions(frame.width, frame.height) || frame.width > 1920 || frame.height > 1080) return false
+			if (frame.format !== 'i420' && frame.format !== 'rgba') return false
+			if (frame.data.byteLength !== videoByteLength(frame.width, frame.height, frame.format === 'rgba')) return false
+			if (frame.timestamp !== undefined && !validTimestamp(frame.timestamp)) return false
+			const degrees = frame.orientation ?? 0
+			if (![0, 90, 180, 270].includes(degrees)) return false
 
-			const sendFrame = (this.#instance as Record<string, unknown>).onVideoDataFromJs
-			if (typeof sendFrame !== 'function') return false
+			const sendFrame = this.#instance!.onVideoDataFromJs
+			if (typeof sendFrame !== 'function' || bindingArity(sendFrame) !== 7) return false
 
 			const fps = Math.max(1, Math.min(30, Math.trunc(maxFps) || 30))
-			const format = frame.format === 'rgba' ? 1 : 0
-			const orientation = Number.isFinite(frame.orientation) ? Math.trunc(frame.orientation!) : 0
+			const format = frame.format === 'rgba' ? VIDEO_FORMAT.rgba : VIDEO_FORMAT.i420
+			const orientation = degrees / 90 + 1
 			ptr = this.#instance!._malloc(frame.data.byteLength)
 			if (!ptr) return false
 
@@ -1135,44 +1271,76 @@ export class WasmEngine {
 			if (!heapU8 || ptr + frame.data.byteLength > heapU8.length) return false
 			heapU8.set(frame.data, ptr)
 
-			try {
-				;(sendFrame as (...args: unknown[]) => unknown).call(
-					this.#instance,
-					ptr,
-					frame.data.byteLength,
-					frame.width,
-					frame.height,
-					fps,
-					format,
-					orientation
-				)
-			} catch (error: unknown) {
-				if ((error as ErrorLike)?.name !== 'BindingError') return false
-				try {
-					;(sendFrame as (...args: unknown[]) => unknown).call(
-						this.#instance,
-						ptr,
-						frame.data.byteLength,
-						frame.width,
-						frame.height,
-						fps,
-						format
-					)
-				} catch (legacyError: unknown) {
-					if ((legacyError as ErrorLike)?.name !== 'BindingError') return false
-					;(sendFrame as (...args: unknown[]) => unknown).call(
-						this.#instance,
-						ptr,
-						frame.data.byteLength,
-						frame.width,
-						frame.height,
-						orientation,
-						format,
-						timestamp
-					)
-				}
-			}
+			sendFrame.call(this.#instance, ptr, frame.data.byteLength, frame.width, frame.height, fps, format, orientation)
 
+			return true
+		} catch {
+			return false
+		} finally {
+			if (ptr) {
+				try {
+					this.#instance!._free(ptr)
+				} catch {}
+			}
+		}
+	}
+
+	/**
+	 * Submit an already encoded frame through the official WebCodecs passthrough.
+	 * Returns false when the build lacks the binding so the caller can fall back
+	 * to raw I420.
+	 */
+	get supportsEncodedVideoInput(): boolean {
+		try {
+			this.#ensureInitialized()
+			const send = this.#instance?.onEncodedVideoDataFromJsForStream
+			return typeof send === 'function' && bindingArity(send) === 9
+		} catch {
+			return false
+		}
+	}
+
+	pushEncodedVideoFrame = (
+		frame: {
+			data: Uint8Array
+			width: number
+			height: number
+			timestamp: number
+			keyFrame: boolean
+			rotation?: 0 | 90 | 180 | 270
+			orientation?: 0 | 90 | 180 | 270
+		},
+		streamId = 0
+	): boolean => {
+		let ptr = 0
+		try {
+			this.#ensureInitialized()
+			if (!frame || !(frame.data instanceof Uint8Array) || frame.data.byteLength === 0) return false
+			if (!validDimensions(frame.width, frame.height) || frame.width > 1920 || frame.height > 1080) return false
+			if (!validTimestamp(frame.timestamp)) return false
+			const rotation = frame.rotation ?? 0
+			const orientation = frame.orientation ?? 0
+			if (![0, 90, 180, 270].includes(rotation) || ![0, 90, 180, 270].includes(orientation)) return false
+			const send = this.#instance!.onEncodedVideoDataFromJsForStream
+			if (typeof send !== 'function' || bindingArity(send) !== 9) return false
+
+			ptr = this.#instance!._malloc(frame.data.byteLength)
+			if (!ptr) return false
+			const heapU8 = this.#instance!.GROWABLE_HEAP_U8?.() ?? this.#instance!.HEAPU8
+			if (!heapU8 || ptr + frame.data.byteLength > heapU8.length) return false
+			heapU8.set(frame.data, ptr)
+			send.call(
+				this.#instance,
+				streamId,
+				ptr,
+				frame.data.byteLength,
+				frame.width,
+				frame.height,
+				frame.timestamp,
+				frame.keyFrame ? 1 : 0,
+				0, // encode latency (ms); the caller can supply it once measured
+				orientation / 90 + 1
+			)
 			return true
 		} catch {
 			return false
@@ -1222,8 +1390,11 @@ export class WasmEngine {
 		this.#isPlaybackActive = true
 		if (typeof this.#instance!.requestAudioDataFromWasmVoip !== 'function') return
 
-		const framesPerChunk = 320
-		const bufferSize = framesPerChunk * 4
+		const config = this.#audioPlaybackConfig
+		if (!config) return
+		const sampleCount = config.framesPerChunk * config.channels
+		const bufferSize = sampleCount * Float32Array.BYTES_PER_ELEMENT
+		const intervalMs = (config.framesPerChunk / config.sampleRate) * 1000
 		try {
 			const _malloc = this.#instance!._malloc ?? this.#instance!.malloc
 			if (!_malloc) return
@@ -1243,15 +1414,19 @@ export class WasmEngine {
 			try {
 				this.#instance.requestAudioDataFromWasmVoip!(this.#audioPlaybackBuffer!, bufferSize)
 				const heapF32 = this.#instance.GROWABLE_HEAP_F32?.()
-				if (!heapF32) return
+				if (!heapF32) {
+					if (process.env.CALL_TRACE === '1') process.stderr.write('[call-trace] audio-heap-missing\n')
+					return
+				}
+
 				const index = Math.floor(this.#audioPlaybackBuffer! / 4)
 				const numFloats = Math.floor(bufferSize / 4)
 				if (index < 0 || index + numFloats > heapF32.length) return
-				const audioData = new Float32Array(heapF32.buffer, heapF32.byteOffset + index * 4, numFloats)
-				const hasNonZero = audioData.some(s => Math.abs(s) > 0.0001)
-				if (hasNonZero) this.#config.callbacks?.onAudioPlaybackData?.(audioData)
+				const audioData = new Float32Array(numFloats)
+				audioData.set(new Float32Array(heapF32.buffer, heapF32.byteOffset + index * 4, numFloats))
+				this.#config.callbacks?.onAudioPlaybackData?.(audioData)
 			} catch {}
-		}, 16)
+		}, intervalMs)
 	}
 
 	#stopAudioPlaybackLoop = (): void => {
@@ -1377,7 +1552,7 @@ export class WasmEngine {
 					enableLogs: this.#config.enableLogs
 				}
 			})
-			const port = new NodeWorkerMessagePort(worker, 'WAWebVoipWebWasmWorker')
+			const port = new NodeWorkerMessagePort(worker, 'WAWebVoipWebWasmWorker', this.#notifyCallbackListeners)
 			worker.stdout?.on('data', () => {}) // suppress noisy worker stdout
 			worker.stderr?.on('data', filterWorkerStderr)
 			this.#unusedWorkers.push(port)
@@ -1461,7 +1636,7 @@ export class WasmEngine {
 	#registerGlobalCallbacks = (): void => {
 		const callbacks = this.#config.callbacks ?? {}
 
-		WasmEngine.registerGlobalCallbackListener('loggingCallback', (data: LoggingPayload) => {
+		this.#registerCallbackListener('loggingCallback', (data: LoggingPayload) => {
 			if (!this.#config.enableLogs) return
 			const level = data?.level
 			const msg = data?.message ?? ''
@@ -1470,7 +1645,7 @@ export class WasmEngine {
 		})
 
 		if (callbacks.onAudioCaptureInit) {
-			WasmEngine.registerGlobalCallbackListener('initCaptureDriverJS', (data: AudioDriverInitPayload) => {
+			this.#registerCallbackListener('initCaptureDriverJS', (data: AudioDriverInitPayload) => {
 				callbacks.onAudioCaptureInit!({
 					sampleRate: data?.sample_rate ?? data?.sampleRate,
 					channels: data?.channels,
@@ -1480,33 +1655,43 @@ export class WasmEngine {
 			})
 		}
 
-		WasmEngine.registerGlobalCallbackListener('startCaptureJS', () => callbacks.onAudioCaptureStart?.())
-		WasmEngine.registerGlobalCallbackListener('stopCaptureJS', () => callbacks.onAudioCaptureStop?.())
-		WasmEngine.registerGlobalCallbackListener('startVideoCaptureJS', data => callbacks.onVideoCaptureStart?.(data))
-		WasmEngine.registerGlobalCallbackListener('stopVideoCaptureJS', () => callbacks.onVideoCaptureStop?.())
+		this.#registerCallbackListener('startCaptureJS', () => callbacks.onAudioCaptureStart?.())
+		this.#registerCallbackListener('stopCaptureJS', () => callbacks.onAudioCaptureStop?.())
+		this.#registerCallbackListener('startVideoCaptureJS', data => callbacks.onVideoCaptureStart?.(data))
+		this.#registerCallbackListener('stopVideoCaptureJS', () => callbacks.onVideoCaptureStop?.())
 
-		if (callbacks.onAudioPlaybackInit) {
-			WasmEngine.registerGlobalCallbackListener('initPlaybackDriverJS', (data: AudioDriverInitPayload) => {
-				callbacks.onAudioPlaybackInit!({
-					sampleRate: data?.sample_rate ?? data?.sampleRate,
-					channels: data?.channels,
-					bitsPerSample: data?.bits_per_sample ?? data?.bitsPerSample,
-					framesPerChunk: data?.frames_per_chunk ?? data?.framesPerChunk
-				})
-			})
-		}
+		this.#registerCallbackListener('onVideoFrameWasmToJs', data => this.#onVideoFrame(data))
+		this.#registerCallbackListener('initPlaybackDriverJS', (data: AudioDriverInitPayload) => {
+			const config = {
+				sampleRate: data?.sample_rate ?? data?.sampleRate,
+				channels: data?.channels,
+				bitsPerSample: data?.bits_per_sample ?? data?.bitsPerSample,
+				framesPerChunk: data?.frames_per_chunk ?? data?.framesPerChunk
+			}
+			if (
+				![config.sampleRate, config.channels, config.framesPerChunk].every(
+					value => Number.isInteger(value) && value > 0
+				)
+			)
+				return
+			const restart = this.#isPlaybackActive
+			if (restart) this.#stopAudioPlaybackLoop()
+			this.#audioPlaybackConfig = config
+			callbacks.onAudioPlaybackInit?.(config)
+			if (restart) this.#startAudioPlaybackLoop()
+		})
 
-		WasmEngine.registerGlobalCallbackListener('startPlaybackJS', () => {
+		this.#registerCallbackListener('startPlaybackJS', () => {
 			callbacks.onAudioPlaybackStart?.()
 			this.#startAudioPlaybackLoop()
 		})
-		WasmEngine.registerGlobalCallbackListener('stopPlaybackJS', () => {
+		this.#registerCallbackListener('stopPlaybackJS', () => {
 			this.#stopAudioPlaybackLoop()
 			callbacks.onAudioPlaybackStop?.()
 		})
 
 		if (callbacks.onSignalingXmpp) {
-			WasmEngine.registerGlobalCallbackListener('onSignalingXmpp', (data: ForwardedSignalingXmppPayload) => {
+			this.#registerCallbackListener('onSignalingXmpp', (data: ForwardedSignalingXmppPayload) => {
 				const peerJid = data.peerJid ?? data.args?.peerJid
 				const callId = data.callId ?? data.args?.callId
 				let xmlPayload = data.xmlPayload ?? data.args?.xmlPayload
@@ -1525,13 +1710,13 @@ export class WasmEngine {
 		}
 
 		if (callbacks.onCallEvent) {
-			WasmEngine.registerGlobalCallbackListener('onCallEvent', (data: CallEventPayload) => {
+			this.#registerCallbackListener('onCallEvent', (data: CallEventPayload) => {
 				callbacks.onCallEvent!(data.eventType, data.eventDataJson)
 			})
 		}
 
 		if (callbacks.sendDataToRelay) {
-			WasmEngine.registerGlobalCallbackListener('sendDataToRelay', (data: ForwardedRelayDataPayload) => {
+			this.#registerCallbackListener('sendDataToRelay', (data: ForwardedRelayDataPayload) => {
 				const rawRelayData = data.data ?? data.args?.data
 				const ip = data.ip ?? data.args?.ip
 				const portNum = data.port ?? data.args?.port
@@ -1552,8 +1737,6 @@ export class WasmEngine {
 				return relayData.byteLength
 			})
 		}
-
-		WasmEngine.#globalCallbacksRegistered = true
 	}
 
 	#requireModule = (name: string): unknown => {
@@ -1584,15 +1767,25 @@ export class WasmEngine {
 					})
 					worker.stdout?.on('data', () => {})
 					worker.stderr?.on('data', filterWorkerStderr)
+					this.#dedicatedWorkers.add(worker)
+					worker.once('exit', () => this.#dedicatedWorkers.delete(worker))
 					return worker
 				}
 			},
 			WorkerClient: { init: () => {} },
-			WorkerMessagePort: {
-				WorkerMessagePort: NodeWorkerMessagePort,
-				CastWorkerMessagePort: <T>(w: T): T => w,
-				WorkerSyncedMessagePort: NodeWorkerMessagePort
-			},
+			WorkerMessagePort: (() => {
+				const notify = this.#notifyCallbackListeners
+				class EngineWorkerPort extends NodeWorkerMessagePort {
+					constructor(worker: PortWorker, name?: string) {
+						super(worker, name, notify)
+					}
+				}
+				return {
+					WorkerMessagePort: EngineWorkerPort,
+					CastWorkerMessagePort: <T>(w: T): T => w,
+					WorkerSyncedMessagePort: EngineWorkerPort
+				}
+			})(),
 			bx: Object.assign((id: string | number) => String(id), { getURL: () => '' }),
 			HasteSupportData: { handle: () => {} },
 			ServiceWorkerDynamicModules: { handle: () => {} },
@@ -1713,14 +1906,10 @@ export class WasmEngine {
 				return 0
 			},
 			initPlaybackDriverJS: (data: AudioDriverInitPayload): number => {
-				callbacks.onAudioPlaybackInit?.({
-					sampleRate: data?.sample_rate,
-					channels: data?.channels,
-					bitsPerSample: data?.bits_per_sample,
-					framesPerChunk: data?.frames_per_chunk
-				})
+				this.#notifyCallbackListeners('initPlaybackDriverJS', data)
 				return 0
 			},
+			onVideoFrameWasmToJs: (data: CallbackPayload): void => this.#onVideoFrame(data),
 			startPlaybackJS: (): number => {
 				callbacks.onAudioPlaybackStart?.()
 				this.#startAudioPlaybackLoop()
@@ -1839,12 +2028,6 @@ export class WasmEngine {
 		selfObj.self = selfObj
 		selfObj.window = selfObj
 		selfObj.globalThis = selfObj
-
-		if (typeof global !== 'undefined') {
-			const voipGlobal = global as typeof globalThis & VoipCallbackGlobals
-			voipGlobal.WhatsAppVoipWasmCallbacks = wasmCallbacks
-			voipGlobal.WhatsAppVoipWasmWorkerCompatibleCallbacks = wasmCallbacks
-		}
 
 		const context = vm.createContext({
 			self: selfObj,

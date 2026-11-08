@@ -1,25 +1,41 @@
-/**
- * Audio feeder.
- *
- * Spawns ffmpeg to decode `source` into f32le PCM at the requested rate, then
- * meters frames out at chunk-cadence to the WASM uplink.
- *
- */
+/** Bounded, lossless file PCM feeder. FFmpeg EOF is not playback completion. */
 import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 
-const LOW_WATERMARK_CHUNKS = 16
-const MAX_QUEUED_CHUNKS = 1024
-const DEFAULT_WARMUP_MS = 500
+export class PlaybackClock {
+	#origin: number | null = null
+	start(): void {
+		this.#origin ??= performance.now()
+	}
+	get elapsedMs(): number | null {
+		return this.#origin === null ? null : performance.now() - this.#origin
+	}
+}
+
+export type AudioFeederOptions = {
+	/** Prevent uploaded containers/playlists from opening network resources. */
+	localOnly?: boolean
+	clock?: PlaybackClock
+	onReady?: () => void
+	onEnd?: () => void
+	onError?: (error: Error) => void
+}
+
+const MAX_QUEUED_CHUNKS = 128
+const PREBUFFER_CHUNKS = 8
 
 export class AudioFeeder {
 	#proc: ChildProcessWithoutNullStreams | null = null
 	#pending = Buffer.alloc(0)
 	#queue: Float32Array[] = []
-	#emitTimer: NodeJS.Timeout | null = null
-	#nextEmitAtMs = 0
-	#warmupUntilMs = 0
-	#isSilence = false
+	#timer: NodeJS.Timeout | null = null
+	#started = false
 	#stopped = false
+	#stdoutEnded = false
+	#closed = false
+	#ready = false
+	#stderr = ''
+	#nextAtMs = 0
+	readonly #clock: PlaybackClock
 
 	droppedChunks = 0
 	underflowChunks = 0
@@ -31,153 +47,194 @@ export class AudioFeeder {
 		private readonly channels: number,
 		private readonly framesPerChunk: number,
 		private readonly onChunk: (chunk: Float32Array) => void,
-		private readonly source = 'silence'
-	) {}
+		private readonly source = 'silence',
+		private readonly options: AudioFeederOptions = {}
+	) {
+		if (![sampleRate, channels, framesPerChunk].every(value => Number.isInteger(value) && value > 0)) {
+			throw new Error('AudioFeeder requires positive integer PCM parameters')
+		}
+
+		this.#clock = options.clock ?? new PlaybackClock()
+	}
 
 	start = (): void => {
-		if (this.#proc) return
+		if (this.#started || this.#stopped) return
+		this.#started = true
+		if (!this.source || this.source === 'silence') {
+			this.#markReady()
+			this.#schedule()
+			return
+		}
 
-		const chunkSamples = this.framesPerChunk * this.channels
-		const chunkBytes = chunkSamples * Float32Array.BYTES_PER_ELEMENT
-		const chunkIntervalMs = (this.framesPerChunk / this.sampleRate) * 1000
-		// Silence source: aevalsrc with d=3600 stops after 1h. For long calls,
-		// we restart on `exit` (see below) so the uplink keeps flowing.
-		this.#isSilence = !this.source || this.source === 'silence'
-
-		const inputArgs = this.#resolveInputArgs()
-
-		this.#proc = spawn('ffmpeg', [
-			'-hide_banner',
-			'-loglevel',
-			'error',
-			'-thread_queue_size',
-			'512',
-			...inputArgs,
-			'-f',
-			'f32le',
-			'-ac',
-			String(this.channels),
-			'-ar',
-			String(this.sampleRate),
-			'pipe:1'
-		])
-
-		// Without this handler an ENOENT (ffmpeg missing from PATH) becomes an
-		// uncaught process error and crashes the host. Surface it cleanly so
-		// the caller sees a clear stderr message and the call can hang up.
-		this.#proc.on('error', (err: NodeJS.ErrnoException) => {
-			process.stderr.write(`[AudioFeeder] ffmpeg spawn failed: ${err?.message ?? err}\n`)
-			this.#proc = null
-		})
-
-		this.#proc.stdout.on('data', (chunk: Buffer) => {
-			this.#pending = Buffer.concat([this.#pending, chunk])
-			while (this.#pending.length >= chunkBytes) {
-				if (this.#queue.length >= MAX_QUEUED_CHUNKS) {
-					this.#proc?.stdout.pause()
-					break
+		const input = this.source.startsWith('lavfi:') ? ['-f', 'lavfi', '-i', this.source.slice(6)] : ['-i', this.source]
+		try {
+			const proc = spawn('ffmpeg', [
+				'-nostdin',
+				'-hide_banner',
+				'-loglevel',
+				'error',
+				'-threads',
+				'1',
+				...(this.options.localOnly ? ['-protocol_whitelist', 'file,pipe'] : []),
+				...input,
+				'-map',
+				'0:a:0',
+				'-vn',
+				'-f',
+				'f32le',
+				'-acodec',
+				'pcm_f32le',
+				'-ac',
+				String(this.channels),
+				'-ar',
+				String(this.sampleRate),
+				'pipe:1'
+			])
+			this.#proc = proc
+			proc.on('error', error => this.#fail(new Error(`FFmpeg audio spawn failed: ${error.message}`)))
+			proc.stdout.on('error', error => this.#fail(new Error(`FFmpeg audio output failed: ${error.message}`)))
+			proc.stdout.on('data', (data: Buffer) => {
+				if (this.#stopped) return
+				this.#pending = Buffer.concat([this.#pending, data])
+				this.#pump()
+			})
+			proc.stdout.on('end', () => {
+				this.#stdoutEnded = true
+				this.#pump()
+			})
+			proc.stderr.on('data', (data: Buffer) => {
+				this.#stderr = (this.#stderr + data.toString()).slice(-8192)
+			})
+			// 'close', unlike 'exit', follows stdout EOF and therefore cannot cut the tail.
+			proc.on('close', (code, signal) => {
+				if (this.#stopped) return
+				if (code !== 0) {
+					this.#fail(new Error(`FFmpeg audio decode failed (${code ?? signal ?? 'unknown'}): ${this.#stderr.trim()}`))
+					return
 				}
 
-				const frame = this.#pending.subarray(0, chunkBytes)
-				this.#pending = this.#pending.subarray(chunkBytes)
-				const out = new Float32Array(chunkSamples)
-				out.set(new Float32Array(frame.buffer, frame.byteOffset, chunkSamples))
-				this.bytesProduced += chunkBytes
-				this.#queue.push(out)
-			}
-		})
-
-		this.#proc.stderr.on('data', (chunk: Buffer) => {
-			process.stderr.write(`[AudioFeeder] ${chunk.toString().trim()}\n`)
-		})
-
-		this.#proc.on('exit', code => {
-			if (code !== 0 && code !== null) {
-				process.stderr.write(`[AudioFeeder] ffmpeg exited with code=${code}\n`)
-			}
-
-			const wasSilence = this.#isSilence && !this.#stopped
-			this.#proc = null
-			// Silence sources are capped at 1h (`aevalsrc=0:d=3600`). When the
-			// call outlives that, ffmpeg exits cleanly and the uplink dries up.
-			// Respawn so heartbeat / audio path keeps going indefinitely.
-			// IMPORTANT: cancel the in-flight #emitTimer first — start() will
-			// schedule a fresh one, and a stale timer from the previous run
-			// would emit alongside the new loop, doubling the cadence.
-			if (wasSilence) {
-				if (this.#emitTimer) {
-					clearTimeout(this.#emitTimer)
-					this.#emitTimer = null
-				}
-
-				setImmediate(() => {
-					if (!this.#stopped) this.start()
-				})
-			}
-		})
-
-		this.#nextEmitAtMs = 0
-		this.#warmupUntilMs = Date.now() + DEFAULT_WARMUP_MS
-		this.#scheduleNext(chunkSamples, chunkIntervalMs)
+				this.#closed = true
+				this.#stdoutEnded = true
+				this.#pump()
+				this.#markReady()
+			})
+			this.#schedule()
+		} catch (error) {
+			this.#fail(new Error(`FFmpeg audio spawn failed: ${String(error)}`))
+		}
 	}
 
 	stop = (): void => {
+		if (this.#stopped) return
 		this.#stopped = true
-		if (this.#emitTimer) {
-			clearTimeout(this.#emitTimer)
-			this.#emitTimer = null
-		}
-
+		if (this.#timer) clearTimeout(this.#timer)
+		this.#timer = null
+		// The decoder outpaces real time, so stdout is usually paused: destroy it
+		// first or SIGTERM never lands. SIGKILL as the belt-and-braces fallback.
+		this.#proc?.stdout?.destroy()
 		this.#proc?.kill('SIGTERM')
+		const proc = this.#proc
+		if (!proc) return
+		setTimeout(() => {
+			try {
+				proc.kill('SIGKILL')
+			} catch {}
+		}, 2_000).unref?.()
 		this.#proc = null
 		this.#pending = Buffer.alloc(0)
 		this.#queue = []
-		this.#warmupUntilMs = 0
 	}
 
-	#resolveInputArgs = (): string[] => {
-		if (!this.source || this.source === 'silence') {
-			return ['-f', 'lavfi', '-i', `aevalsrc=0:d=3600:s=${this.sampleRate}`]
-		}
-
-		if (this.source.startsWith('lavfi:')) {
-			return ['-f', 'lavfi', '-i', this.source.slice('lavfi:'.length)]
-		}
-
-		return ['-i', this.source]
+	#fail(error: Error): void {
+		if (this.#stopped) return
+		this.stop()
+		this.options.onError?.(error)
 	}
 
-	#scheduleNext = (chunkSamples: number, chunkIntervalMs: number): void => {
-		if (!this.#proc) return
-		const now = Date.now()
-		if (this.#nextEmitAtMs === 0) this.#nextEmitAtMs = now
-		const delayMs = Math.max(0, this.#nextEmitAtMs - now)
+	#markReady(): void {
+		if (this.#ready || this.#stopped) return
+		this.#ready = true
+		if (!this.options.clock) this.#clock.start()
+		this.options.onReady?.()
+	}
 
-		this.#emitTimer = setTimeout(() => {
-			this.#emitTimer = null
-			if (this.#queue.length < LOW_WATERMARK_CHUNKS && Date.now() < this.#warmupUntilMs) {
-				this.#nextEmitAtMs = Date.now() + 10
-				this.#scheduleNext(chunkSamples, chunkIntervalMs)
+	#pump(): void {
+		const samples = this.framesPerChunk * this.channels
+		const bytes = samples * 4
+		while (this.#pending.length >= bytes && this.#queue.length < MAX_QUEUED_CHUNKS) {
+			const pcm = new Float32Array(samples)
+			// Buffer chunks need not have a Float32-aligned byteOffset.
+			for (let i = 0; i < samples; i++) pcm[i] = this.#pending.readFloatLE(i * 4)
+			this.#pending = this.#pending.subarray(bytes)
+			this.bytesProduced += bytes
+			this.#queue.push(pcm)
+		}
+
+		if (
+			this.#stdoutEnded &&
+			this.#pending.length > 0 &&
+			this.#pending.length < bytes &&
+			this.#queue.length < MAX_QUEUED_CHUNKS
+		) {
+			if (this.#pending.length % (4 * this.channels) !== 0) {
+				this.#fail(new Error('FFmpeg audio output ended with an incomplete PCM sample'))
 				return
 			}
 
-			this.#flushOne(chunkSamples)
-			this.#nextEmitAtMs += chunkIntervalMs
-			this.#scheduleNext(chunkSamples, chunkIntervalMs)
-		}, delayMs)
+			const pcm = new Float32Array(samples)
+			for (let i = 0; i < this.#pending.length / 4; i++) pcm[i] = this.#pending.readFloatLE(i * 4)
+			this.bytesProduced += this.#pending.length
+			this.#pending = Buffer.alloc(0)
+			this.#queue.push(pcm)
+		}
+
+		if (this.#queue.length >= MAX_QUEUED_CHUNKS) this.#proc?.stdout.pause()
+		else if (this.#proc?.stdout.isPaused()) this.#proc.stdout.resume()
+		if (this.#queue.length >= PREBUFFER_CHUNKS || this.#stdoutEnded) this.#markReady()
 	}
 
-	#flushOne = (chunkSamples: number): void => {
-		let nextChunk = this.#queue.shift()
-		if (!nextChunk) {
-			nextChunk = new Float32Array(chunkSamples)
-			this.underflowChunks += 1
-		}
+	#schedule(): void {
+		if (this.#stopped) return
+		const elapsed = this.#clock.elapsedMs
+		const delay = elapsed === null || !this.#ready ? 5 : Math.max(1, this.#nextAtMs - elapsed)
+		this.#timer = setTimeout(() => {
+			this.#timer = null
+			if (this.#stopped) return
+			const now = this.#clock.elapsedMs
+			if (!this.#ready || now === null) {
+				this.#schedule()
+				return
+			}
 
-		this.chunksEmitted += 1
-		this.onChunk(nextChunk)
-		if (this.#proc?.stdout.isPaused() && this.#queue.length <= MAX_QUEUED_CHUNKS / 4) {
-			this.#proc.stdout.resume()
-		}
+			const silence = !this.source || this.source === 'silence'
+			const chunk = silence ? new Float32Array(this.framesPerChunk * this.channels) : this.#queue.shift()
+			if (!chunk) {
+				if (this.#closed && this.#pending.length === 0) {
+					this.stop()
+					this.options.onEnd?.()
+					return
+				}
+
+				this.underflowChunks++
+				this.#schedule()
+				return
+			}
+
+			this.chunksEmitted++
+			try {
+				this.onChunk(chunk)
+			} catch (error) {
+				this.#fail(error instanceof Error ? error : new Error(String(error)))
+				return
+			}
+
+			// Advance the schedule instead of letting a stalled host accumulate
+			// delay; resync only when the stall exceeded three chunks.
+			const chunkMs = (this.framesPerChunk / this.sampleRate) * 1000
+			if (this.#nextAtMs < now - 3 * chunkMs) this.#nextAtMs = now
+			this.#nextAtMs += chunkMs
+			this.#pump()
+			this.#schedule()
+		}, delay)
 	}
 }

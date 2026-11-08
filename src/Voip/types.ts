@@ -24,6 +24,9 @@ export type LiveVideoSource = {
 	format: 'i420' | 'rgba'
 	/** Frame rate cap. Default 15, max 30. */
 	maxFps?: number
+	/** Center-crop the camera to 9:16 and rotate 90° CCW so the receiver shows
+	 * the call upright full-screen (the official portrait pipeline). I420 only. */
+	portrait?: boolean
 }
 
 /** A single PCM audio frame pushed by the consumer for uplink. */
@@ -50,14 +53,31 @@ export type VideoInputFrame = {
 	timestamp?: number
 }
 
-/** Options for placing a call. */
+/** One-shot media file playback, starting only after the call is connected. Requires FFmpeg on PATH. */
+export type PlaybackOptions = {
+	source: string
+	/** Decode this file's video to I420 for uplink. Requires runtime videoInput support. */
+	video?: { width?: number; height?: number; fps?: number; orientation?: 0 | 90 | 180 | 270 }
+	/** Hang up after both streams drain. Default true. */
+	endCallOnFinish?: boolean
+}
+
+export type MediaCapabilities = {
+	videoInput: boolean
+	videoOutputFormats: VideoFrameFormat[]
+	acceptCall: boolean
+}
+
+/** Options for call(phoneOrJid, opts); PN and LID JIDs are preserved. */
 export type CallOptions = {
-	/** Phone number, digits only (e.g. `"12345678901"`). */
-	to: string
+	/** Compatibility metadata; call() receives its destination as the first argument. */
+	to?: string
+	playback?: PlaybackOptions
 	/** Audio source: file path to MP3/WAV, `"silence"`, or `{kind:"live"}` for real-time push. */
 	audioSource?: string | LiveAudioSource
 	/** Live video capture configuration for the uplink camera. */
 	videoSource?: LiveVideoSource
+	video?: VideoConfig
 	/** Auto-hangup after N ms (default: 120000). */
 	durationMs?: number
 }
@@ -76,35 +96,29 @@ export type VideoFrame = {
 	/** Only meaningful for `'yuv420'` and `'rgba'`. */
 	width?: number
 	height?: number
+	/** Clockwise rotation (degrees) the receiver must apply to display upright. */
+	orientation?: number
 }
 
-/**
- * Video stream configuration. Controls whether the consumer receives raw
- * H.264 NAL units (zero-decode cost on our side, consumer handles it) or
- * already-decoded pixel frames.
- *
- * - `'h264-raw'`: zero footprint; engine just forwards NALUs from RTP.
- * - `'yuv420'`:   engine decodes via the configured backend. YUV420P planes
- *                 in the same buffer (Y then U then V); use `width`/`height`
- *                 from the frame to demux.
- * - `'rgba'`:     decoded + colorspace-converted. Larger buffers but ready
- *                 for direct render / OCR / ML inference.
- *
- * `decoder: 'auto'` (default) tries `libavjs-webcodecs-polyfill` first, then
- * `fluent-ffmpeg` + `ffmpeg-static`. Both are OPTIONAL peer dependencies —
- * install whichever you prefer.
- */
+/** Inbound video selection. Only formats reported by capabilities.videoOutputFormats are supported.
+ * No external inbound decoder is provided by this SDK. */
 export type VideoConfig = {
 	output: VideoFrameFormat
+	/** @deprecated No decoder is installed or selected by this option. Only 'auto' is accepted. */
 	decoder?: 'libavjs' | 'ffmpeg' | 'auto'
 	/** Throttle frames delivered to the consumer (0 = no cap). */
 	maxFps?: number
+	/** Remote phone frames arrive in raw sensor orientation without metadata;
+	 * the engine rotates them before emitting. Default 'ccw' (validated). */
+	remoteOrientation?: 'ccw' | 'cw' | 'none'
 }
 
 /** Events emitted by an `ActiveCall`. */
 export type CallEvents = {
 	ringing: () => void
 	connected: () => void
+	/** All requested file streams reached EOF and their final frame duration elapsed. */
+	'media-ended': () => void
 	/** Fired once before the first audio frame; declares the negotiated PCM format. */
 	'audio-config': (config: AudioConfig) => void
 	/** 16 kHz mono Float32 PCM frame from the remote peer. */
@@ -160,6 +174,7 @@ export interface IncomingCallHandle {
 
 /** Options for accepting an incoming call. */
 export type AcceptOptions = {
+	playback?: PlaybackOptions
 	/** Audio source for the uplink. Defaults to `'silence'`. */
 	audioSource?: string | LiveAudioSource
 	/** Live video capture configuration for the uplink camera. */
@@ -177,6 +192,13 @@ export type AcceptOptions = {
  */
 export interface ActiveCallHandle {
 	readonly callId: string
+	readonly state: CallState
+	readonly ended: boolean
+	readonly audioConfig: AudioConfig | null
+	readonly playbackConfig: AudioConfig | null
+	readonly capabilities: MediaCapabilities
+	once<E extends keyof CallEvents>(event: E, listener: CallEvents[E]): this
+	off<E extends keyof CallEvents>(event: E, listener: CallEvents[E]): this
 	/**
 	 * Push a PCM audio frame for uplink. Returns false when the internal
 	 * buffer is saturated (backpressure) — the caller should discard the
@@ -238,6 +260,8 @@ export interface VoipSocketLike {
 		on(event: 'call', listener: (calls: VoipIncomingCallEvent[]) => void): unknown
 		on(event: 'connection.update', listener: (update: { connection?: string }) => void): unknown
 		on(event: string, listener: (...args: unknown[]) => void): unknown
+		off?(event: 'call', listener: (calls: VoipIncomingCallEvent[]) => void): unknown
+		off?(event: 'connection.update', listener: (update: { connection?: string }) => void): unknown
 		off?(event: string, listener: (...args: unknown[]) => void): unknown
 	}
 	readonly ws?: { on(event: string, listener: (node: unknown) => void): unknown }
@@ -295,6 +319,13 @@ export type VoipIncomingCallEvent = {
 	linkToken?: string
 	media?: string
 	offline: boolean
+}
+
+/** Structural contract shared by the relay transports (UDP native / WebRTC). */
+export interface RelayTransportLike {
+	send(packet: Uint8Array | Buffer, ip: string, port: number): number
+	updateRelayList(update: import('./types.js').RelayListUpdate): void
+	closeAll(): Promise<void>
 }
 
 /** Mirrors the WhatsApp WASM `CallState` enum. */

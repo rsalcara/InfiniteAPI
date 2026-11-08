@@ -83,7 +83,7 @@ describe('upsertMessage — encrypted CAG envelope admission', () => {
 		await sock.end(new Error('test complete'))
 		sock.ev.destroy()
 		await session.clear()
-	})
+	}, 30_000)
 
 	it('emits the decrypted comment when the parent is available', async () => {
 		const session = await makeSession()

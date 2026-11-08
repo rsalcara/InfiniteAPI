@@ -21,6 +21,8 @@ export type BaileysSocket = {
 	waitForMessage: (tag: string, timeoutMs: number) => Promise<BinaryNode | undefined>
 	getUSyncDevices: (jids: string[], ignoreZeroDevices: boolean, forceQuery: boolean) => Promise<{ jid: string }[]>
 	presenceSubscribe: (jid: string) => Promise<void>
+	/** Contact cache: a previously known LID survives reconnects. */
+	store?: { contacts?: Record<string, { lid?: string } | undefined> }
 	/** Not used by the bridge itself; part of the socket contract it is handed. */
 	ws: unknown
 	/** Not used by the bridge itself; part of the socket contract it is handed. */
@@ -39,6 +41,7 @@ type VoipSignalingSink = Pick<
 
 export type SignalingBridgeConfig = {
 	sock: BaileysSocket
+	onError?: (error: Error, callId: string) => void
 }
 
 const S_WHATSAPP_NET = '@s.whatsapp.net'
@@ -126,8 +129,17 @@ export class SignalingBridge {
 	#outgoingSignalingQueue = Promise.resolve<void>(undefined)
 	#incomingSignalingQueue = Promise.resolve<void>(undefined)
 
-	constructor(config: SignalingBridgeConfig) {
+	constructor(private readonly config: SignalingBridgeConfig) {
 		this.#sock = config.sock
+	}
+
+	#reportError = (error: unknown, callId: string): void => {
+		if (this.#disposed) return
+		const normalized = error instanceof Error ? error : new Error('Call signaling failed')
+		try {
+			if (this.config.onError) this.config.onError(normalized, callId)
+			else process.stderr.write('[SignalingBridge] Call signaling failed\n')
+		} catch {}
 	}
 
 	/** Hand the WASM engine in so we can dispatch ack callbacks back to it. */
@@ -156,20 +168,34 @@ export class SignalingBridge {
 
 	sendSignaling = (peerJid: string, callId: string, xmlPayload: Uint8Array): void => {
 		this.#outgoingSignalingQueue = this.#outgoingSignalingQueue
-			.then(() => this.#doSendSignaling(peerJid, callId, xmlPayload))
-			.catch(() => {})
+			.then(() => {
+				if (!this.#disposed) return this.#doSendSignaling(peerJid, callId, xmlPayload)
+			})
+			.catch(error => this.#reportError(error, callId))
 	}
 
 	processIncomingCall = (node: BinaryNode, voip: VoipSignalingSink, activeCallId: string): void => {
 		this.#incomingSignalingQueue = this.#incomingSignalingQueue
-			.then(() => this.#doProcessIncomingCall(node, voip, activeCallId))
-			.catch(() => {})
+			.then(async () => {
+				for (const child of getNodeChildren(node)) {
+					if (this.#disposed) break
+					const callId = String(child.attrs['call-id'] ?? child.attrs.call_id ?? activeCallId)
+					try {
+						await this.#doProcessIncomingCall({ ...node, content: [child] }, voip, activeCallId)
+					} catch (error) {
+						this.#reportError(error, callId)
+					}
+				}
+			})
+			.catch(error => this.#reportError(error, activeCallId))
 	}
 
 	processIncomingReceipt = (node: BinaryNode, voip: VoipSignalingSink, activeCallId: string): void => {
 		this.#incomingSignalingQueue = this.#incomingSignalingQueue
-			.then(() => this.#doProcessIncomingReceipt(node, voip, activeCallId))
-			.catch(() => {})
+			.then(() => {
+				if (!this.#disposed) return this.#doProcessIncomingReceipt(node, voip, activeCallId)
+			})
+			.catch(error => this.#reportError(error, activeCallId))
 	}
 
 	requestTcToken = async (jid: string): Promise<Uint8Array | undefined> => {
@@ -212,8 +238,20 @@ export class SignalingBridge {
 		if (targets.length) await this.#ensureSignalSessions(targets, true)
 	}
 
-	resolveLid = async (pnJid: string): Promise<string | null | undefined> =>
-		this.#sock.signalRepository.lidMapping?.getLIDForPN(pnJid)
+	resolveLid = async (pnJid: string): Promise<string | null | undefined> => {
+		const store = this.#sock.signalRepository.lidMapping
+		const known = await store?.getLIDForPN(pnJid)
+		if (known) return known
+		// A fresh session may not have the PN→LID mapping in the key store yet;
+		// the contact cache persists it across reconnects.
+		const cached = this.#sock.store?.contacts?.[pnJid]?.lid
+		if (!cached) return null
+		try {
+			await store?.storeLIDPNMappings([{ pn: pnJid, lid: cached }])
+		} catch {}
+
+		return cached
+	}
 
 	issueTcToken = async (jid: string): Promise<boolean> => {
 		const issue = this.#sock.issuePrivacyTokens ?? this.#sock.getPrivacyTokens
@@ -237,6 +275,11 @@ export class SignalingBridge {
 		for (const waiters of this.#pendingTcTokenWaiters.values()) for (const waiter of waiters) waiter(undefined)
 		this.#pendingTcTokenWaiters.clear()
 		this.#observedTcTokens.clear()
+		this.#ensuredSignalSessions.clear()
+		this.#remoteDevicePeerByCallId.clear()
+		this.#remoteObfuscatedPeerByCallId.clear()
+		this.#remoteXmppRoutePeerByCallId.clear()
+		this.#incomingCallPeerById.clear()
 	}
 
 	getRemoteDeviceJid = (callId: string): string | undefined => this.#remoteDevicePeerByCallId.get(callId)
@@ -295,7 +338,7 @@ export class SignalingBridge {
 			// would deliver a key-less offer that the peer can't decrypt,
 			// failing the call setup silently. Bail instead so the upstream
 			// caller can surface the failure.
-			if (encryptionFailed) return
+			if (encryptionFailed) throw new Error('call_key_encryption_failed')
 
 			if (includeDeviceIdentity) this.#appendDeviceIdentity(voipNode)
 
@@ -336,7 +379,12 @@ export class SignalingBridge {
 		effectivePeerJid: string,
 		callbackPeerJid: string
 	): Promise<void> => {
+		if (this.#disposed) return
 		const stanzaId = this.#sock.generateMessageTag()
+		const callId = String(voipNode.attrs['call-id'] ?? voipNode.attrs.call_id ?? '')
+		// Subscribe before sending: a fast ACK must not be lost between the two.
+		const pendingAck = this.#sock.waitForMessage(stanzaId, ACK_TIMEOUT_MS)
+		void pendingAck.catch(() => {})
 		await this.#sock.sendNode({
 			tag: 'call',
 			attrs: { to: routeTo, id: stanzaId },
@@ -345,21 +393,23 @@ export class SignalingBridge {
 
 		void (async () => {
 			try {
-				const ackNode = await this.#sock.waitForMessage(stanzaId, ACK_TIMEOUT_MS)
-				if (!ackNode || !this.#voip) return
+				const ackNode = await pendingAck
+				if (this.#disposed || !this.#voip) return
+				if (!ackNode) throw new Error('call_signaling_ack_timeout')
 				const { encodeBinaryNode } = this.#baileys!
 				const ackPayload = Buffer.from(encodeBinaryNode(ackNode)).toString('base64')
 				const tcToken = await this.ensureTcToken(effectivePeerJid, callbackPeerJid)
-				try {
-					this.#voip.handleSignalingAck({
-						payload: ackPayload,
-						ackError: ackNode.attrs?.error ?? '0',
-						msgType: ackNode.attrs?.type ?? signalingTag,
-						peerJid: effectivePeerJid,
-						extraData: tcToken
-					})
-				} catch {}
-			} catch {}
+				if (this.#disposed || !this.#voip) return
+				this.#voip.handleSignalingAck({
+					payload: ackPayload,
+					ackError: ackNode.attrs?.error ?? '0',
+					msgType: ackNode.attrs?.type ?? signalingTag,
+					peerJid: effectivePeerJid,
+					extraData: tcToken
+				})
+			} catch (error) {
+				this.#reportError(error, callId)
+			}
 		})()
 	}
 
@@ -416,6 +466,7 @@ export class SignalingBridge {
 		}
 
 		const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid)
+		if (this.#disposed) return
 
 		switch (usableNode.tag) {
 			case 'offer':
@@ -481,6 +532,7 @@ export class SignalingBridge {
 		if (callIdForRouting && routedPeerJid) this.#incomingCallPeerById.set(callIdForRouting, routedPeerJid)
 
 		const tcToken = await this.ensureTcToken(routedPeerJid, callbackPeerJid)
+		if (this.#disposed) return
 		voip.handleSignalingReceipt({
 			payload: Buffer.from(encodeBinaryNode(node)).toString('base64'),
 			peerJid: routedPeerJid,

@@ -6,6 +6,7 @@
  * pre-negotiated SCTP, custom DTLS fingerprint, ICE restart on idle.
  *
  */
+import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 
 const RELAY_PROTO_UDP = 0
@@ -143,6 +144,10 @@ export type RelayTransportStats = {
 	receivedPackets: number
 	sentBytes: number
 	receivedBytes: number
+	nonStunSentPackets: number
+	nonStunSentBytes: number
+	nonStunReceivedPackets: number
+	nonStunReceivedBytes: number
 	droppedPackets: number
 	openConnections: number
 }
@@ -164,6 +169,10 @@ const createEmptyStats = (): RelayTransportStats => ({
 	receivedPackets: 0,
 	sentBytes: 0,
 	receivedBytes: 0,
+	nonStunSentPackets: 0,
+	nonStunSentBytes: 0,
+	nonStunReceivedPackets: 0,
+	nonStunReceivedBytes: 0,
 	droppedPackets: 0,
 	openConnections: 0
 })
@@ -211,8 +220,28 @@ const shiftPacket = (connection: RelayConnectionRuntime): ArrayBuffer | null => 
 	return packet
 }
 
-const replaceIceCredentials = (sdp: string, ufrag: string, pwd: string): string =>
-	sdp.replace(/a=ice-ufrag:[^\r\n]+/g, `a=ice-ufrag:${ufrag}`).replace(/a=ice-pwd:[^\r\n]+/g, `a=ice-pwd:${pwd}`)
+/**
+ * Relays have returned ICE credentials below the RFC 5245 minimum in the
+ * wild; wrtc rejects the whole answer (`ufrag must be between 4 and 256`), so
+ * every value is padded deterministically from the relay token itself. The
+ * value still stays unique per relay (same source material, same result).
+ */
+const iceCredential = (value: string, minimum: number): string => {
+	// Relay credentials are opaque base64 material. Do not normalize or strip
+	// `=`/`+`/`/`: changing even one byte makes the relay drop STUN silently.
+	const cleaned = String(value ?? '').replace(/[\r\n]/g, '') || 'infiniteapi'
+	let result = cleaned
+	while (result.length < minimum) result += cleaned
+	return result.slice(0, 256)
+}
+
+const replaceIceCredentials = (sdp: string, ufrag: string, pwd: string): string => {
+	const safeUfrag = iceCredential(ufrag, 8)
+	const safePwd = iceCredential(pwd, 24)
+	return sdp
+		.replace(/a=ice-ufrag:[^\r\n]+/g, `a=ice-ufrag:${safeUfrag}`)
+		.replace(/a=ice-pwd:[^\r\n]+/g, `a=ice-pwd:${safePwd}`)
+}
 
 const replaceDtlsFingerprint = (sdp: string, algorithm: string, fingerprint: string): string =>
 	sdp.replace(/a=fingerprint:[^\r\n]+/g, `a=fingerprint:${algorithm} ${fingerprint}`)
@@ -226,10 +255,20 @@ const appendRelayCandidate = (sdp: string, ip: string, port: number): string => 
 }
 
 const buildRemoteRelayAnswer = (offerSdp: string, info: RelayConnectionInfo): string => {
+	if (process.env.CALL_TRACE === '1') {
+		process.stderr.write(
+			`[relay-trace] creds token=${info.token.length} auth=${info.authToken?.length ?? -1} key=${info.key.length} port=${info.port}/${info.originalPort} dtlsActive=${info.enableEdgerayDtlsActiveMode}\n`
+		)
+	}
+
 	const setupLine = info.enableEdgerayDtlsActiveMode ? 'a=setup:active' : 'a=setup:passive'
 	let answerSdp = offerSdp.replace(/a=setup:actpass/g, setupLine)
-	answerSdp = replaceIceCredentials(answerSdp, info.authToken ?? info.token, info.key)
-	answerSdp = replaceDtlsFingerprint(answerSdp, 'sha-256', RELAY_DTLS_FINGERPRINT)
+	answerSdp = replaceIceCredentials(answerSdp, info.authToken || info.token, info.key)
+	// In passive mode the relay is the DTLS client and verifies OUR certificate,
+	// so the offer fingerprint must stay untouched. Only when the relay itself
+	// is passive (edgeray active mode) does the answer carry a remote
+	// fingerprint, and that is the known relay certificate.
+	if (info.enableEdgerayDtlsActiveMode) answerSdp = replaceDtlsFingerprint(answerSdp, 'sha-256', RELAY_DTLS_FINGERPRINT)
 	answerSdp = answerSdp.replace(/a=ice-options:[^\r\n]+\r\n/g, '')
 	answerSdp = answerSdp.replace(/a=max-message-size:[^\r\n]+/g, 'a=max-message-size:1200')
 	return appendRelayCandidate(answerSdp, info.ip, info.port)
@@ -253,7 +292,7 @@ const toUint8Array = (data: unknown): Uint8Array | null => {
 	return null
 }
 
-const classifyRelayPacket = (packet: ArrayBuffer): RelayPacketKind => {
+const classifyRelayPacket = (packet: ArrayBuffer | Uint8Array): RelayPacketKind => {
 	if (packet.byteLength < 2) return 'non_stun'
 	const bytes = new Uint8Array(packet)
 	const first = bytes[0]!
@@ -287,8 +326,10 @@ const appendRelayPacketLog = (
 			rtcPort: connection.info.port,
 			voipPort: getVoipStackPort(connection.info),
 			size: buffer.byteLength,
-			hex: buffer.toString('hex')
-		}) + '\n'
+			class: classifyRelayPacket(toUint8Array(buffer) ?? new Uint8Array()),
+			digest: createHash('sha256').update(buffer).digest('hex')
+		}) + '\n',
+		{ mode: 0o600, flag: 'a' }
 	)
 }
 
@@ -561,6 +602,7 @@ export class RelayRtcTransport {
 		dc.onopen = (): void => {
 			connection.state = 'open'
 			connection.isReconnecting = false
+			if (process.env.CALL_TRACE === '1') process.stderr.write(`[relay-trace] open ${connection.info.id}\n`)
 			if (connection.connectionTimeout) {
 				clearTimeout(connection.connectionTimeout)
 				connection.connectionTimeout = null
@@ -571,10 +613,13 @@ export class RelayRtcTransport {
 		}
 
 		dc.onclose = (): void => {
+			if (process.env.CALL_TRACE === '1')
+				process.stderr.write(`[relay-trace] close ${connection.info.id} state=${connection.state}\n`)
 			if (connection.state !== 'failed') connection.state = 'closed'
 		}
 
 		dc.onerror = (): void => {
+			if (process.env.CALL_TRACE === '1') process.stderr.write(`[relay-trace] dcerror ${connection.info.id}\n`)
 			connection.state = 'failed'
 		}
 
@@ -589,6 +634,8 @@ export class RelayRtcTransport {
 		}
 
 		pc.oniceconnectionstatechange = (): void => {
+			if (process.env.CALL_TRACE === '1')
+				process.stderr.write(`[relay-trace] ice=${pc.iceConnectionState} ${connection.info.id}\n`)
 			if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
 				connection.state = 'failed'
 			}
@@ -608,6 +655,37 @@ export class RelayRtcTransport {
 			port: getRtcConnectPort(connection.info)
 		})
 		await pc.setRemoteDescription({ type: 'answer', sdp: remoteSdp })
+		if (process.env.CALL_TRACE === '1') this.#traceIceStats(pc, connection.info.id)
+	}
+
+	#traceIceStats = (pc: RelayPeerConnection, id: string): void => {
+		let rounds = 0
+		const timer = setInterval(() => {
+			rounds += 1
+			void (async () => {
+				try {
+					const stats = (await pc.getStats()) as unknown as
+						| { values?: () => Iterable<Record<string, unknown>> }
+						| Record<string, Record<string, unknown>>
+					const entries = typeof stats?.values === 'function' ? [...stats.values()] : Object.values(stats ?? {})
+					const pairs = entries
+						.filter(e => String(e.type) === 'candidate-pair')
+						.map(
+							e =>
+								`${String(e.state)}/req=${String(e.requestsSent ?? '-')}/resp=${String(e.responsesReceived ?? '-')}/by=${String(e.bytesSent ?? '-')}`
+						)
+					const locals = entries
+						.filter(e => String(e.type) === 'local-candidate')
+						.map(e => `${String(e.candidateType)}:${String(e.address)}:${String(e.port)}`)
+					process.stderr.write(
+						`[relay-trace] stats ${id} cs=${pc.iceConnectionState} pairs=${pairs.join(',') || '-'} local=${locals.join(',') || '-'}\n`
+					)
+				} catch {}
+			})()
+
+			if (rounds >= 6) clearInterval(timer)
+		}, 2500)
+		timer.unref?.()
 	}
 
 	#restartIce = async (connection: RelayConnectionRuntime): Promise<void> => {
@@ -682,10 +760,23 @@ export class RelayRtcTransport {
 		if (!packet) return
 		connection.stats.receivedPackets += 1
 		connection.stats.receivedBytes += packet.byteLength
+		const incomingKind = classifyRelayPacket(
+			packet.buffer.slice(packet.byteOffset, packet.byteOffset + packet.byteLength) as ArrayBuffer
+		)
+		if (incomingKind === 'non_stun') {
+			connection.stats.nonStunReceivedPackets += 1
+			connection.stats.nonStunReceivedBytes += packet.byteLength
+		}
+
 		connection.hasReceivedFirstPacket = true
 		connection.lastRxPacketTime = Date.now()
 		this.#totals.receivedPackets += 1
 		this.#totals.receivedBytes += packet.byteLength
+		if (incomingKind === 'non_stun') {
+			this.#totals.nonStunReceivedPackets += 1
+			this.#totals.nonStunReceivedBytes += packet.byteLength
+		}
+
 		appendRelayPacketLog('recv', connection, packet)
 		this.config.onTransportMessage(packet, connection.info.ip, getVoipStackPort(connection.info))
 	}
@@ -709,9 +800,14 @@ export class RelayRtcTransport {
 	#sendBufferedPacket = (connection: RelayConnectionRuntime, packet: ArrayBuffer): boolean => {
 		try {
 			connection.dataChannel?.send(packet)
-			if (classifyRelayPacket(packet) === 'non_stun') {
+			const kind = classifyRelayPacket(packet)
+			if (kind === 'non_stun') {
 				connection.hasNonStunPacketSent = true
 				connection.sentMedia = true
+				connection.stats.nonStunSentPackets += 1
+				connection.stats.nonStunSentBytes += packet.byteLength
+				this.#totals.nonStunSentPackets += 1
+				this.#totals.nonStunSentBytes += packet.byteLength
 			}
 
 			connection.stats.sentPackets += 1

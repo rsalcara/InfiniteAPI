@@ -1,406 +1,270 @@
-# Voice & Video Calls Guide
+# Chamadas de voz e vídeo — SDK do motor
 
-O InfiniteAPI faz **chamadas de voz e de vídeo** pelo WhatsApp usando um engine
-de mídia embutido (WebAssembly — o mesmo do WhatsApp Web). A mídia trafega
-**P2P pelos servidores do próprio WhatsApp** (ICE/TURN), sem SDK externo e sem
-servidor de mídia próprio.
+## Arquitetura e limites
 
-- ✅ Áudio outbound e inbound
-- ✅ **Negociação de vídeo** (H.264 / H.265 / AV1 quando suportados pelo WASM carregado)
-- ✅ Acesso direto ao PCM/frames (gravação, IVR, STT, etc.)
-- ✅ Funciona pela mesma sessão Baileys que você já usa para mensagens
+O `VoipClient` reutiliza a sessão WhatsApp e o engine de mídia Web/WASM embarcado.
+Os datagramas do engine (STUN, DTLS/SRTP, RTP/RTCP) vão direto ao relay por UDP,
+como no cliente nativo; não há túnel WebRTC no caminho padrão. O adaptador WebRTC
+(`@roamhq/wrtc`) serve apenas para a ponte navegador↔servidor e pode ser ativado
+como transporte alternativo com `CALL_RELAY_TRANSPORT=webrtc`.
 
-> **Limite do backend:** esta API usa o engine VoIP Web/WASM, não a pipeline
-> Android/JNI. A sinalização de vídeo pode ser negociada com `video: true`, mas
-> o envio de frames só está disponível quando o runtime expõe
-> `onVideoDataFromJs`. O método `pushVideo()` retorna `false` quando esse
-> binding não está disponível, quando o vídeo local está desativado ou quando o
-> frame é incompatível; ele não expõe fila/backpressure de vídeo.
-
----
-
-## Como funciona
-
-Toda a chamada é feita pela classe `VoipClient`, exportada pelo pacote:
-
-```typescript
-import { VoipClient } from 'baileys'
+```text
+Aplicação → VoipClient → WASM
+                  ↕ SignalingBridge → socket WhatsApp / sessões Signal
+                  ↕ RelayRtcTransport → relays WhatsApp
 ```
 
-Ela tem **dois modos**:
+O transporte WhatsApp usa `@roamhq/wrtc`, inclusive para chamadas cuja fonte é um
+arquivo. Uma ponte WebRTC entre navegador e servidor é outra conexão: ela leva o
+microfone/câmera até `pushAudio`/`pushVideo` e leva a mídia remota ao navegador.
+Um SDP do navegador não deve ser enviado diretamente como uma oferta WhatsApp.
 
-| Modo | Config | Quando usar |
-|---|---|---|
-| **Standalone** | `{ authDir }` | Servidor dedicado a chamadas — cria a própria sessão e imprime o QR na 1ª vez |
-| **Embedded** | `{ socket }` | Você já tem um socket Baileys aberto (mensagens) e quer reaproveitá-lo |
+ACK, toque, atendimento e mídia reproduzida são marcos distintos. O evento
+`connected` indica o estado ativo do engine; não comprova, sozinho, áudio ou vídeo
+percebidos pelo destinatário. A aceitação de produção exige teste com dois lados.
 
-Passe **um** dos dois, nunca os dois.
+## Dependências
 
-### Dependências
+- Node compatível com o pacote e assets WASM incluídos na distribuição.
+- `@roamhq/wrtc` compatível com a plataforma/ABI do Node para o transporte de relay.
+- `ffmpeg` no PATH para arquivos e reprodução audiovisual. Fontes live PCM não
+  precisam passar pelo FFmpeg. Verificar dependências antes de discar.
+- Câmera/microfone de navegador precisam de permissão e contexto seguro
+  (`localhost` é permitido). A aplicação consumidora precisa de gateway próprio.
+- Uso fora da rede local pode exigir ICE/TURN configurado no gateway navegador;
+  isso não substitui as credenciais de relay do lado WhatsApp.
 
-- O engine de mídia (WASM) já vem no pacote — **nada a instalar** para tocar um
-  arquivo de áudio ou receber PCM/frames.
-- Para **áudio ao vivo** (capturar microfone de um navegador e reencodar),
-  instale `ffmpeg` no host e, se for fazer a ponte via WebRTC, o peer opcional
-  `@roamhq/wrtc`.
+## Reutilizar a sessão existente
 
----
-
-## Visão geral da API
-
-| Ação | Chamada |
-|---|---|
-| Conectar o engine | `await voip.connect()` |
-| Ligar (áudio) | `await voip.call(numero, { audioSource })` |
-| Ligar (vídeo) | `await voip.call(numero, { video: { output: 'yuv420' } })` |
-| Receber chamadas | `voip.on('incoming', handle => …)` |
-| Atender | `await handle.accept({ audioSource, video })` |
-| Rejeitar | `await handle.reject('busy')` |
-| Desligar | `call.end()` |
-| Eventos | `call.on('ringing' | 'connected' | 'audio' | 'video-frame' | 'ended' | 'error', …)` |
-
----
-
-## 1. Fazer uma chamada de ÁUDIO
-
-```typescript
+```ts
 import { VoipClient } from 'baileys'
 
-const voip = new VoipClient({ authDir: './auth_calls' })
-await voip.connect() // 1ª vez: escaneie o QR impresso no terminal
+const voip = new VoipClient({ socket })
+voip.on('incoming', incoming => {
+  // Mostrar a oferta ao usuário; não atender automaticamente sem autorização.
+})
+await voip.connect()
+const capabilities = voip.getCapabilities()
+```
 
+Use `{ socket }` quando a aplicação já mantém a conexão. `{ authDir }` é o modo
+standalone, com autenticação própria; não criar uma sessão duplicada para ligar
+pela mesma instância. Não usar `socket.offerCall()` isoladamente como substituto
+da geração de chaves, sinalização e transporte de mídia do engine.
+
+As capacidades são obtidas dos bindings disponíveis após inicialização. A
+presença de uma string no arquivo WASM não é prova de binding operacional.
+`videoInput`, `videoOutputFormats` e `acceptCall` descrevem a interface detectada;
+`playback` indica suporte do SDK à reprodução, não a disponibilidade de FFmpeg.
+Formato não suportado deve produzir falha explícita antes da discagem.
+
+## Áudio e vídeo ao vivo
+
+```ts
 const call = await voip.call('5511999999999', {
-  audioSource: './mensagem.mp3', // MP3/WAV tocado no uplink; ou 'silence'
-  durationMs: 60_000             // desliga sozinho após 60s (0 = sem limite)
+  audioSource: { kind: 'live', maxBufferedMs: 400 },
+  videoSource: { kind: 'live', format: 'i420', maxFps: 15 },
+  video: { output: 'yuv420', maxFps: 15 },
+  durationMs: 0
 })
 
-call.on('ringing',   () => console.log('chamando…'))
-call.on('connected', () => console.log('atendida!'))
-call.on('audio',     (pcm) => { /* Float32 PCM 16 kHz mono do outro lado */ })
-call.on('ended',     (reason) => console.log('encerrada:', reason))
-call.on('error',     (err) => console.error(err))
+call.on('audio-config', config => configureRemotePlayback(config))
+call.on('audio', pcm => consumeRemoteAudio(pcm))
+call.on('video-frame', frame => consumeRemoteVideo(frame))
+call.on('error', error => reportCallError(error))
+call.on('ended', reason => releaseBrowserMedia(reason))
 ```
 
-**`voip.call(phoneNumber, options)`**
+Omitir `video` e `videoSource` para voz. A escolha do formato de saída deve ser
+compatível com `videoOutputFormats`; não há promessa de decoders opcionais
+instalados automaticamente.
 
-| Campo | Tipo | Descrição |
-|---|---|---|
-| `phoneNumber` | string | Número com DDI/DDD, só dígitos (ex.: `"5511999999999"`) |
-| `audioSource` | string | Fonte do áudio de saída: caminho de um MP3/WAV, `"silence"`, ou uma URL de stream que o `ffmpeg` leia (ver "áudio ao vivo") |
-| `durationMs` | number | Auto-desliga após N ms (padrão `120000`; `0` = sem limite) |
-| `video` | VideoConfig | Presente = chamada de **vídeo** (ver abaixo) |
+### Envio de frames
 
-Retorna um `ActiveCall`.
+```ts
+call.pushAudio({
+  data: pcmFloat32,
+  sampleRate: 48000,
+  channels: 1
+})
 
----
+call.pushVideo({
+  data: i420Bytes,
+  format: 'i420',
+  width: 640,
+  height: 480,
+  orientation: 0,
+  timestamp: captureTimestampMicroseconds
+})
+```
 
-## 2. Fazer uma chamada de VÍDEO
+- Áudio: PCM intercalado em `Float32Array`, taxa e canais explícitos. O buffer
+  converte canais/taxa para a captura negociada e limita a latência em memória.
+- Vídeo: I420 ou RGBA, buffer compatível com as dimensões e timestamp válido.
+  Orientação pública é em graus; o adaptador traduz ao enum do binding.
+- `false` significa frame não aceito, formato/capacidade indisponível ou descarte;
+  não repetir indefinidamente um frame atrasado nem acumular filas ilimitadas.
+- Captura e reprodução podem ter configurações diferentes. Usar a configuração
+  de reprodução para o áudio remoto e não presumir 16 kHz mono em todo caminho.
+- Nunca persistir PCM, frames, call keys ou tokens em logs para diagnosticar uma
+  chamada. Métricas de quantidade/cadência são preferíveis.
 
-Basta passar `video`. A presença desse campo faz o engine negociar o codec de
-vídeo com o destinatário.
+## Reprodução automática após atendimento
 
-```typescript
+```ts
 const call = await voip.call('5511999999999', {
-  video: { output: 'yuv420' } // formato dos frames entregues a você
+  durationMs: 0,
+  playback: {
+    source: '/diretorio-controlado/aviso.wav',
+    endCallOnFinish: true
+  }
 })
-
-call.on('connected', () => console.log('vídeo conectado'))
-call.on('video-frame', (frame) => {
-  // frame.data (Buffer), frame.width, frame.height, frame.timestamp
-})
+call.on('media-ended', () => recordPlaybackCompletion(call.callId))
+call.on('error', error => reportCallError(error))
+await call.waitForEnd()
 ```
 
-**`VideoConfig`**
+Para vídeo com áudio (basta o caminho — a geometria é derivada):
 
-| Campo | Valores | Descrição |
-|---|---|---|
-| `output` | `'h264-raw'` \| `'yuv420'` \| `'rgba'` | `h264-raw` = NAL units crus (você decodifica); `yuv420`/`rgba` = já decodificado |
-| `decoder` | `'libavjs'` \| `'ffmpeg'` \| `'auto'` | Backend de decode (padrão `auto`) |
-| `maxFps` | number | Limita os frames entregues (`0` = sem cap) |
-
----
-
-## 3. Receber chamadas
-
-```typescript
-voip.on('incoming', async (incoming) => {
-  console.log('chamada de', incoming.fromPn, incoming.isVideo ? '(vídeo)' : '(áudio)')
-
-  // Atender:
-  const call = await incoming.accept({ audioSource: 'silence' })
-  call.on('connected', () => console.log('atendida'))
-  call.on('audio', (pcm) => { /* … */ })
-
-  // …ou rejeitar:
-  // await incoming.reject('busy')
-})
-```
-
-**`IncomingCallHandle`**
-
-| Campo/método | Descrição |
-|---|---|
-| `callId` | Identificador da chamada |
-| `from` / `fromPn` | JID e número do chamador |
-| `isVideo` | `true` para chamada de vídeo |
-| `isGroup` | `true` para chamada de grupo / link |
-| `accept(opts?)` | Atende. `opts`: `{ audioSource?, video?, durationMs? }` → retorna o `ActiveCall` |
-| `reject(reason?)` | Rejeita. `reason`: `'busy'` (padrão) \| `'declined'` \| `'timeout'` |
-
----
-
-## 4. Eventos da chamada (`ActiveCall`)
-
-| Evento | Payload | Quando |
-|---|---|---|
-| `ringing` | — | O destinatário está tocando |
-| `connected` | — | Chamada estabelecida (mídia fluindo) |
-| `audio` | `Float32Array` | Frame de áudio do outro lado (16 kHz mono PCM) |
-| `video-frame` | `VideoFrame` | Frame de vídeo do outro lado (só se `video` foi setado) |
-| `ended` | `string` | Encerrada. Motivo: `hangup` \| `timeout` \| `rejected` \| `remote_end` \| `disconnect` |
-| `error` | `Error` | Falha durante a chamada |
-
----
-
-## 5. Encerrar (desligar)
-
-```typescript
-call.end()               // desliga localmente (síncrono)
-await call.waitForEnd()  // aguarda o teardown completar (opcional)
-```
-
----
-
-## 6. Áudio ao vivo (microfone ↔ WhatsApp)
-
-Para tocar áudio **ao vivo** (ex.: microfone de um navegador) em vez de um
-arquivo, aponte `audioSource` para uma URL que o `ffmpeg` consiga ler — o padrão
-é um pequeno servidor TCP que serve um stream WAV. Você escreve o PCM do
-microfone nesse servidor; o downlink chega pelo evento `audio`.
-
-```typescript
-import { createServer } from 'node:net'
-
-// 1) sobe um bridge TCP que serve um stream WAV 16 kHz mono
-const SAMPLE_RATE = 16_000
-let client: import('node:net').Socket | null = null
-const server = createServer((s) => {
-  client = s
-  s.write(wavHeader(SAMPLE_RATE)) // cabeçalho WAV com tamanho "infinito"
-})
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-const port = (server.address() as any).port
-
-// 2) usa o bridge como fonte de áudio da chamada
+```ts
 const call = await voip.call('5511999999999', {
-  audioSource: `tcp://127.0.0.1:${port}`
-})
-
-// 3) escreva o PCM do microfone (Int16 LE, 16 kHz mono) conforme chega
-function pushMic(pcm16: Buffer) {
-  client?.write(pcm16)
-}
-
-// 4) downlink: repasse para o seu player / navegador
-call.on('audio', (pcm) => sendToClient(pcm)) // Float32 16 kHz
-
-function wavHeader(rate: number): Buffer {
-  const h = Buffer.alloc(44)
-  h.write('RIFF', 0); h.writeUInt32LE(0xffffffff, 4); h.write('WAVE', 8)
-  h.write('fmt ', 12); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20)
-  h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24)
-  h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34)
-  h.write('data', 36); h.writeUInt32LE(0xffffffff, 40)
-  return h
-}
-```
-
----
-
-## 7. Expondo como API HTTP (para qualquer aplicação)
-
-Se você quer que **qualquer aplicação** dispare chamadas por HTTP, embrulhe o
-`VoipClient` num pequeno serviço. O padrão é: **um `VoipClient` por sessão** +
-endpoints REST para o ciclo de vida + um canal em tempo real (WebSocket/Socket.IO)
-para o áudio e os eventos.
-
-### 7.1. Manager — um `VoipClient` por sessão
-
-```typescript
-import { EventEmitter } from 'node:events'
-import { VoipClient, type ActiveCall, type IncomingCallHandle } from 'baileys'
-
-class CallManager extends EventEmitter {
-  private clients = new Map<string, VoipClient>()          // sessionId -> client
-  private calls = new Map<string, ActiveCall>()            // callId -> call
-  private incoming = new Map<string, IncomingCallHandle>() // callId -> handle
-
-  /** Reaproveita o socket Baileys que a sessão já mantém aberto. */
-  async ensureClient(sessionId: string, socket: any): Promise<VoipClient> {
-    let client = this.clients.get(sessionId)
-    if (client) return client
-
-    client = new VoipClient({ socket })
-    client.on('incoming', (handle) => {
-      this.incoming.set(handle.callId, handle)
-      this.emit('incoming', {
-        sessionId, callId: handle.callId, from: handle.fromPn, isVideo: handle.isVideo
-      })
-    })
-    await client.connect()
-    this.clients.set(sessionId, client)
-    return client
-  }
-
-  async start(sessionId: string, socket: any, to: string, video: boolean, audioSource: string) {
-    const client = await this.ensureClient(sessionId, socket)
-    const call = await client.call(to, {
-      audioSource,
-      ...(video ? { video: { output: 'yuv420' } } : {})
-    })
-    this.calls.set(call.callId, call)
-    this.wire(sessionId, call)
-    return call.callId
-  }
-
-  hangup(callId: string) {
-    this.calls.get(callId)?.end()
-  }
-
-  async accept(callId: string, video: boolean, audioSource: string) {
-    const handle = this.incoming.get(callId)
-    if (!handle) throw new Error('incoming call not found')
-    const call = await handle.accept({ audioSource, ...(video ? { video: { output: 'yuv420' } } : {}) })
-    this.incoming.delete(callId)
-    this.calls.set(callId, call as any)
-    this.wire('', call as any)
-  }
-
-  async reject(callId: string, reason: 'busy' | 'declined' | 'timeout' = 'busy') {
-    await this.incoming.get(callId)?.reject(reason)
-    this.incoming.delete(callId)
-  }
-
-  private wire(sessionId: string, call: ActiveCall) {
-    call.on('ringing',   () => this.emit('ringing',   { callId: call.callId, sessionId }))
-    call.on('connected', () => this.emit('connected', { callId: call.callId, sessionId }))
-    call.on('audio',     (pcm) => this.emit('audio', { callId: call.callId, pcm }))
-  call.on('video-frame', (frame) => this.emit('video', { callId: call.callId, frame }))
-    call.on('ended',     (reason) => { this.emit('ended', { callId: call.callId, reason }); this.calls.delete(call.callId) })
-    call.on('error',     (err) => this.emit('error', { callId: call.callId, error: String(err?.message ?? err) }))
-  }
-}
-
-export const callManager = new CallManager()
-```
-
-### 7.2. Endpoints REST
-
-```
-POST /v1/calls/initiate   { instance, to, video?, audioSource? }  → { ok, callId }
-POST /v1/calls/terminate  { callId }                              → { ok }
-POST /v1/calls/accept     { callId, video?, audioSource? }        → { ok }
-POST /v1/calls/reject     { callId, reason? }                     → { ok }
-```
-
-```typescript
-import { Router } from 'express'
-import { callManager } from './call-manager'
-import { getSocket } from './sessions' // seu registro de sessões Baileys
-
-const router = Router()
-
-// POST /v1/calls/initiate
-router.post('/v1/calls/initiate', async (req, res) => {
-  const { instance, to, video = false, audioSource = 'silence' } = req.body || {}
-  try {
-    const socket = getSocket(instance)
-    if (!socket) return res.status(404).json({ ok: false, error: 'instance_not_found' })
-    const callId = await callManager.start(instance, socket, to, !!video, audioSource)
-    return res.json({ ok: true, callId })
-  } catch (e: any) {
-    return res.status(500).json({ ok: false, error: String(e?.message || e) })
+  durationMs: 0,
+  playback: {
+    source: '/diretorio-controlado/apresentacao.mp4',
+    endCallOnFinish: true
   }
 })
-
-// POST /v1/calls/terminate
-router.post('/v1/calls/terminate', (req, res) => {
-  callManager.hangup(req.body?.callId)
-  res.json({ ok: true })
-})
-
-// POST /v1/calls/accept
-router.post('/v1/calls/accept', async (req, res) => {
-  const { callId, video = false, audioSource = 'silence' } = req.body || {}
-  await callManager.accept(callId, !!video, audioSource)
-  res.json({ ok: true })
-})
-
-// POST /v1/calls/reject
-router.post('/v1/calls/reject', async (req, res) => {
-  await callManager.reject(req.body?.callId, req.body?.reason)
-  res.json({ ok: true })
-})
-
-export default router
+call.on('error', error => reportCallError(error))
 ```
 
-Exemplo de disparo por qualquer aplicação:
+O SDK sonda o arquivo antes de discar: vídeo sem áudio falha com
+`playback_video_requires_audio`, fonte sem áudio falha com
+`playback_missing_audio`, e arquivos com vídeo recebem sozinhos a geometria
+retrato (480×272, Rotate90) ou paisagem e `call.playbackDuration`. O campo
+`playback.video` continua aceito como override explícito, mas o consumidor não
+precisa conhecer dimensões, fps nem orientação. A normalização canônica do
+arquivo (H.264/YUV420P + AAC, dims pares, 30 fps) é exportada como
+`normalizePlaybackVideo` e deve rodar no upload, nunca a cada chamada.
 
-```bash
-# Chamada de ÁUDIO
-curl -X POST http://localhost:8787/v1/calls/initiate \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: SUA_API_KEY" \
-  -d '{ "instance": "main", "to": "5511999999999" }'
+A aplicação servidora deve resolver uma mídia autorizada para um arquivo local
+controlado. Não expor `source`, filtros FFmpeg, protocolos ou caminhos arbitrários
+como campos de uma API pública.
 
-# Chamada de VÍDEO
-curl -X POST http://localhost:8787/v1/calls/initiate \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: SUA_API_KEY" \
-  -d '{ "instance": "main", "to": "5511999999999", "video": true }'
+A reprodução aguarda atendimento e prontidão da captura. O tempo de toque não
+consome a gravação. A conclusão corresponde a EOF **e drenagem** dos frames,
+incluindo o último bloco parcial; a saída do processo de decodificação não é, por
+si, reprodução concluída. Áudio e vídeo precisam de um relógio comum.
 
-# Desligar
-curl -X POST http://localhost:8787/v1/calls/terminate \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: SUA_API_KEY" \
-  -d '{ "callId": "A1B2C3…" }'
-```
+`endCallOnFinish` encerra ao final. Rejeição, ausência de resposta, erro de mídia e
+encerramento remoto não devem iniciar repetição nem rediscagem automática. O
+consumidor deve manter um timeout de toque separado do limite após atendimento.
+O evento de conclusão local significa mídia enviada/drenada; confirmação de
+reprodução no aparelho remoto depende de validação ponta a ponta.
 
-### 7.3. Áudio e eventos em tempo real (WebSocket)
+## Vídeo: caminho codificado e orientação
 
-O ciclo de vida (`ringing`/`connected`/`ended`) e o áudio (`audio`) são
-contínuos — entregue-os por um canal em tempo real. O microfone do cliente
-volta pela mesma via para o bridge de áudio (item 6).
+O cliente oficial não envia I420 cru pela ponte: ele codifica H.264 no worker
+(WebCodecs) e entrega o quadro pronto ao WASM por
+`onEncodedVideoDataFromJsForStream(streamId, ptr, tamanho, largura, altura,
+timestampMs, keyframe, rotação, orientação)`. A orientação usa o enum do app
+(`Normal=1`, `Rotate90=2`, `Rotate180=3`, `Rotate270=4`), derivado de
+`detectSensorOffset`/`computeVideoOrientation`.
 
-```typescript
-import { Server as IoServer } from 'socket.io'
-import { callManager } from './call-manager'
+O caminho padrão de produção é I420 quando o build não expõe o binding codificado; o binding H.264 fica disponível por capability/flag e ainda exige validação ponta a ponta. O arquivo é normalizado no upload do consumidor para H.264/YUV420/AAC antes de chegar ao worker. A reprodução usa a geometria normalizada e não aplica um giro adicional sobre uma matriz já aplicada. Nos dois caminhos, a reprodução de arquivo:
 
-export function attachCallsToIo(io: IoServer) {
-  callManager.on('ringing',   (p) => io.to(`call:${p.callId}`).emit('call:ringing', p))
-  callManager.on('connected', (p) => io.to(`call:${p.callId}`).emit('call:connected', p))
-  callManager.on('ended',     (p) => io.to(`call:${p.callId}`).emit('call:ended', p))
-  callManager.on('audio',     ({ callId, pcm }) => io.to(`call:${callId}`).emit('call:audio', pcm.buffer))
+1. aplica a matriz de rotação nos pixels durante a normalização;
+2. preserva a orientação retrato quando a fonte é retrato e usa dimensões pares;
+3. usa 15 fps, keyframes e filas limitadas;
+4. envia `timestamp` em milissegundos;
+5. anuncia `<video state="1">` e só começa a enviar depois de o peer pedir o
+   stream/keyframe (evento 163/164), com espera máxima de 3 s.
 
-  io.on('connection', (socket) => {
-    socket.on('call:join',  ({ callId }) => socket.join(`call:${callId}`))
-    socket.on('call:mic',   ({ callId, pcm }) => pushMicToBridge(callId, Buffer.from(pcm)))
+A orientação é representada uma única vez: nos pixels normalizados ou no enum do frame, nunca por dois giros acumulados.
+
+### Orientação automática nos dois sentidos
+
+- **Uplink live**: `videoSource: { portrait: true }` faz o SDK aplicar o
+  pipeline oficial (crop central 9:16 + giro 90° CCW + Rotate90 anunciado). O
+  consumidor empurra o quadro cru da câmera e não calcula geometria.
+- **Downlink remoto**: frames do telefone chegam sem metadados de rotação; o
+  SDK os gira em sentido anti-horário antes de emitir `video-frame`
+  (`video.remoteOrientation`, padrão `'ccw'`, ambientável por
+  `CALL_REMOTE_ROTATE`). O consumidor recebe o quadro já em pé.
+
+## Ciclo de vida do engine (ManagedVoipClient)
+
+`ManagedVoipClient` encapsula o `VoipClient` e absorve o comportamento do
+engine: chamadas de playback **repetidas no mesmo engine travam o ingest do
+encoder WASM**, então ao fim de cada playback o engine é aposentado e um
+substituto é pré-aquecido fora do caminho da discagem. O antigo é desligado
+após um intervalo de graça (o dreno do encoder precisa ceder antes do
+`terminate()`; um terminate com as pthreads girando deixa threads presas).
+`ready()` devolve o cliente vivo e `close()` encerra de vez; eventos
+`recycled` e `warm-error` expõem o ciclo para log. O consumidor cria o wrapper
+uma vez por sessão e disca por ele — nenhum saber de reciclagem fica na
+aplicação.
+
+## Receber, controlar e encerrar
+
+```ts
+voip.on('incoming', async incoming => {
+  // Executar após a ação de atendimento do usuário.
+  const call = await incoming.accept({
+    audioSource: { kind: 'live' },
+    durationMs: 0
   })
-}
+  call.on('error', error => reportCallError(error))
+})
+
+call.mute(true)
+call.setVideoEnabled(false)
+call.end()
+const reason = await call.waitForEnd()
 ```
 
----
+Rejeitar sem atender: `await incoming.reject('declined')`.
+Manter no máximo uma chamada ativa por instância. `end()` é síncrono e idempotente;
+`waitForEnd()` informa encerramento lógico, não confirmação de entrega remota de
+um terminate. A aplicação deve também aguardar sua própria limpeza de peers,
+tracks, arquivos temporários e streams.
 
-## Notas
+`durationMs` limita o período após atendimento; `0` desativa esse limite. Não usar
+o mesmo timer para toque, reprodução e tempo de conversa.
 
-- **Áudio:** downlink em `Float32Array` PCM **16 kHz mono**; uplink por arquivo,
-  `'silence'`, ou stream (bridge WAV/`ffmpeg`).
-- **Vídeo:** codec (H.264/H.265/AV1) e ICE são negociados pelo próprio engine —
-  você só escolhe o formato de saída (`h264-raw`/`yuv420`/`rgba`).
-- **Grupos / links de chamada:** suportados para **receber/entrar**; iniciar
-  chamada de grupo ainda não.
-- **Auto-hangup:** `durationMs` encerra a chamada sozinho — útil para avisos
-  automáticos/IVR (padrão 120 s; `0` desativa).
-- **Mídia P2P:** usa os servidores STUN/TURN do próprio WhatsApp — sem
-  infraestrutura de mídia adicional.
+## Contrato HTTP da aplicação consumidora
+
+Este pacote é um SDK, não um servidor REST. O consumidor `infinite.api.br`
+implementa autorização, estados duráveis, upload e gateway do navegador:
+
+- `POST /v1/calls` — `mode: live | playback`, instância e destino individuais;
+- `GET /v1/calls/:callId` — consulta até estado terminal;
+- `POST /v1/calls/:callId/answer`, `/reject`, `/end`;
+- `POST /v1/calls/:callId/signal-token` e WebSocket de sinalização para live;
+- upload autorizado + `objectId` para playback, sem navegador como fonte;
+- `POST /v1/messages/call` preservado como contrato legado de iniciação.
+
+O identificador REST durável não é o mesmo que o `callId` do engine. Um HTTP 202
+significa solicitação admitida, não atendimento. SDP/ICE e controles passam pelo
+WebSocket; áudio e vídeo não devem ser serializados em JSON/base64.
+
+A chave de API deve usar Bearer e escopos adequados. Token curto de sinalização é
+vinculado à organização, principal, instância, chamada e Origin, sem reutilização.
+Não colocar chaves de API em URLs nem expor mídia de outra instância/organização.
+
+## Fora do escopo de validação 1:1
+
+Links e métodos de grupo existentes não são comprovação de mixer multiparte
+funcional. Sua presença não deve ser usada para anunciar mídia de grupo testada.
+Transferência entre dispositivos e compatibilidade de todos os codecs também
+exigem validação própria.
+
+## Verificação antes de declarar funcional
+
+1. Confirmar pacote e assets efetivamente carregados pelo consumidor.
+2. Inicializar o engine real e verificar bindings/callbacks e isolamento de sessão.
+3. Executar testes determinísticos de PCM, vídeo, estado e conclusão de mídia.
+4. Realizar voz bidirecional, vídeo em movimento nos dois lados e playback após
+   atendimento com arquivo identificável e confirmação no destino.
+5. Testar rejeição, timeout, desligamento local/remoto e continuidade de mensagens.
+6. Registrar resultados e bloqueios: uma suíte mockada ou preview local não
+   substitui evidência de chamada real.
