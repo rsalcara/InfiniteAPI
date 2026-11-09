@@ -44,12 +44,15 @@ describe('ActiveCall connected lifecycle', () => {
 		expect(ended).toHaveBeenCalledTimes(1)
 		expect(engine.endCall).toHaveBeenCalledTimes(1)
 	})
-	it('does not forward video before active or after end', () => {
+	it('does not forward video before active, before the peer stream is ready, or after end', () => {
 		const { call, engine } = makeCall(0)
 		call._liveVideoSource = { kind: 'live', format: 'i420', maxFps: 15 }
 		const frame = { data: new Uint8Array(6), width: 2, height: 2, format: 'i420' as const }
 		expect(call.pushVideo(frame)).toBe(false)
 		call._updateState(CallState.Active)
+		// Active alone is not enough: the encoder blocks until 163/164.
+		expect(call.pushVideo(frame)).toBe(false)
+		call._videoReady = true
 		expect(call.pushVideo(frame)).toBe(true)
 		call.end()
 		expect(call.pushVideo(frame)).toBe(false)

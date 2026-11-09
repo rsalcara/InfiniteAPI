@@ -149,6 +149,9 @@ export class ActiveCall extends EventEmitter {
 	/** @internal live audio source config when kind === 'live' */
 	_liveAudioSource: import('./types.js').LiveAudioSource | null = null
 
+	/** @internal peer configured the video stream (163/164): frames may pass */
+	_videoReady = false
+
 	/** @internal live video source config when kind === 'live' */
 	_liveVideoSource: import('./types.js').LiveVideoSource | null = null
 
@@ -288,6 +291,10 @@ export class ActiveCall extends EventEmitter {
 	pushVideo = (frame: import('./types.js').VideoInputFrame): boolean => {
 		if (this.#ended || !this._liveVideoSource || !this.#videoEnabled) return false
 		if (frame.format !== this._liveVideoSource.format || this.#state !== CallState.Active) return false
+		// A frame pushed before the peer configures the video stream (163/164)
+		// blocks synchronously inside the WASM encoder and freezes the whole
+		// process: drop camera frames until the stream is ready.
+		if (!this._videoReady) return false
 		const maxFps = Math.min(30, Math.max(1, this._liveVideoSource.maxFps ?? 15))
 		const now = performance.now()
 		if (now - this.#frameAt < 1000 / maxFps) return false
@@ -1355,7 +1362,12 @@ export class VoipClient extends EventEmitter {
 		} else if (eventType === 163 || eventType === 164) {
 			// Video stream configured/keyframe requested: only now is the encoder
 			// able to accept frames. Pushing earlier can block inside the WASM.
-			this.#videoReady = true
+			if (this.#videoFallback) {
+				clearTimeout(this.#videoFallback)
+				this.#videoFallback = null
+			}
+
+			if (this.#activeCall) this.#activeCall._videoReady = true
 			this.#videoStart?.()
 			this.#videoStart = null
 		} else if (eventType === 2) {
@@ -1407,6 +1419,16 @@ export class VoipClient extends EventEmitter {
 
 		if (call.state !== CallState.Active || call.ended) return
 		this.#mediaStarted = true
+		// Live video also waits for 163/164 before accepting camera frames (see
+		// pushVideo), with the same bounded fallback the playback path uses.
+		if (call._liveVideoSource && !call._videoReady) {
+			this.#videoFallback = setTimeout(() => {
+				call._videoReady = true
+				this.#videoFallback = null
+			}, 3_000)
+			this.#videoFallback.unref?.()
+		}
+
 		if (call._liveAudioSource?.kind === 'live') {
 			// Live mode: consumer pushes PCM frames; no FFmpeg involved
 			const buffer = new LiveAudioBuffer({

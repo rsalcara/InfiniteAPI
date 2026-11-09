@@ -103,6 +103,10 @@ type RelayDataChannel = {
 	close?(): void
 }
 
+type RelayPeerConnectionConfig = {
+	iceServers?: Array<{ urls: string | string[] }>
+}
+
 type RelayPeerConnection = {
 	iceConnectionState: string
 	onicecandidate: ((event: { candidate?: { candidate?: string } | null }) => void) | null
@@ -115,7 +119,7 @@ type RelayPeerConnection = {
 	close?(): void
 }
 
-type WrtcModule = { RTCPeerConnection?: new () => RelayPeerConnection }
+type WrtcModule = { RTCPeerConnection?: new (configuration?: RelayPeerConnectionConfig) => RelayPeerConnection }
 
 type RelayConnectionRuntime = {
 	info: RelayConnectionInfo
@@ -703,8 +707,8 @@ export class RelayRtcTransport {
 			this.#closePeerObjects(connection)
 			connection.state = 'connecting'
 
-				const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
-				const dc = pc.createDataChannel('pre-negotiated', {
+			const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
+			const dc = pc.createDataChannel('pre-negotiated', {
 				negotiated: true,
 				id: 0,
 				ordered: false,
