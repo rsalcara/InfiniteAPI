@@ -587,7 +587,11 @@ export class RelayRtcTransport {
 		this.#closePeerObjects(connection)
 		connection.state = 'connecting'
 
-		const pc = new RTCPeerConnection()
+		// STUN is required when the engine runs inside a container/NAT: without it
+		// the wrtc only advertises host candidates with the private container IP,
+		// which the panel browser cannot reach (silent no-audio calls). The srflx
+		// candidate carries the public address through the NAT mapping.
+		const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
 		const dc = pc.createDataChannel('pre-negotiated', {
 			negotiated: true,
 			id: 0,
@@ -699,8 +703,8 @@ export class RelayRtcTransport {
 			this.#closePeerObjects(connection)
 			connection.state = 'connecting'
 
-			const pc = new RTCPeerConnection()
-			const dc = pc.createDataChannel('pre-negotiated', {
+				const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] })
+				const dc = pc.createDataChannel('pre-negotiated', {
 				negotiated: true,
 				id: 0,
 				ordered: false,
