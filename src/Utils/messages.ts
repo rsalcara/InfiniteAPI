@@ -24,6 +24,7 @@ import type {
 	MessageWithContextInfo,
 	NativeButton,
 	NativeFlowButton,
+	NativePixOptions,
 	OtpMessageOptions,
 	ProductCarouselMessageOptions,
 	ProductListMessageOptions,
@@ -661,6 +662,63 @@ export const formatNativeFlowButton = (button: NativeButton): NativeFlowButton =
 				buttonParamsJson: JSON.stringify({ display_text: button.text, phone_number: button.phoneNumber })
 			}
 	}
+}
+
+const PIX_AMOUNT_OFFSET = 100
+/** Generates an 11-char reference_id for a PIX payment (like the WhatsApp app). */
+const generatePixReferenceId = (): string => randomBytes(8).toString('hex').slice(0, 11).toUpperCase()
+
+/**
+ * Builds the WhatsApp Pay PIX interactiveMessage (nativeFlowMessage). Captured live
+ * from the app (Clips → Payment → PIX): without amount => `payment_info` (static code
+ * with a zeroed order block, receives any value); with amount => `review_and_pay`
+ * (a charge, with additional_note and no order block). Carries a `pix_static_code`.
+ */
+export const buildNativePixInteractive = (pix: NativePixOptions) => {
+	if (!pix || typeof pix !== 'object') throw new Boom('nativePix must be an object', { statusCode: 400 })
+	if (!pix.key || typeof pix.key !== 'string') throw new Boom('nativePix.key is required', { statusCode: 400 })
+	if (!pix.keyType) throw new Boom('nativePix.keyType is required', { statusCode: 400 })
+	if (!pix.merchantName || typeof pix.merchantName !== 'string')
+		throw new Boom('nativePix.merchantName is required', { statusCode: 400 })
+	const hasAmount = typeof pix.amount === 'number' && pix.amount > 0
+	const cents = hasAmount ? Math.round((pix.amount as number) * PIX_AMOUNT_OFFSET) : 0
+	const pixStaticCode = { merchant_name: pix.merchantName, key: pix.key, key_type: pix.keyType, flow_type: 'NATIVE' }
+	const base = {
+		currency: 'BRL',
+		total_amount: { value: cents, offset: PIX_AMOUNT_OFFSET },
+		reference_id: pix.referenceId || generatePixReferenceId(),
+		type: 'physical-goods'
+	}
+	const params = hasAmount
+		? {
+				...base,
+				payment_settings: [{ type: 'pix_static_code', pix_static_code: pixStaticCode }],
+				...(pix.note ? { additional_note: pix.note } : {}),
+				share_payment_status: false,
+				is_soft_deleted: false
+			}
+		: {
+				...base,
+				order: {
+					status: 'pending',
+					subtotal: { value: 0, offset: PIX_AMOUNT_OFFSET },
+					order_type: 'ORDER',
+					items: [
+						{
+							name: '',
+							amount: { value: 0, offset: PIX_AMOUNT_OFFSET },
+							quantity: 0,
+							sale_amount: { value: 0, offset: PIX_AMOUNT_OFFSET }
+						}
+					]
+				},
+				payment_settings: [{ type: 'pix_static_code', pix_static_code: pixStaticCode }],
+				share_payment_status: false,
+				is_soft_deleted: false,
+				referral: 'chat_attachment'
+			}
+	const name = hasAmount ? 'review_and_pay' : 'payment_info'
+	return { nativeFlowMessage: { buttons: [{ name, buttonParamsJson: JSON.stringify(params) }] } }
 }
 
 const prepareNativeButtonHeader = async (
@@ -1567,6 +1625,16 @@ export const generateWAMessageContent = async (
 	// falling through to the media fallback below.
 	if (hasNonNullishProperty(message, 'interactiveMessage')) {
 		m.interactiveMessage = message.interactiveMessage
+		return m
+	}
+
+	// ========== PIX NATIVO (WhatsApp Pay) ==========
+	// A plataforma só manda os campos (key/keyType/merchantName/amount/note); o motor
+	// constrói aqui o interactiveMessage.nativeFlowMessage (payment_info sem valor /
+	// review_and_pay com valor). Ver buildNativePixInteractive.
+	if (hasNonNullishProperty(message, 'nativePix')) {
+		const pixMsg = message as typeof message & { nativePix: NativePixOptions }
+		m.interactiveMessage = buildNativePixInteractive(pixMsg.nativePix)
 		return m
 	}
 

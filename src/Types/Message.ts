@@ -640,6 +640,28 @@ export type CallButton = {
  */
 export type NativeButton = UrlButton | CopyButton | QuickReplyButton | CallButton
 
+/** Tipos de chave PIX aceitos pelo WhatsApp (EVP = chave aleatória). */
+export type NativePixKeyType = 'PHONE' | 'CPF' | 'CNPJ' | 'EMAIL' | 'EVP'
+
+/**
+ * PIX nativo (WhatsApp Pay — o mesmo de Clips → Pagamento → PIX).
+ * Sem `amount` (ou 0) => código estático que recebe qualquer valor;
+ * com `amount` (em reais) => cobrança com valor fixo.
+ */
+export type NativePixOptions = {
+	/** A chave PIX (telefone com DDI, CPF, CNPJ, e-mail ou chave aleatória EVP). */
+	key: string
+	keyType: NativePixKeyType
+	/** Nome exibido no cartão de pagamento. */
+	merchantName: string
+	/** Valor em reais (ex.: 49.9). Ausente ou 0 => código estático. */
+	amount?: number
+	/** Observação da cobrança; aplicada só quando há amount. */
+	note?: string
+	/** Referência do pedido (11 chars). Gerada automaticamente quando ausente. */
+	referenceId?: string
+}
+
 /**
  * Formatted button for Native Flow (internal use)
  */
@@ -1177,6 +1199,22 @@ export type AnyRegularMessageContent = (
 			}
 			text?: string
 			footer?: string
+	  }
+	| {
+			/**
+			 * Native PIX payment (WhatsApp Pay — the same as Clips → Payment → PIX).
+			 * The engine builds a direct interactiveMessage.nativeFlowMessage with a single
+			 * button: `payment_info` (no amount: static code, receives any value) or
+			 * `review_and_pay` (with amount: a charge), carrying a `pix_static_code`.
+			 *
+			 * @example
+			 * ```typescript
+			 * await sock.sendMessage(jid, {
+			 *   nativePix: { key: '+5515999999999', keyType: 'PHONE', merchantName: 'ACME', amount: 49.9, note: 'Order #123' }
+			 * })
+			 * ```
+			 */
+			nativePix: NativePixOptions
 	  }
 	| {
 			/**
