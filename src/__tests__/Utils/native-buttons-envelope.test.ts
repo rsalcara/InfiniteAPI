@@ -31,7 +31,7 @@ describe('native button protobuf envelope', () => {
 		).rejects.toMatchObject({ output: { statusCode: 400 } })
 	})
 
-	it('encodes quick replies in the legacy reply envelope', async () => {
+	it('sends quick replies as a direct nativeFlow interactiveMessage (messageVersion 1, no viewOnce)', async () => {
 		const content = await generateWAMessageContent(
 			{
 				text: 'Confirm the order?',
@@ -46,47 +46,24 @@ describe('native button protobuf envelope', () => {
 
 		const decoded = roundTrip(content)
 
-		expect(decoded.buttonsMessage?.contentText).toBe('Confirm the order?')
-		expect(decoded.buttonsMessage?.footerText).toBe('Order #12345')
-		expect(decoded.buttonsMessage?.buttons).toEqual([
-			expect.objectContaining({ buttonId: 'confirm', buttonText: { displayText: 'Confirm' } }),
-			expect.objectContaining({ buttonId: 'cancel', buttonText: { displayText: 'Cancel' } })
-		])
-		expect(decoded.viewOnceMessage).toBeNull()
-		expect(decoded.interactiveMessage).toBeNull()
-		expect(decoded.listMessage).toBeNull()
-	})
-
-	it('preserves sixteen quick replies in the legacy reply envelope', async () => {
-		const buttons = Array.from({ length: 16 }, (_, index) => ({
-			type: 'reply' as const,
-			id: `option-${index + 1}`,
-			text: index === 13 ? '🔧 Tecnologia da Informação' : `Option ${index + 1}`
-		}))
-		const content = await generateWAMessageContent(
-			{
-				text: 'Choose a department',
-				footer: 'Available all day',
-				nativeButtons: buttons
-			} as AnyMessageContent,
-			options
-		)
-
-		const decoded = roundTrip(content)
-
-		expect(decoded.interactiveMessage).toBeNull()
-		expect(decoded.viewOnceMessage).toBeNull()
-		expect(decoded.listMessage).toBeNull()
-		expect(decoded.buttonsMessage?.contentText).toBe('Choose a department')
-		expect(decoded.buttonsMessage?.footerText).toBe('Available all day')
-		expect(decoded.buttonsMessage?.buttons).toHaveLength(16)
-		expect(decoded.buttonsMessage?.buttons?.[13]).toMatchObject({
-			buttonId: 'option-14',
-			buttonText: { displayText: '🔧 Tecnologia da Informação' }
+		expect(decoded.interactiveMessage?.body?.text).toBe('Confirm the order?')
+		expect(decoded.interactiveMessage?.footer?.text).toBe('Order #12345')
+		// messageVersion 1 é o formato que renderiza em Android+Web+iOS (validado ao vivo 2026-11-13).
+		expect(decoded.interactiveMessage?.nativeFlowMessage?.messageVersion).toBe(1)
+		const flowButtons = decoded.interactiveMessage?.nativeFlowMessage?.buttons ?? []
+		expect(flowButtons.map(button => button.name)).toEqual(['quick_reply', 'quick_reply'])
+		expect(JSON.parse(String(flowButtons[0]?.buttonParamsJson))).toMatchObject({
+			id: 'confirm',
+			display_text: 'Confirm'
 		})
+		expect(JSON.parse(String(flowButtons[1]?.buttonParamsJson))).toMatchObject({ id: 'cancel', display_text: 'Cancel' })
+		// Sem viewOnce e sem legado: o interactiveMessage vai DIRETO no root.
+		expect(decoded.viewOnceMessage).toBeNull()
+		expect(decoded.buttonsMessage).toBeNull()
+		expect(decoded.listMessage).toBeNull()
 	})
 
-	it('keeps ten quick replies in the legacy reply envelope', async () => {
+	it('keeps ten quick replies as a direct nativeFlow interactiveMessage', async () => {
 		const content = await generateWAMessageContent(
 			{
 				text: 'Choose an option',
@@ -102,15 +79,53 @@ describe('native button protobuf envelope', () => {
 		const decoded = roundTrip(content)
 
 		expect(decoded.listMessage).toBeNull()
-		expect(decoded.interactiveMessage).toBeNull()
-		expect(decoded.buttonsMessage?.buttons).toHaveLength(10)
+		expect(decoded.buttonsMessage).toBeNull()
+		expect(decoded.viewOnceMessage).toBeNull()
+		expect(decoded.interactiveMessage?.nativeFlowMessage?.messageVersion).toBe(1)
+		expect(decoded.interactiveMessage?.nativeFlowMessage?.buttons).toHaveLength(10)
+	})
+
+	// WhatsApp Web e iOS renderizam no máximo 10 botões de resposta rápida (limite oficial
+	// da Meta, validado ao vivo). Acima disso não há container único que renderize na Web
+	// (single_select/listMessage/viewOnce falham), então rejeitamos e orientamos a paginar.
+	it.each([11, 16, 17, 30, 31])('rejects %i quick replies — caller must paginate (max 10)', async count => {
+		await expect(
+			generateWAMessageContent(
+				{
+					text: 'Choose an option',
+					footer: 'Available all day',
+					nativeButtons: Array.from({ length: count }, (_, index) => ({
+						type: 'reply' as const,
+						id: `option-${index + 1}`,
+						text: `Option ${index + 1}`
+					}))
+				} as AnyMessageContent,
+				options
+			)
+		).rejects.toMatchObject({ output: { statusCode: 400 } })
+	})
+
+	it('rejects more than ten quick replies with a pagination hint', async () => {
+		await expect(
+			generateWAMessageContent(
+				{
+					text: 'Choose an option',
+					nativeButtons: Array.from({ length: 11 }, (_, index) => ({
+						type: 'reply' as const,
+						id: `option-${index + 1}`,
+						text: `Option ${index + 1}`
+					}))
+				} as AnyMessageContent,
+				options
+			)
+		).rejects.toThrow('Máximo 10 botões de resposta rápida')
 	})
 
 	it.each([
 		['id', { type: 'reply', id: '', text: 'Missing id' }],
 		['text', { type: 'reply', id: 'missing-text', text: '' }]
 	] as const)('rejects an empty reply %s before selecting an envelope', async (_field, invalidButton) => {
-		const buttons = Array.from({ length: 11 }, (_, index) => ({
+		const buttons = Array.from({ length: 4 }, (_, index) => ({
 			type: 'reply' as const,
 			id: `option-${index + 1}`,
 			text: `Option ${index + 1}`
@@ -120,26 +135,6 @@ describe('native button protobuf envelope', () => {
 		await expect(
 			generateWAMessageContent({ text: 'Choose an option', nativeButtons: buttons } as AnyMessageContent, options)
 		).rejects.toThrow(`Button ${_field} is required and cannot be empty`)
-	})
-
-	it('does not rewrite labels when replies use the legacy envelope', async () => {
-		const longText = `${'X'.repeat(32)}😀tail`
-		const content = await generateWAMessageContent(
-			{
-				text: 'Choose an option',
-				nativeButtons: Array.from({ length: 11 }, (_, index) => ({
-					type: 'reply' as const,
-					id: `option-${index + 1}`,
-					text: index === 0 ? longText : `Option ${index + 1}`
-				}))
-			} as AnyMessageContent,
-			options
-		)
-		const decoded = roundTrip(content)
-		const firstButton = decoded.buttonsMessage?.buttons?.[0]
-
-		expect(firstButton?.buttonId).toBe('option-1')
-		expect(firstButton?.buttonText?.displayText).toBe(longText)
 	})
 
 	it.each([
@@ -174,7 +169,7 @@ describe('native button protobuf envelope', () => {
 	})
 
 	it.each(['headerImage', 'headerVideo'] as const)(
-		'rejects %s when more than ten replies cannot retain media',
+		'rejects %s when more than ten replies are requested',
 		async field => {
 			await expect(
 				generateWAMessageContent(
@@ -189,74 +184,11 @@ describe('native button protobuf envelope', () => {
 					} as AnyMessageContent,
 					options
 				)
-			).rejects.toThrow('Header media is supported for up to 10 reply buttons')
+			).rejects.toThrow('Máximo 10 botões de resposta rápida')
 		}
 	)
 
-	it('converts seventeen reply options to a single-select list', async () => {
-		const content = await generateWAMessageContent(
-			{
-				text: 'Choose an option',
-				footer: 'Available all day',
-				nativeButtons: Array.from({ length: 17 }, (_, index) => ({
-					type: 'reply' as const,
-					id: `option-${index + 1}`,
-					text: index === 13 ? '🔧 Tecnologia da Informação' : `Option ${index + 1}`
-				}))
-			} as AnyMessageContent,
-			options
-		)
-		const decoded = roundTrip(content)
-
-		expect(decoded.buttonsMessage).toBeNull()
-		expect(decoded.interactiveMessage).toBeNull()
-		expect(decoded.listMessage?.description).toBe('Choose an option')
-		expect(decoded.listMessage?.footerText).toBe('Available all day')
-		expect(decoded.listMessage?.buttonText).toBe('View options')
-		expect(decoded.listMessage?.sections?.map(section => section.rows?.length)).toEqual([10, 7])
-		expect(decoded.listMessage?.sections?.map(section => section.title)).toEqual(['Options 1-10', 'Options 11-17'])
-		expect(decoded.listMessage?.sections?.[1]?.rows?.[3]).toMatchObject({
-			rowId: 'option-14',
-			title: '🔧 Tecnologia da Informa',
-			description: '🔧 Tecnologia da Informação'
-		})
-	})
-
-	it('supports the 30-option list limit', async () => {
-		const content = await generateWAMessageContent(
-			{
-				text: 'Choose an option',
-				nativeButtons: Array.from({ length: 30 }, (_, index) => ({
-					type: 'reply' as const,
-					id: `option-${index + 1}`,
-					text: `Option ${index + 1}`
-				}))
-			} as AnyMessageContent,
-			options
-		)
-
-		const sections = roundTrip(content).listMessage?.sections
-		expect(sections?.map(section => section.rows?.length)).toEqual([10, 10, 10])
-		expect(sections?.map(section => section.title)).toEqual(['Options 1-10', 'Options 11-20', 'Options 21-30'])
-	})
-
-	it('rejects reply-only sets above the 30-option list limit', async () => {
-		await expect(
-			generateWAMessageContent(
-				{
-					text: 'Choose an option',
-					nativeButtons: Array.from({ length: 31 }, (_, index) => ({
-						type: 'reply' as const,
-						id: `option-${index + 1}`,
-						text: `Option ${index + 1}`
-					}))
-				} as AnyMessageContent,
-				options
-			)
-		).rejects.toThrow('Maximum 30 reply options allowed')
-	})
-
-	it('encodes CTA buttons as a direct interactiveMessage', async () => {
+	it('encodes CTA buttons as a direct interactiveMessage (no viewOnce)', async () => {
 		const content = await generateWAMessageContent(
 			{
 				text: 'Store channels',
@@ -271,8 +203,9 @@ describe('native button protobuf envelope', () => {
 
 		const decoded = roundTrip(content)
 
-		expect(decoded.buttonsMessage).toBeNull()
+		// CTA vai DIRETO no root (sem viewOnce — o viewOnce não chega, medido ao vivo).
 		expect(decoded.viewOnceMessage).toBeNull()
+		expect(decoded.buttonsMessage).toBeNull()
 		expect(decoded.interactiveMessage?.nativeFlowMessage?.messageVersion).toBe(1)
 		expect(decoded.interactiveMessage?.nativeFlowMessage?.buttons?.map(button => button.name)).toEqual([
 			'cta_url',

@@ -1132,23 +1132,13 @@ const LIST_LIMITS = {
 	MAX_BUTTON_TEXT: 20
 } as const
 
-const MAX_MEDIA_QUICK_REPLY_BUTTONS = 10
-const MAX_LEGACY_QUICK_REPLY_BUTTONS = 16
-const MAX_QUICK_REPLY_OPTIONS = LIST_LIMITS.MAX_TOTAL_ROWS
+// Teto de botões de resposta rápida que o WhatsApp renderiza em Android+Web+iOS.
+// Limite oficial da Meta ("up to 10 buttons"), validado ao vivo em 2026-11-13
+// (10 ✅ nos 3; 12/14/16 só no Android). Acima disso não há container único que
+// renderize na Web — o chamador precisa paginar. Ver interactive_479_wire_findings.
+const MAX_NATIVE_FLOW_QUICK_REPLY_BUTTONS = 10
 /** The catalog-share preview thumbnail, as wide as the link previews. */
 const CATALOG_PREVIEW_THUMBNAIL_WIDTH = 192
-
-const truncateUtf16 = (value: string, maxLength: number): string => {
-	if (value.length <= maxLength) return value
-
-	let truncated = value.slice(0, maxLength)
-	const lastCodeUnit = truncated.charCodeAt(truncated.length - 1)
-	if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
-		truncated = truncated.slice(0, -1)
-	}
-
-	return truncated
-}
 
 /**
  * Validates and sanitizes list message sections according to WhatsApp limits.
@@ -1619,59 +1609,20 @@ export const generateWAMessageContent = async (
 		if (allQuickReply) {
 			const hasHeaderMedia = Boolean(nativeMsg.headerImage || nativeMsg.headerVideo)
 
-			if (buttons.length > MAX_QUICK_REPLY_OPTIONS) {
-				throw new Boom(`Maximum ${MAX_QUICK_REPLY_OPTIONS} reply options allowed`, { statusCode: 400 })
+			// WhatsApp Web e iOS não renderizam mais que MAX_NATIVE_FLOW_QUICK_REPLY_BUTTONS
+			// botões de resposta rápida (limite oficial da Meta; medido ao vivo 2026-11-13).
+			// Antes o excedente virava single_select/listMessage, mas esses NÃO renderizam
+			// na Web — entregava algo quebrado. Agora rejeitamos e orientamos a paginar.
+			if (buttons.length > MAX_NATIVE_FLOW_QUICK_REPLY_BUTTONS) {
+				throw new Boom(
+					`Máximo ${MAX_NATIVE_FLOW_QUICK_REPLY_BUTTONS} botões de resposta rápida. ` +
+						`Para mais opções, pagine: envie em mensagens de até ${MAX_NATIVE_FLOW_QUICK_REPLY_BUTTONS} ` +
+						`botões (ex.: 9 opções + 1 botão "Próxima página" tratado no seu fluxo).`,
+					{ statusCode: 400 }
+				)
 			}
 
-			if (hasHeaderMedia && buttons.length > MAX_MEDIA_QUICK_REPLY_BUTTONS) {
-				throw new Boom(`Header media is supported for up to ${MAX_MEDIA_QUICK_REPLY_BUTTONS} reply buttons`, {
-					statusCode: 400
-				})
-			}
-
-			if (buttons.length > MAX_LEGACY_QUICK_REPLY_BUTTONS) {
-				const sections = Array.from(
-					{ length: Math.ceil(buttons.length / LIST_LIMITS.MAX_ROWS_PER_SECTION) },
-					(_, sectionIndex) => {
-						const firstOption = sectionIndex * LIST_LIMITS.MAX_ROWS_PER_SECTION + 1
-						const lastOption = Math.min(firstOption + LIST_LIMITS.MAX_ROWS_PER_SECTION - 1, buttons.length)
-
-						return {
-							// Mobile clients discard multi-section lists whose section titles
-							// are empty. Match the proven nativeList path with a stable title.
-							title: `Options ${firstOption}-${lastOption}`,
-							rows: buttons
-								.slice(
-									sectionIndex * LIST_LIMITS.MAX_ROWS_PER_SECTION,
-									(sectionIndex + 1) * LIST_LIMITS.MAX_ROWS_PER_SECTION
-								)
-								.map(btn => {
-									const displayText = String(btn.text)
-									const title = truncateUtf16(displayText, LIST_LIMITS.MAX_ROW_TITLE)
-
-									return {
-										id: btn.id,
-										title,
-										description:
-											title === displayText ? undefined : truncateUtf16(displayText, LIST_LIMITS.MAX_ROW_DESCRIPTION)
-									}
-								})
-						}
-					}
-				)
-				const generated = generateListMessageLegacy(
-					{ sections },
-					String(nativeMsg.headerTitle || ''),
-					String(nativeMsg.text || ''),
-					'View options',
-					nativeMsg.footer ? String(nativeMsg.footer) : undefined
-				)
-				m.listMessage = generated.listMessage
-				options.logger?.info(
-					{ quickReplyCount: buttons.length, sectionCount: sections.length },
-					'Sending reply options beyond the legacy button limit as listMessage'
-				)
-			} else if (hasHeaderMedia) {
+			if (hasHeaderMedia) {
 				const header = await prepareNativeButtonHeader(
 					{
 						headerTitle: nativeMsg.headerTitle,
@@ -1693,21 +1644,31 @@ export const generateWAMessageContent = async (
 				}
 				options.logger?.info('Sending media quick_reply as direct nativeFlowMessage')
 			} else {
-				const hasHeaderTitle = Boolean(nativeMsg.headerTitle)
-				m.buttonsMessage = {
-					contentText: nativeMsg.text || '',
-					footerText: nativeMsg.footer || undefined,
-					headerType: hasHeaderTitle
-						? proto.Message.ButtonsMessage.HeaderType.TEXT
-						: proto.Message.ButtonsMessage.HeaderType.EMPTY,
-					...(hasHeaderTitle ? { text: nativeMsg.headerTitle } : {}),
-					buttons: buttons.map(btn => ({
-						buttonId: btn.id,
-						buttonText: { displayText: btn.text },
-						type: proto.Message.ButtonsMessage.Button.Type.RESPONSE
-					}))
+				// Quick replies used to go as the legacy buttonsMessage. WhatsApp
+				// stopped delivering that structure (server ack, nunca entregue,
+				// em WEB e em Android). NativeFlowMessage é o caminho entregue.
+				const header = await prepareNativeButtonHeader(
+					{
+						headerTitle: nativeMsg.headerTitle,
+						headerImage: nativeMsg.headerImage,
+						headerVideo: nativeMsg.headerVideo
+					},
+					options
+				)
+				m.interactiveMessage = {
+					body: { text: nativeMsg.text || '' },
+					footer: nativeMsg.footer ? { text: nativeMsg.footer } : undefined,
+					header,
+					nativeFlowMessage: {
+						buttons: buttons.map(formatNativeFlowButton),
+						messageParamsJson: JSON.stringify({}),
+						// messageVersion 1 é o que o cliente renderiza em Android+Web+iOS
+						// (captura ao vivo do bot ClickTech 2026-11-13; v1 com até 10 botões
+						// renderizou na Web, v2 não validado). Ver interactive_479_wire_findings.
+						messageVersion: 1
+					}
 				}
-				options.logger?.info({ quickReplyCount: buttons.length }, 'Sending quick_reply set as legacy buttonsMessage')
+				options.logger?.info({ quickReplyCount: buttons.length }, 'Sending quick_reply set as direct nativeFlowMessage')
 			}
 		} else {
 			// CTA buttons (url, copy, call) — use nativeFlowMessage
@@ -1720,6 +1681,10 @@ export const generateWAMessageContent = async (
 				headerVideo: nativeMsg.headerVideo
 			}
 			const generated = await generateButtonMessage(buttonOptions, options)
+			// CTA vai DIRETO (interactiveMessage campo 45). O viewOnce NÃO chega
+			// (medido ao vivo 2026-11-13: url+call direto renderiza em Android+Web;
+			// embrulhado em viewOnce não chega em nenhuma). cta_copy quebra o Android
+			// por si só (gate do cliente) — tratado à parte. Ver wire_findings.
 			m.interactiveMessage = generated.interactiveMessage
 			options.logger?.info('Sending CTA buttons as direct nativeFlowMessage')
 		}
@@ -1743,18 +1708,18 @@ export const generateWAMessageContent = async (
 	// Check for nativeList
 	else if (hasNonNullishProperty(message, 'nativeList')) {
 		const listMsg = message
-		// Use LEGACY format to avoid error 479
-		// Modern format (interactiveMessage) causes rejection
-		// Legacy format (listMessage) works on all platforms
-		const generated = generateListMessageLegacy(
+		// Lista nativa vai como listMessage DIRETO (sem viewOnce). O motor injeta o nó
+		// biz>list no stanza — é o formato que sempre renderizou (Android/Web/iOS).
+		// Setar viewOnce JUNTO com listMessage criava dois campos de conteúdo no mesmo
+		// proto e o servidor não entregava. Ver interactive_479_wire_findings.
+		m.listMessage = generateListMessageLegacy(
 			{ sections: listMsg.nativeList.sections },
 			listMsg.title || '',
 			listMsg.text || '',
 			listMsg.nativeList.buttonText,
 			listMsg.footer
-		)
-		m.listMessage = generated.listMessage
-		options.logger?.info('Sending listMessage with LEGACY format (fixes error 479)')
+		).listMessage
+		options.logger?.info('Sending nativeList as direct listMessage')
 	}
 	// Check for productList (multi-product message from catalog)
 	else if (hasNonNullishProperty(message, 'productList')) {
@@ -1832,27 +1797,17 @@ export const generateWAMessageContent = async (
 		// Process list messages - validate limits
 		const listInput = message as LegacyListInput
 		validateListSections(listInput.sections, listInput.buttonText)
-		const listMessage: proto.Message.IListMessage = {
-			title: listInput.title,
-			description: listInput.text,
-			buttonText: listInput.buttonText || 'View options',
-			footerText: listInput.footerText,
-			listType: proto.Message.ListMessage.ListType.SINGLE_SELECT
-		}
-
-		listMessage.sections = listInput.sections.map(section => ({
-			title: section.title,
-			rows: section.rows.map(row => ({
-				rowId: row.rowId || row.id,
-				title: row.title,
-				description: row.description
-			}))
-		}))
-
-		m.listMessage = listMessage
+		// listMessage DIRETO (sem viewOnce) — o motor injeta o nó biz>list no stanza.
+		m.listMessage = generateListMessageLegacy(
+			{ sections: listInput.sections },
+			listInput.title || '',
+			listInput.text || '',
+			listInput.buttonText || 'View options',
+			listInput.footerText
+		).listMessage
 		options.logger?.info(
-			{ sections: listMessage.sections?.length || 0 },
-			'[Interactive] Sending listMessage (sections: ' + (listMessage.sections?.length || 0) + ')'
+			{ sections: listInput.sections.length },
+			'[Interactive] Sending listMessage as native single_select (sections: ' + listInput.sections.length + ')'
 		)
 	} else if (hasNonNullishProperty(message, 'carousel')) {
 		// Process carousel/interactive messages with viewOnceMessage wrapper

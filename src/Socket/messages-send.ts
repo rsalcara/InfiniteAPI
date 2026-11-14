@@ -156,15 +156,6 @@ import { mapUSyncResultToLIDMappings, USyncQuery, USyncUser } from '../WAUSync'
 import { markNativeAndroidIntegrityCleared } from './native-android-integrity-state'
 import { makeNewsletterSocket } from './newsletter'
 
-/** `buttonParamsJson` payload of a native-flow `single_select` button */
-type SingleSelectButtonParams = {
-	title?: string
-	sections?: Array<{
-		title?: string
-		rows?: Array<{ id?: string; rowId?: string; title?: string; description?: string }>
-	}>
-}
-
 /**
  * Envelope attrs the stanza builder computes. Caller `additionalAttributes`
  * may fill in extras the engine does not produce (`category`, `push_priority`,
@@ -2088,60 +2079,10 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 		useUserDevicesCache = useUserDevicesCache !== false
 		useCachedGroupMetadata = useCachedGroupMetadata !== false && !isStatus
 
-		// Convert nativeFlowMessage with single_select to direct listMessage (legacy format)
-		// This is required because WhatsApp expects listMessage format with biz > list node
-		// The viewOnceMessage > interactiveMessage > nativeFlowMessage wrapper causes error 479
-		// Reference: direct listMessage works on phone + web
-		const innerMsg = message.viewOnceMessage?.message
-		const nativeFlow = innerMsg?.interactiveMessage?.nativeFlowMessage
-		if (nativeFlow?.buttons?.length) {
-			const singleSelectBtn = nativeFlow.buttons.find(btn => btn?.name === 'single_select')
-			if (singleSelectBtn?.buttonParamsJson) {
-				try {
-					const params = JSON.parse(singleSelectBtn.buttonParamsJson) as SingleSelectButtonParams
-					const sections = params.sections?.map(section => ({
-						title: section.title,
-						rows: section.rows?.map(row => ({
-							rowId: row.id || row.rowId,
-							title: row.title,
-							description: row.description || ''
-						}))
-					}))
-
-					if (sections?.length) {
-						// Build direct listMessage (legacy format that works)
-						const listMessage = proto.Message.ListMessage.fromObject({
-							title: innerMsg?.interactiveMessage?.header?.title || '',
-							description: innerMsg?.interactiveMessage?.body?.text || '',
-							buttonText: params.title || 'Menu',
-							footerText: innerMsg?.interactiveMessage?.footer?.text || '',
-							listType: proto.Message.ListMessage.ListType.SINGLE_SELECT,
-							sections
-						})
-
-						// Mutate message in-place: remove viewOnceMessage, add listMessage
-						delete message.viewOnceMessage
-						message.listMessage = listMessage
-						// Keep messageContextInfo if it was nested
-						// eslint-disable-next-line max-depth
-						if (!message.messageContextInfo && innerMsg?.messageContextInfo) {
-							message.messageContextInfo = innerMsg.messageContextInfo
-						}
-
-						logger.info(
-							{ msgId, sectionsCount: sections.length, buttonText: params.title },
-							'[LIST CONVERT] Converted nativeFlowMessage(single_select) to direct listMessage format'
-						)
-					}
-				} catch (err) {
-					logger.warn(
-						{ msgId, error: (err as Error).message },
-						'[LIST CONVERT] Failed to convert nativeFlowMessage to listMessage, sending as-is'
-					)
-				}
-			}
-		}
-
+		// O single_select do interactiveMessage SEGUE como native flow: a conversão
+		// antiga rebaixava para listMessage legado na hora do envio e o WhatsApp
+		// parou de entregar esse formato (ack sem delivered, 11/2026). O comentário
+		// histórico citava erro 479 — o fluxo nativo é o que entrega hoje.
 		const participants: BinaryNode[] = []
 		const destinationJid =
 			!isStatus && !isPeerMessage
@@ -2957,7 +2898,13 @@ export const makeMessagesSocket = (config: SocketConfig) => {
 						!isJidBot(destinationJid)
 					const isNativeFlowButtons = effectiveButtonType === 'native_flow'
 
-					if (isPrivateUserChat && !isCarousel && !isCatalog && !isNativeFlowButtons) {
+					if (
+						isPrivateUserChat &&
+						!isCarousel &&
+						!isCatalog &&
+						!isNativeFlowButtons &&
+						!(buttonType === 'list' && listMsg?.listType !== proto.Message.ListMessage.ListType.PRODUCT_LIST)
+					) {
 						deferredNodes.push({
 							tag: 'bot',
 							attrs: { biz_bot: '1' }
