@@ -344,20 +344,42 @@ describe('native_android official registration wire', () => {
 		expect(request.body).not.toContain('install_source_consistent=')
 	})
 
-	it('builds /v2/register with the verification code before the key bundle', () => {
+	it('builds the native /v2/register with code first + WASafe envelope (capture 2026-11-14)', () => {
 		const request = buildNativeAndroidRegisterRequest(COMMON, {
 			code: '123456',
-			authResponse: Uint8Array.from([0x0a, 0x0b])
+			authResponse: Uint8Array.from([0x0a, 0x0b]),
+			environment: {
+				gpia: 'GPIABLOB',
+				_gg: Uint8Array.from([0x61, 0x62]),
+				_gi: Uint8Array.from([0x63, 0x64]),
+				device_ram: '2.42',
+				sim_mcc: '310'
+			}
 		})
 
 		expect(request.endpoint).toBe('/v2/register')
-		// addCommonParams mirrors KotlinRegistrationBridge.A0S/A0T/A0U: cc,in,
-		// lg,lc,fdid,expid,access_session_id,id,backup_token — and no `platform`
-		// anywhere in the register wire (or any registration request).
-		expect(request.body.startsWith('cc=55&in=11999999999&lg=pt&lc=BR&fdid=fixed-fdid&expid=')).toBe(true)
+		// Native wire (w4b 2.26.45.4, WaMsysRequest:1): `code` opens the body; the
+		// register carries the SAME anti-abuse signals as /v2/code (gpia + WASafe
+		// envelope + fingerprint). No `platform` anywhere in the register wire.
+		expect(request.body.startsWith('code=123456&')).toBe(true)
 		expect(request.body).not.toContain('platform=')
-		expect(request.body).toContain('&code=123456&auth_response=Cgs')
-		expect(request.body.indexOf('&authkey=')).toBeGreaterThan(request.body.indexOf('&auth_response='))
+		// Common + key bundle present.
+		expect(request.body).toContain('&in=11999999999&')
+		expect(request.body).toContain('&cc=55&')
+		expect(request.body).toContain('lg=pt')
+		expect(request.body).toContain('&lc=BR')
+		expect(request.body).toContain('&fdid=fixed-fdid')
+		expect(request.body).toContain('&authkey=')
+		expect(request.body).toContain('&e_ident=')
+		expect(request.body).toContain('&e_keytype=BQ')
+		// Anti-abuse signals the native register carries like /v2/code.
+		expect(request.body).toContain('&gpia=GPIABLOB')
+		expect(request.body).toContain('&_gg=')
+		expect(request.body).toContain('&_gi=')
+		expect(request.body).toContain('&device_ram=2.42')
+		// auth_response (2FA challenge echo) trails the body, after the key bundle.
+		expect(request.body).toContain('&auth_response=Cgs')
+		expect(request.body.indexOf('&authkey=')).toBeLessThan(request.body.indexOf('&auth_response='))
 	})
 
 	it('encodes Uint8Array environment blobs exactly once', () => {

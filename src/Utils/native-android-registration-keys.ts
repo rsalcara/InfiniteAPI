@@ -115,3 +115,92 @@ export const buildNativeAndroidRegistrationKeyBundle = ({
 	assertRegistrationAuthBinding(clientStaticKeyPair, bundle.authkey)
 	return bundle
 }
+
+/**
+ * Wamsys registration bundle (`gpia`) — the ~299-byte blob the official W4B
+ * assembles in `libwhatsapp.so` (`WCRRegistration.c`, `WESRegistrationKeyBundle`).
+ *
+ * Field ORDER pinned by native disassembly (x86_64 40.73, capstone): the
+ * serializer touches the keys in this exact order — authkey, e_keytype,
+ * e_regid, e_ident, e_skey_id, e_skey_val, e_skey_sig, e_pq_last_resort_id.
+ * Sizes/prefixes pending the live hexdump (encoder disassembly in progress);
+ * the payload length target is 231B and the outer framing is the captured
+ * protobuf `0x0A <len> field1 0x1A <len> field3` (field1/field3 contents each
+ * start with a `0x01` version byte).
+ */
+export type NativeAndroidWamsysBundleInput = {
+	keys: NativeAndroidRegistrationSignalKeys
+	/** Bytes ainda não mapeados do serializador (device/build props). */
+	extraFields?: Uint8Array
+}
+
+export type NativeAndroidWamsysRegistrationBundle = {
+	/** Blob protobuf completo (`0x0A len payload` + `0x1A len sig`). */
+	blob: Uint8Array
+	/** Payload interno assinado (alvo 231B — offsets pendentes da captura). */
+	payload: Uint8Array
+	/** Assinatura XEdDSA da identity key sobre o payload (64B). */
+	signature: Uint8Array
+}
+
+export const buildWamsysRegistrationBundle = ({
+	clientStaticKeyPair,
+	identity,
+	signedPreKey,
+	registrationId
+}: NativeAndroidRegistrationSignalKeys): NativeAndroidWamsysRegistrationBundle => {
+	if (signedPreKey.signature.byteLength === 0) {
+		throw new Error('native_android registration: signed pre-key signature is required')
+	}
+
+	// ORDEM + CODIFICAÇÃO exatas do serializador nativo (WCRRegistration.c,
+	// função 0x7b9d36 → add_param 0x7b97e0 — disassembly do peer):
+	// 1 authkey (32B) 2 e_keytype (1B=0x05) 3 e_regid (4B BE)
+	// 4 e_ident (32B) 5 e_skey_id (3B BE) 6 e_skey_val (33B = 0x05‖pub)
+	// 7 e_skey_sig (64B XEdDSA) 8 e_pq_last_resort_* (só se existirem).
+	const parts: Uint8Array[] = [
+		clientStaticKeyPair.public, // 1 authkey (32)
+		Uint8Array.from([5]), // 2 e_keytype (1B = 0x05 Curve25519/DJB)
+		encodeBigEndian(registrationId, 4), // 3 e_regid (4B BE)
+		identity.public, // 4 e_ident (32B)
+		encodeBigEndian(signedPreKey.keyId, 3), // 5 e_skey_id (3B BE)
+		Buffer.concat([Uint8Array.from([5]), signedPreKey.keyPair.public]), // 6 e_skey_val (33B = 0x05‖pub)
+		signedPreKey.signature // 7 e_skey_sig (64B XEdDSA)
+		// 8 e_pq_last_resort_id/_val/_sig — só quando os campos PQ existirem
+	]
+	const payload = Buffer.concat(parts)
+	// Assinatura XEdDSA da identity key sobre o payload (primitiva confirmada
+	// ao vivo; `Curve.sign` é a mesma usada para o `e_skey_sig`).
+	const signature = Curve.sign(identity.private, payload)
+
+	// Envelope protobuf capturado no fio: field1 = payload (LEN varint, ex. 231
+	// = 0xE7 0x01), field3 = assinatura. Os 0x01 são cabeçalhos de versão das
+	// pernas (camada do envelope gpia, acima dos params do serializador).
+	const leg1 = Buffer.concat([Uint8Array.from([1]), payload])
+	const leg3 = Buffer.concat([Uint8Array.from([1]), Buffer.from(signedPreKey.signature)])
+	const varint = (n: number): Buffer => {
+		const out: number[] = []
+		let v = n
+		while (v > 0x7f) {
+			out.push(0x80 | (v & 0x7f))
+			v >>= 7
+		}
+
+		out.push(v)
+		return Buffer.from(out)
+	}
+
+	const proto = Buffer.concat([
+		Uint8Array.from([0x0a]),
+		varint(leg1.length),
+		leg1,
+		Uint8Array.from([0x1a]),
+		varint(leg3.length),
+		leg3
+	])
+	return {
+		blob: new Uint8Array(proto),
+		payload: new Uint8Array(payload),
+		signature: new Uint8Array(signature)
+	}
+}

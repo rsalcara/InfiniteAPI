@@ -1,6 +1,7 @@
 import { Boom } from '@hapi/boom'
 import type { NativeAndroidAppVersion, NativeAndroidDeviceProfile } from '../Types'
 import { DisconnectReason } from '../Types'
+import logger from './logger'
 import { verifyNativeAndroidRegistrationAttestationProof } from './native-android-registration-attestation-validation'
 import type {
 	NativeAndroidRegistrationBridgeAttestation,
@@ -195,6 +196,11 @@ export const createNativeAndroidRegistrationRelayProvider = (
 		}
 
 		const wire = buildNativeAndroidRegistrationWireBody(context.body, config.envelopeMaterial)
+		// Harness de diff: corpo em CLARO (o payload assinado vira ENC e não é
+		// legível). Mesmo formato do dump do provider em software.
+		if (process.env.NATIVE_ANDROID_REGISTRATION_ATTESTATION_DUMP === '1') {
+			logger.info(`[body-dump] ${(context as { endpoint?: string }).endpoint ?? '?'} ${context.body}`)
+		}
 
 		const payloadBase64 = Buffer.from(wire.payloadToSign).toString('base64')
 		const challengeBase64 = Buffer.from(config.challenge).toString('base64')
@@ -236,6 +242,26 @@ export const createNativeAndroidRegistrationRelayProvider = (
 			}
 
 			const data = parseRelayResponse(text)
+			// Harness de captura no fio (validação dos artefatos do aparelho):
+			// com NATIVE_ANDROID_REGISTRATION_ATTESTATION_DUMP=1 o payload
+			// assinado, a assinatura e a cadeia vão em base64 para o log.
+			if (process.env.NATIVE_ANDROID_REGISTRATION_ATTESTATION_DUMP === '1') {
+				logger.info(
+					'[attestation-dump] ' +
+						JSON.stringify({
+							source: 'relay',
+							endpoint: context.endpoint,
+							payloadBase64,
+							signatureBase64: Buffer.from(data.h, 'utf8').toString('base64'),
+							h: data.h,
+							chainBase64: Buffer.from(data.authorization, 'utf8').toString('base64'),
+							authorizationChars: data.authorization.length,
+							...(data.userAgent ? { userAgent: data.userAgent } : {}),
+							...(data.deviceProfile ? { deviceProfile: data.deviceProfile } : {})
+						})
+				)
+			}
+
 			// Pre-send proof validation (audit gap): the parser above only
 			// bounds the strings; this checks the signature over the exact
 			// signed bytes, the certificate chain, the challenge binding and

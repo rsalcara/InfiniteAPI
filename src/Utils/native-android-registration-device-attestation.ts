@@ -1,4 +1,5 @@
 import type { NativeAndroidAppVersion, NativeAndroidDeviceProfile } from '../Types'
+import logger from './logger'
 import type {
 	NativeAndroidRegistrationBridgeAttestation,
 	NativeAndroidRegistrationBridgeContext
@@ -61,10 +62,31 @@ export type NativeAndroidRegistrationUserAgentParts = {
  *
  * Wire note (2026-10-12): 2.26.39.72 material answered `bad_token` while
  * 2.26.36.72 answered `no_routes` — the server registers new builds with a lag.
+ *
+ * Wire note (2026-11-10): 2.26.40.73 material keeps answering, but the
+ * physical devices now run 2.26.44.72 (Play splits) and the Agent mints the
+ * Keystore chain over THAT build — the manifest pin must match the app the
+ * attestation comes from, so the pin moves with the device fleet. Material
+ * for 44.72: same logo/cert (signing key verified identical), classes.dex
+ * MD5 bef369e7… (base.apk classes.dex).
+ *
+ * Wire note (2026-11-11): o servidor subiu o mínimo — 2.26.44.72 responde
+ * `old_version` (param null, login ecoado). Pin movido para 2.26.45.4, o
+ * próximo build oficial disponível: mesmo logo (asset idêntico, sha256
+ * bcf87af0…) e mesmo cert "Brian Acton" (3987d043…, inalterado desde a 36.72);
+ * só o classes.dex MD5 e a versão anunciada se movem. Material em
+ * `w4b-2.26.45.4/`.
+ *
+ * Wire note (2026-11-11, tarde): 2.26.45.4 (beta) respondeu block de
+ * segurança em números novos — o servidor só registra builds com atraso
+ * (39.72 já respondeu bad_token antes de valer). O 44.72 passou o gate no
+ * mesmo dia (no_routes) — o pin business volta para 44.72. O consumer sobe
+ * para 2.26.45.9 (seu 2.26.40.7 era o antigo do old_version); material em
+ * `consumer/`.
  */
-export const NATIVE_ANDROID_REGISTRATION_APP_VERSION: NativeAndroidAppVersion = [2, 26, 40, 73]
+export const NATIVE_ANDROID_REGISTRATION_APP_VERSION: NativeAndroidAppVersion = [2, 26, 44, 72]
 /**
- * Official client build of the consumer APK (com.whatsapp 2.26.40.7). Pinned
+ * Official client build of the consumer APK (com.whatsapp 2.26.45.9). Pinned
  * to the SAME build the consumer token material comes from
  * (`assets/native-registration-token/consumer/`): the token is signed over
  * that build's `classes.dex`, so a User-Agent announcing another version
@@ -73,7 +95,7 @@ export const NATIVE_ANDROID_REGISTRATION_APP_VERSION: NativeAndroidAppVersion = 
  * it"). Business pins 2.26.40.73 for the same reason — that is the build its
  * material is read from.
  */
-export const NATIVE_ANDROID_REGISTRATION_CONSUMER_APP_VERSION: NativeAndroidAppVersion = [2, 26, 40, 7]
+export const NATIVE_ANDROID_REGISTRATION_CONSUMER_APP_VERSION: NativeAndroidAppVersion = [2, 26, 45, 9]
 /** Official client version embedded in the registration User-Agent. */
 export const NATIVE_ANDROID_REGISTRATION_USER_AGENT_VERSION = NATIVE_ANDROID_REGISTRATION_APP_VERSION.join('.')
 /** W4B platform token (`X.0d3.A00` uses the literal `SMBA`). */
@@ -220,8 +242,27 @@ export const createNativeAndroidRegistrationDeviceAttestationProvider = (
 
 	return async context => {
 		const wire = buildNativeAndroidRegistrationWireBody(context.body, options.envelopeMaterial)
+		// Corpo em CLARO para o diff de paridade (o payload assinado vira ENC).
+		if (process.env.NATIVE_ANDROID_REGISTRATION_ATTESTATION_DUMP === '1') {
+			logger.info(`[body-dump] ${(context as { endpoint?: string }).endpoint ?? '?'} ${context.body}`)
+		}
+
 		const signature = await options.signer.signPayload(wire.payloadToSign)
 		if (!(signature instanceof Uint8Array) || signature.length === 0) throw new Error('empty device signature')
+		// Harness de captura (NATIVE_ANDROID_REGISTRATION_ATTESTATION_DUMP=1):
+		// mesmo formato do relay para comparar software × aparelho no fio.
+		if (process.env.NATIVE_ANDROID_REGISTRATION_ATTESTATION_DUMP === '1') {
+			logger.info(
+				'[attestation-dump] ' +
+					JSON.stringify({
+						source: 'software',
+						endpoint: (context as { endpoint?: string }).endpoint,
+						payloadBase64: Buffer.from(wire.payloadToSign).toString('base64'),
+						signatureHex: Buffer.from(signature).toString('hex')
+					})
+			)
+		}
+
 		const body = appendNativeAndroidRegistrationSignature(wire.body, signature)
 		// Official order: sign first, build the key chain afterwards
 		// (smali 2235886-2235893).

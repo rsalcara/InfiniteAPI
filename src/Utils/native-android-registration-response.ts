@@ -148,6 +148,8 @@ export type NativeAndroidRequestCodeResponse = {
 	lidBlocklist: boolean
 	/** The LID paired with the registering account. */
 	lid: string | null
+	/** `cert` — certificado leve da conta; presente só no /v2/register ok. */
+	cert: string | null
 	fallbackMethods: string[] | null
 	recommendedMethod: string[] | null
 	/** `num_visible_dbs_methods` — optInt default 3. */
@@ -204,6 +206,12 @@ export type NativeAndroidRegisterResponse = {
 	lidBlocklist: boolean
 	/** The LID pair element. Consumed by the auth-state assembly. */
 	lid: string | null
+	/**
+	 * `cert` — certificado leve da conta (protobuf base64), emitido só com
+	 * `status:ok` (captura 2026-11-14: serial + issuer "smb:wa"). Marcador de
+	 * identidade de conta, consumido pelo nativo; NÃO é a cadeia de atestação.
+	 */
+	cert: string | null
 	/**
 	 * `edge_routing_info`. The APK's Kotlin parser reads this and discards it
 	 * because the native layer routes via the XMPP `edge_routing` notification
@@ -360,6 +368,9 @@ export const parseNativeAndroidRequestCodeResponse = (body: unknown): NativeAndr
 		ts43Nonce: readString(source, 'ts_43_nonce'),
 		lidBlocklist: readBoolean(source, 'lid_blocklist'),
 		lid: readString(source, 'lid'),
+		// `cert` — certificado leve da conta (protobuf b64), emitido SÓ com
+		// status:ok (captura 2026-11-14). Marcador de conta, não prova cripto.
+		cert: readString(source, 'cert'),
 		fallbackMethods: readStringArray(source, 'fallback_methods'),
 		recommendedMethod: readStringArray(source, 'recommended_method'),
 		numVisibleDbsMethods: readInt(source, 'num_visible_dbs_methods', 3),
@@ -406,6 +417,7 @@ export const parseNativeAndroidRegisterResponse = (body: unknown): NativeAndroid
 		passkeyCredential: readString(source, 'passkey_credential'),
 		lidBlocklist: readBoolean(source, 'lid_blocklist'),
 		lid: readString(source, 'lid'),
+		cert: readString(source, 'cert'),
 		edgeRoutingInfo: readString(source, 'edge_routing_info'),
 		paaRole: readInt(source, 'paa_role', 0),
 		paaPending: readString(source, 'paa_pending'),

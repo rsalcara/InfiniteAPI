@@ -214,6 +214,8 @@ export const createNativeAndroidRegistrationHttpClient = (
 
 		// When the bridge executed the HTTP request inside the APK process,
 		// the response is already available and no direct fetch is needed.
+		// LAB ONLY (frida bridge): the production relay never sets apkResponse
+		// — the motor's own fetch below always runs in production.
 		if (attested?.apkResponse) {
 			const apkText = attested.apkResponse.body
 			let apkParsed: unknown
@@ -238,6 +240,13 @@ export const createNativeAndroidRegistrationHttpClient = (
 			const controller = new AbortController()
 			const timeout = setTimeout(() => controller.abort(), config.timeoutMs ?? 30_000)
 			try {
+				// Captura ao vivo (w4b 2.26.45.4, native WaMsysRequest:1, 2026-11-14):
+				// o corpo no fio é SÓ `ENC=…(&H=…)` — nenhuma rota de registro leva
+				// `platform` ou `release_channel` (nem selado, nem plaintext). Bate
+				// com o próprio builder (`native-android-registration-protocol.ts`:
+				// "A live capture with `platform` returned `blocked`; without it →
+				// `sent`"). O append anterior era workaround pré-captura e foi removido.
+				const attestedBody = attested?.body ?? request.body
 				const response = await fetchImpl(`${baseUrl.replace(/\/$/, '')}${request.endpoint}`, {
 					method: 'POST',
 					redirect: 'error',
@@ -250,7 +259,7 @@ export const createNativeAndroidRegistrationHttpClient = (
 							? { 'User-Agent': (attested?.userAgent ?? request.userAgent)! }
 							: {})
 					},
-					body: attested?.body ?? request.body,
+					body: attestedBody,
 					signal: controller.signal
 				})
 				const text = await readBoundedResponseText(response)

@@ -208,7 +208,7 @@ describe('native android registration material manifest (audit gap A)', () => {
 	const captureManifest = (): NativeAndroidRegistrationMaterialManifest => ({
 		appVariant: 'business',
 		packageName: NATIVE_ANDROID_REGISTRATION_PACKAGES.business,
-		version: '2.26.40.73',
+		version: '2.26.44.72',
 		hashes: computeMaterialManifestHashes(captureMaterial())
 	})
 
@@ -245,7 +245,7 @@ describe('native android registration material manifest (audit gap A)', () => {
 	})
 
 	it('parses manifest.version into the 4-tuple app version', () => {
-		expect(materialManifestAppVersion(captureManifest())).toEqual([2, 26, 40, 73])
+		expect(materialManifestAppVersion(captureManifest())).toEqual([2, 26, 44, 72])
 		expect(materialManifestAppVersion(currentBusinessManifest())).toEqual([2, 26, 39, 72])
 		expect(materialManifestAppVersion({ ...captureManifest(), version: '2.26.40.7' })).toEqual([2, 26, 40, 7])
 	})
@@ -257,14 +257,14 @@ describe('native android registration material manifest (audit gap A)', () => {
 		expect(() => validateMaterialManifest(manifest, material, 'business')).not.toThrow()
 		expect(() => validateMaterialManifest(manifest, material)).not.toThrow()
 
-		// The primary registration is pinned exclusively to 2.26.40.73: the
-		// 2.26.39.72 extraction fails closed even against its own correct
-		// material, and so does any other build (the previous 36.72 pin, the
-		// newer 42.2), whatever the hashes say.
+		// The primary registration is pinned exclusively to 2.26.44.72: any
+		// other build fails closed even against its own correct material
+		// (the newer 45.4 beta, the previous 42.2/40.73/39.72/36.72 pins),
+		// whatever the hashes say.
 		expect(() => validateMaterialManifest(currentBusinessManifest(), currentBusinessMaterial(), 'business')).toThrow(
 			/version is not the authorized build/
 		)
-		for (const version of ['2.26.36.72', '2.26.39.72', '2.26.42.2']) {
+		for (const version of ['2.26.36.72', '2.26.39.72', '2.26.40.73', '2.26.42.2', '2.26.45.4']) {
 			expect(() => validateMaterialManifest({ ...manifest, version }, material, 'business')).toThrow(
 				/version is not the authorized build/
 			)

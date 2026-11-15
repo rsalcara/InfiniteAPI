@@ -32,12 +32,18 @@ import {
 	type NativeAndroidRegistrationSignalKeys
 } from './native-android-registration-keys'
 import {
+	NATIVE_ANDROID_CODE_METHOD_UNAVAILABLE,
+	type NativeAndroidCodeMethodDeadlines,
+	nativeAndroidCodeMethodDeadlines
+} from './native-android-registration-method-gate'
+import {
 	buildNativeAndroidExistRequest,
 	buildNativeAndroidRegisterRequest,
 	buildNativeAndroidRegOnboardAbpropRequest,
 	buildNativeAndroidRequestCodeRequest,
 	composeNativeAndroidClientMetrics,
 	type NativeAndroidRegisterInput,
+	type NativeAndroidRegistrationCodeMethod,
 	type NativeAndroidRegistrationCommon,
 	type NativeAndroidRegistrationEndpoint,
 	type NativeAndroidRegistrationRequest,
@@ -59,6 +65,7 @@ import {
 	materialManifestAppVersion,
 	type NativeAndroidRegistrationTokenMaterial
 } from './native-android-registration-token'
+import { buildFabricatedWasafeEnvelope } from './native-android-registration-wasafe'
 import { registrationBlockScreenHash, safeRegistrationLog } from './safe-registration-log'
 
 export type NativeAndroidRegistrationFlowHttpOptions = Omit<
@@ -116,6 +123,16 @@ export type NativeAndroidRegistrationFlowOptions = {
 	http?: NativeAndroidRegistrationFlowHttpOptions
 	/** Default /v2/code environment; overridable per request. */
 	environment?: NativeAndroidRequestCodeEnvironment
+	/**
+	 * Envelope WASafe (`_gs/_ge/_gp/_gg/_gi/_ga`) — o app oficial SEMPRE envia
+	 * (captura 2026-11-14: `_ge` false/false em device de SOFTWARE e registro
+	 * completo). Política: `auto` (default) encaminha o envelope do relay
+	 * (`relayEnvelope`) quando há `_gs`; sem ele, FABRICA com os valores do fio;
+	 * `fabricated` sempre fabrica; `off` não envia.
+	 */
+	wasafeEnvelope?: 'auto' | 'fabricated' | 'off'
+	/** Envelope WASafe recebido do relay (material do pairing/Agent). */
+	relayEnvelope?: NativeAndroidRequestCodeEnvironment
 	/**
 	 * Official-app `gpia` material, replayed verbatim into the `gpia` field of
 	 * `/v2/code` (the only endpoint the APK serializes it to; `/v2/register`
@@ -200,7 +217,13 @@ export type NativeAndroidOnboardResult = {
 	exist: NativeAndroidRegistrationStepResult<unknown>
 }
 
-export type NativeAndroidRequestCodeCall = Omit<NativeAndroidRequestCodeInput, 'token'> & {
+export type NativeAndroidRequestCodeCall = Omit<NativeAndroidRequestCodeInput, 'token' | 'method'> & {
+	/**
+	 * Método do `/v2/code`. `auto` escolhe pelo `/v2/exist` (recomendado →
+	 * fallback → elegibilidade, podando `*_wait`) e só cascateia em `no_routes`
+	 * — `too_recent`/`temporarily_unavailable` param e devolvem a espera.
+	 */
+	method: NativeAndroidRegistrationCodeMethod | 'auto'
 	/**
 	 * Official `token`. When `tokenMaterial` is configured the flow computes it
 	 * itself (see `buildClassicRegistrationToken`) and this override is rarely
@@ -217,6 +240,73 @@ export type NativeAndroidRequestCodeCall = Omit<NativeAndroidRequestCodeInput, '
 	 * pedido de voz: `VerifyPhoneNumber.A5Y` é o único escritor do campo no APK.
 	 */
 	isSimAbsent?: boolean
+}
+
+/**
+ * Resultado do `requestCode`: o passo vencedor/último + a trilha do fallback e
+ * as deadlines por método (epoch ms; -1 = indisponível) para o chamador
+ * persistir. O `response` é sempre o da ÚLTIMA tentativa.
+ */
+export type NativeAndroidRequestCodeResult = NativeAndroidRegistrationStepResult<NativeAndroidRequestCodeResponse> & {
+	chosenMethod: NativeAndroidRegistrationCodeMethod
+	triedMethods: Array<{ method: NativeAndroidRegistrationCodeMethod; reason: string | null }>
+	methodDeadlines: NativeAndroidCodeMethodDeadlines
+}
+
+/** Ordem padrão do APK quando o servidor não recomenda nada. */
+const CODE_METHOD_ORDER: NativeAndroidRegistrationCodeMethod[] = ['sms', 'voice', 'email_otp', 'wa_old', 'flash']
+
+const readCodeMethodList = (value: unknown): NativeAndroidRegistrationCodeMethod[] => {
+	const raw = Array.isArray(value) ? value : value === null || value === undefined ? [] : [value]
+	return raw.filter(
+		(item): item is NativeAndroidRegistrationCodeMethod =>
+			typeof item === 'string' && (CODE_METHOD_ORDER as string[]).includes(item)
+	)
+}
+
+const readWaitSeconds = (value: unknown): number | undefined => {
+	if (typeof value === 'number' && Number.isFinite(value)) return value
+	if (typeof value === 'string' && /^[+-]?\d+$/.test(value.trim())) return Number(value.trim())
+	return undefined
+}
+
+/**
+ * Métodos candidatos na ordem do APK, a partir do `/v2/exist` (recommended →
+ * fallback → elegibilidade → ordem padrão), podando `*_wait` negativo ou em
+ * cooldown. Pedido explícito vai primeiro; `auto` não força nada.
+ */
+const selectCodeMethods = (
+	exist: Record<string, unknown>,
+	requested: NativeAndroidRegistrationCodeMethod | 'auto'
+): NativeAndroidRegistrationCodeMethod[] => {
+	const recommended = readCodeMethodList(exist.recommended_method)
+	const fallback = readCodeMethodList(exist.fallback_methods)
+	const emailEligible = (readWaitSeconds(exist.email_otp_eligible) ?? 0) > 0
+	const waOldEligible = (readWaitSeconds(exist.wa_old_eligible) ?? 0) > 0
+	const eligible = CODE_METHOD_ORDER.filter(method => {
+		if (method === 'email_otp') return emailEligible || recommended.includes(method) || fallback.includes(method)
+		if (method === 'wa_old') return waOldEligible || recommended.includes(method) || fallback.includes(method)
+		return true
+	})
+	const first: NativeAndroidRegistrationCodeMethod[] = requested === 'auto' ? [] : [requested]
+	const ordered = [
+		...new Set<NativeAndroidRegistrationCodeMethod>([...first, ...recommended, ...fallback, ...eligible])
+	]
+	const waits: Partial<Record<NativeAndroidRegistrationCodeMethod, number>> = {}
+	const setWait = (method: NativeAndroidRegistrationCodeMethod, value: unknown): void => {
+		const seconds = readWaitSeconds(value)
+		if (seconds !== undefined) waits[method] = seconds
+	}
+
+	setWait('sms', exist.sms_wait)
+	setWait('voice', exist.voice_wait)
+	setWait('email_otp', exist.email_otp_wait)
+	setWait('wa_old', exist.wa_old_wait)
+	setWait('flash', exist.flash_wait)
+	return ordered.filter(method => {
+		const wait = waits[method]
+		return wait === undefined || wait <= 0
+	})
 }
 
 export type NativeAndroidRegistrationFlow = {
@@ -236,9 +326,7 @@ export type NativeAndroidRegistrationFlow = {
 	 * same promise is shared, so explicit + automatic calls never duplicate.
 	 */
 	onboard: () => Promise<NativeAndroidOnboardResult>
-	requestCode: (
-		input: NativeAndroidRequestCodeCall
-	) => Promise<NativeAndroidRegistrationStepResult<NativeAndroidRequestCodeResponse>>
+	requestCode: (input: NativeAndroidRequestCodeCall) => Promise<NativeAndroidRequestCodeResult>
 	verifyCode: (input: NativeAndroidRegisterInput) => Promise<NativeAndroidVerifyCodeResult>
 }
 
@@ -478,8 +566,21 @@ export const createNativeAndroidRegistrationFlow = (
 		const base =
 			attestationProfile === 'unattested' ? sanitizeNativeAndroidRegistrationEnvironment(environment) : environment
 		const gpia = options.gpiaMaterial ?? mintedGpia?.()
-		if (gpia === undefined) return base
-		return { ...(base ?? {}), gpia }
+		const withGpia = gpia === undefined ? base : { ...(base ?? {}), gpia }
+		// Envelope WASafe — política `auto`: relay com `_gs` vence; sem ele, o
+		// motor fabrica o envelope inteiro no formato do fio (valores reais).
+		const envelopeMode = options.wasafeEnvelope ?? 'auto'
+		if (envelopeMode === 'off') return withGpia
+		const relayIdentity = (options.relayEnvelope as Record<string, unknown> | undefined)?._gs
+		if (envelopeMode === 'auto' && relayIdentity instanceof Uint8Array && relayIdentity.length > 0) {
+			return { ...(withGpia ?? {}), ...options.relayEnvelope }
+		}
+
+		if (envelopeMode === 'auto' || envelopeMode === 'fabricated') {
+			return { ...(withGpia ?? {}), ...buildFabricatedWasafeEnvelope() } as NativeAndroidRequestCodeEnvironment
+		}
+
+		return withGpia
 	}
 
 	const funnelOptions = () => {
@@ -583,6 +684,19 @@ export const createNativeAndroidRegistrationFlow = (
 			const abpropStartedAt = Date.now()
 			const abpropHttp = await client(wireRequest(abpropRequest))
 			logRegistrationStep('abprop', '/v2/reg_onboard_abprop', abpropHttp, abpropStartedAt, abpropHttp.body)
+			if (
+				abpropHttp.body &&
+				typeof abpropHttp.body === 'object' &&
+				JSON.stringify(abpropHttp.body).includes('bad_param')
+			) {
+				logger.warn(
+					'native_android bad_param body /v2/reg_onboard_abprop ' +
+						abpropRequest.body +
+						' || response ' +
+						JSON.stringify(abpropHttp.body)
+				)
+			}
+
 			await sendClientFunnel('enter_number', 'exist_check', 'exist_attempt')
 			const existRequest = buildNativeAndroidExistRequest(common, {
 				environment: flowEnvironment(options.environment),
@@ -592,6 +706,19 @@ export const createNativeAndroidRegistrationFlow = (
 			const existStartedAt = Date.now()
 			const existHttp = await client(wireRequest(existRequest))
 			logRegistrationStep('exist', '/v2/exist', existHttp, existStartedAt, existHttp.body)
+			if (
+				existHttp.body &&
+				typeof existHttp.body === 'object' &&
+				JSON.stringify(existHttp.body).includes('bad_param')
+			) {
+				logger.warn(
+					'native_android bad_param body /v2/exist ' +
+						existRequest.body +
+						' || response ' +
+						JSON.stringify(existHttp.body)
+				)
+			}
+
 			// `exist_success` means the identity is fresh (`reason: incorrect`),
 			// the state that lets the client proceed to /v2/code;
 			// `exist_failure` means the server found it already registered (or
@@ -629,8 +756,9 @@ export const createNativeAndroidRegistrationFlow = (
 		deviceProfile: mergedDeviceProfile,
 		onboard,
 		requestCode: async input => {
+			let onboarded: NativeAndroidOnboardResult | undefined
 			if (!options.skipOnboarding) {
-				const onboarded = await onboard()
+				onboarded = await onboard()
 				// The APK never issues /v2/code after a failed onboarding step; both
 				// steps must complete at the HTTP level first.
 				for (const step of ['abprop', 'exist'] as const) {
@@ -683,35 +811,73 @@ export const createNativeAndroidRegistrationFlow = (
 				)
 			}
 
-			// The screen a later event belongs to is named after the method asked
-			// for here, so record it before the request rather than after.
-			lastRequestedMethod = input.method
-			const verifyScreen = `verify_${input.method}`
-			await sendClientFunnel(verifyScreen, 'request_code', 'request_code_attempt')
-			const environment = flowEnvironment(input.environment ?? options.environment) ?? {}
-			const clientMetrics = composeNativeAndroidClientMetrics(
-				environment.client_metrics,
-				input.attempts,
-				input.method === 'voice' ? input.isSimAbsent : undefined
-			)
-			const request = buildNativeAndroidRequestCodeRequest(common, {
-				...input,
-				token,
-				advertisingId: input.advertisingId ?? options.advertisingId,
-				environment: clientMetrics === undefined ? environment : { ...environment, client_metrics: clientMetrics }
-			})
-			const codeStartedAt = Date.now()
-			const http = await client(wireRequest(request))
-			logRegistrationStep('code', '/v2/code', http, codeStartedAt, http.body)
-			const response = parseNativeAndroidRequestCodeResponse(http.body)
-			pendingAuthChallenge = response.authChallenge
-				? decodeRegistrationAuthChallenge(response.authChallenge)
-				: undefined
-			if (isRegistrationSuccess(response)) {
-				await sendClientFunnel(verifyScreen, 'request_code', 'request_code_success')
+			// Escolha do método 1:1 com o APK: `auto` usa o `/v2/exist`
+			// (recommended_method → fallback_methods → elegibilidade, podando
+			// `*_wait`). Pedido explícito continua prioritário.
+			const existResponse = (onboarded?.exist.response ?? {}) as Record<string, unknown>
+			const candidates = selectCodeMethods(existResponse, input.method)
+			const tried: NativeAndroidRequestCodeResult['triedMethods'] = []
+			let deadlines: NativeAndroidCodeMethodDeadlines = {}
+			let last: NativeAndroidRegistrationStepResult<NativeAndroidRequestCodeResponse> | undefined
+			let chosen: NativeAndroidRegistrationCodeMethod | undefined
+			let attemptNumber = (input.attempts ?? 1) - 1
+			for (const method of candidates.slice(0, 4)) {
+				const deadline = deadlines[method]
+				if (deadline === NATIVE_ANDROID_CODE_METHOD_UNAVAILABLE) continue
+				if (deadline !== undefined && Date.now() < deadline) continue
+				attemptNumber += 1
+				// A tela do próximo evento é a do método pedido aqui.
+				lastRequestedMethod = method
+				const verifyScreen = `verify_${method}`
+				await sendClientFunnel(verifyScreen, 'request_code', 'request_code_attempt')
+				const environment = flowEnvironment(input.environment ?? options.environment) ?? {}
+				const clientMetrics = composeNativeAndroidClientMetrics(
+					environment.client_metrics,
+					attemptNumber,
+					method === 'voice' ? input.isSimAbsent : undefined
+				)
+				const request = buildNativeAndroidRequestCodeRequest(common, {
+					...input,
+					method,
+					token: token,
+					advertisingId: input.advertisingId ?? options.advertisingId,
+					environment: clientMetrics === undefined ? environment : { ...environment, client_metrics: clientMetrics }
+				})
+				const codeStartedAt = Date.now()
+				const http = await client(wireRequest(request))
+				logRegistrationStep('code', '/v2/code', http, codeStartedAt, http.body)
+				const response = parseNativeAndroidRequestCodeResponse(http.body)
+				if (response.reason === 'bad_param' || response.reason === 'bad_format') {
+					logger.warn(
+						'native_android bad_param body /v2/code ' + request.body + ' || response ' + JSON.stringify(http.body)
+					)
+				}
+
+				pendingAuthChallenge = response.authChallenge
+					? decodeRegistrationAuthChallenge(response.authChallenge)
+					: undefined
+				if (isRegistrationSuccess(response)) {
+					await sendClientFunnel(verifyScreen, 'request_code', 'request_code_success')
+				}
+
+				chosen = method
+				last = { request, httpStatus: http.status, attempts: http.attempts, response }
+				deadlines = { ...deadlines, ...nativeAndroidCodeMethodDeadlines(response) }
+				tried.push({ method, reason: response.reason ?? null })
+				// `sent`/`ok` encerra; `no_routes` cascateia; `too_recent`,
+				// `temporarily_unavailable` e bloqueios param e devolvem a espera.
+				if (isRegistrationSuccess(response)) break
+				if (response.reason !== 'no_routes') break
 			}
 
-			return { request, httpStatus: http.status, attempts: http.attempts, response }
+			if (!last || !chosen) {
+				throw new Boom('native_android registration: no code method is available right now', {
+					statusCode: 422,
+					data: { step: 'code-method', triedMethods: tried, methodDeadlines: deadlines }
+				})
+			}
+
+			return { ...last, chosenMethod: chosen, triedMethods: tried, methodDeadlines: deadlines }
 		},
 		verifyCode: async input => {
 			// Fail-closed before /v2/register (audit A06): the creds assembled from
@@ -732,9 +898,14 @@ export const createNativeAndroidRegistrationFlow = (
 
 			const verifyScreen = lastRequestedMethod ? `verify_${lastRequestedMethod}` : 'enter_number'
 			await sendClientFunnel(verifyScreen, 'submit_code', 'submit_code_attempt')
+			// O /v2/register nativo carrega os mesmos sinais anti-abuso do /v2/code
+			// (gpia + envelope WASafe + fingerprint) — captura ao vivo 2026-11-14.
+			// `flowEnvironment` fabrica/injeta gpia e envelope como no requestCode.
+			const registerEnvironment = flowEnvironment(input.environment ?? options.environment) ?? {}
 			const request = buildNativeAndroidRegisterRequest(common, {
 				...input,
-				authResponse: input.authResponse ?? pendingAuthChallenge
+				authResponse: input.authResponse ?? pendingAuthChallenge,
+				environment: registerEnvironment
 			})
 			const registerStartedAt = Date.now()
 			const http = await client(wireRequest(request))

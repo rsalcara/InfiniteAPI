@@ -33,9 +33,20 @@ export type NativeAndroidRegistrationBridgeContext = {
 export type NativeAndroidRegistrationBridgeAttestation = {
 	/** Official bridge attestation copied verbatim to the HTTP Authorization header. */
 	authorization: string
-	/** Optional bridge-produced body override. When absent the motor uses its own protocol body. */
+	/**
+	 * Optional bridge-produced body override — LAB ONLY (frida inside the
+	 * emulated W4B). Production never uses it: the relay provider
+	 * (`native-android-registration-relay-provider`) seals the `ENC=` envelope
+	 * in the motor and the device signs only `payloadToSign`; the relay returns
+	 * no body and no `apkResponse`. Nothing that can run in the motor may live
+	 * on the bridge side.
+	 */
 	body?: string
-	/** When the bridge executed the HTTP request inside the APK, this carries the response. */
+	/**
+	 * When the bridge executed the HTTP request inside the APK, this carries the
+	 * response — LAB ONLY (same boundary as `body`): the production Connector
+	 * never makes registration HTTP calls; the motor's own client does.
+	 */
 	apkResponse?: { status: number; body: string }
 	/** Official client User-Agent for the wire. When absent the client sends none. */
 	userAgent?: string

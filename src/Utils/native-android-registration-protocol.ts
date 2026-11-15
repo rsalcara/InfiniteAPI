@@ -127,6 +127,21 @@ export type NativeAndroidRequestCodeEnvironment = {
 	offline_ab?: string
 	/** `TelephonyManager.getNetworkOperatorName()` (observed `T-Mobile`). */
 	network_operator_name?: string
+	/** `TelephonyManager.getSimOperatorName()` — /v2/register (observed `T-Mobile`). */
+	sim_operator_name?: string
+	/** Passkey onboarding state on /v2/register (observed `not_attempted`). */
+	passkey_login_status?: string
+	/** `Build.VERSION.DEVICE_INITIAL_SDK_INT` — /v2/register (observed `34`). */
+	first_api_level?: number
+	/** Number-entry flag on /v2/register (observed `1`). */
+	entered?: 0 | 1
+	/** Play Store presence on /v2/register (observed `true`). */
+	has_play_store?: boolean
+	/**
+	 * Business verified-name cert (`vname` protobuf, base64) — /v2/register,
+	 * business only. The caller supplies the exact wire value; absent otherwise.
+	 */
+	vname?: string
 	/** System-owned installation state; diagnostic only and never serialized. */
 	installer_package?: string
 	package_source?: 'store' | 'local_file' | 'downloaded_file' | 'other' | 'unspecified' | `unknown_${number}`
@@ -198,6 +213,7 @@ export type NativeAndroidRegisterInput = {
 	context?: string
 	method?: string
 	advertisingId?: string
+	environment?: NativeAndroidRequestCodeEnvironment
 }
 
 export type NativeAndroidSecurityInput = {
@@ -504,6 +520,11 @@ export const buildNativeAndroidRegOnboardAbpropRequest = (
 	builder.requiredString('lc', common.country)
 	builder.requiredString('lg', common.language)
 	builder.requiredString('in', common.nationalNumber)
+	// Captura ao vivo (w4b 2.26.45.4, native WaMsysRequest:1, 2026-11-14): NENHUMA
+	// rota de registro carrega `platform`/`release_channel` — nem selado no ENC,
+	// nem plaintext. O corpo é só o envelope `ENC=`(+`H=`). Enviar `platform` faz
+	// o servidor responder `blocked`/`bad_param`. (O append plaintext que existia
+	// no native-client foi removido — ver D1.)
 
 	return { endpoint: '/v2/reg_onboard_abprop', body: builder.toString(), registrationType: common.registrationType }
 }
@@ -697,15 +718,74 @@ export const buildNativeAndroidRegisterRequest = (
 	common: NativeAndroidRegistrationCommon,
 	input: NativeAndroidRegisterInput
 ): NativeAndroidRegistrationRequest => {
+	// Field set/order from the live NATIVE /v2/register capture (w4b 2.26.45.4,
+	// WaMsysRequest:1, 2026-11-14: 50 fields, status:ok → cert+lid). The native
+	// register is NOT the lean key-only body the Kotlin path sends — it carries
+	// the same anti-abuse signals as /v2/code: `gpia`, the full WASafe envelope
+	// (`_gs/_gg/_gp/_gi/_ge/_ga`) and the device fingerprint. The APK serializer
+	// omits empty map values, so runtime fields the caller does not supply stay
+	// absent. Order is the observed wire order (code first, lc last); it has no
+	// server-side meaning (the body decrypts to a map) but is kept for fidelity.
 	const builder = new RegistrationRequestBuilder()
-	addCommonParams(builder, common)
+	const environment: NativeAndroidRequestCodeEnvironment = { ...(input.environment ?? {}) }
 	builder.requiredString('code', input.code)
+	builder.optionalString('advertising_id', input.advertisingId)
+	builder.requiredPercentEncoded('backup_token', common.backupToken)
+	addEnvironmentField(builder, environment, '_gs')
+	addEnvironmentField(builder, environment, 'sim_mnc')
+	builder.requiredPercentEncoded('id', common.identityId)
+	addEnvironmentField(builder, environment, 'device_ram')
+	addEnvironmentField(builder, environment, 'db')
+	addEnvironmentField(builder, environment, '_gg')
+	addEnvironmentField(builder, environment, 'sim_operator_name')
+	addEnvironmentField(builder, environment, 'passkey_login_status')
+	builder.requiredString('lg', common.language)
+	addEnvironmentField(builder, environment, 'rc')
+	addEnvironmentField(builder, environment, 'vname')
+	addEnvironmentField(builder, environment, 'network_radio_type')
+	addEnvironmentField(builder, environment, 'pid')
+	addEnvironmentField(builder, environment, '_ge')
+	addEnvironmentField(builder, environment, 'gpia')
+	addEnvironmentField(builder, environment, 'cellular_strength')
+	addEnvironmentField(builder, environment, 'network_operator_name')
+	addEnvironmentField(builder, environment, 'mcc')
+	addEnvironmentField(builder, environment, '_gp')
+	addEnvironmentField(builder, environment, 'mnc')
+	builder.requiredBase64('e_skey_id', common.keyBundle.e_skey_id)
+	addEnvironmentField(builder, environment, 'first_api_level')
+	addEnvironmentField(builder, environment, 'entered')
+	addEnvironmentField(builder, environment, 'hasinrc')
+	addEnvironmentField(builder, environment, 'aid')
+	builder.uuid('access_session_id', common.accessSessionId)
+	addEnvironmentField(builder, environment, 'sim_mcc')
+	addEnvironmentField(builder, environment, 'roaming_type')
+	addEnvironmentField(builder, environment, 'mistyped')
+	addEnvironmentField(builder, environment, 'airplane_mode_type')
+	addEnvironmentField(builder, environment, 'has_play_store')
+	addEnvironmentField(builder, environment, 'sim_type')
+	builder.requiredBase64('e_ident', common.keyBundle.e_ident)
+	builder.requiredBase64('e_skey_sig', common.keyBundle.e_skey_sig)
+	// A09 writes cc/in only when userType != WA_TWO_FA_CONTACT_POINT.
+	if (common.registrationType !== 1) builder.requiredString('in', common.nationalNumber)
+	builder.uuid('expid', common.expirationId)
+	addEnvironmentField(builder, environment, 'simnum')
+	if (common.registrationType !== 1) builder.requiredString('cc', common.countryCallingCode)
+	builder.requiredBase64('e_skey_val', common.keyBundle.e_skey_val)
+	builder.requiredBase64('authkey', common.keyBundle.authkey)
+	builder.requiredBase64('e_keytype', common.keyBundle.e_keytype)
+	builder.requiredBase64('e_regid', common.keyBundle.e_regid)
+	addEnvironmentField(builder, environment, '_gi')
+	addEnvironmentField(builder, environment, 'client_metrics')
+	builder.requiredString('fdid', common.fingerprintDeviceId)
+	addEnvironmentField(builder, environment, '_ga')
+	builder.requiredString('lc', common.country)
+	// auth_response/context/method/login/type: 2FA/challenge echo and type-1
+	// contact-point fields. Absent from the no-2FA primary capture; serialized
+	// only when the caller supplies them (each write skips undefined/null).
 	builder.base64('auth_response', input.authResponse)
 	builder.optionalString('context', input.context)
 	builder.optionalString('method', input.method)
-	builder.optionalString('advertising_id', input.advertisingId)
 	addLoginAndType(builder, common)
-	addKeyBundle(builder, common.keyBundle)
 
 	return { endpoint: '/v2/register', body: builder.toString(), registrationType: common.registrationType }
 }

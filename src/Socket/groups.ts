@@ -29,6 +29,7 @@ import {
 	jidNormalizedUser
 } from '../WABinary'
 import { makeChatsSocket } from './chats'
+import { createLidPnFetcher } from './lid-pn-fetch'
 
 export const makeGroupsSocket = (config: SocketConfig) => {
 	const sock = makeChatsSocket(config)
@@ -36,6 +37,7 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 	const { signalRepository } = sock
 	const { logger } = config
 	const tcTokenBucketPolicy = resolveTcTokenBucketPolicy(config.transportProfile, config.tcTokenAbProps)
+	const fetchPNsForLIDs = createLidPnFetcher({ query, generateMessageTag, logger })
 	const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping)
 	const getPNForLID = signalRepository.lidMapping.getPNForLID.bind(signalRepository.lidMapping)
 	const buildPrivacyParticipantNodes = async (participants: string[]): Promise<BinaryNode[]> => {
@@ -81,27 +83,60 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		)
 	}
 
+	/** Upper bound of LIDs one metadata call will actively resolve. */
+	const MAX_PN_FETCH_PER_METADATA = 500
+
+	/**
+	 * Participants whose LID has no known pair. Community groups hide the number,
+	 * so `phone_number` is absent and the local map has nothing; the server only
+	 * answers when the LID is a recipient it must address (broadcast list).
+	 */
+	const resolveParticipantLidToPn = async (participants: GroupParticipant[]): Promise<void> => {
+		const lidMapping = signalRepository.lidMapping
+		const pending: GroupParticipant[] = []
+
+		// Resolve all participant LIDs in parallel for better performance on large groups
+		await Promise.all(
+			participants.map(async p => {
+				if (!isLidUser(p.id)) return
+				if (p.phoneNumber) {
+					p.lid = p.id
+					p.id = p.phoneNumber
+					return
+				}
+
+				const resolved = await resolveLidToPn(p.id, lidMapping, logger)
+				if (resolved && resolved !== p.id) {
+					p.lid = p.id
+					p.id = resolved
+					return
+				}
+
+				pending.push(p)
+			})
+		)
+
+		if (pending.length === 0) return
+		const lids = [...new Set(pending.map(p => p.id))].slice(0, MAX_PN_FETCH_PER_METADATA)
+		const { pairs } = await fetchPNsForLIDs(lids)
+		if (pairs.length === 0) return
+
+		await lidMapping.storeLIDPNMappings(pairs)
+		const byLid = new Map(pairs.map(pair => [jidNormalizedUser(pair.lid), pair.pn]))
+		for (const p of pending) {
+			const pn = byLid.get(jidNormalizedUser(p.id))
+			if (pn) {
+				p.lid = p.id
+				p.id = pn
+			}
+		}
+	}
+
 	/** Normalize group metadata participant IDs from LID to PN */
 	const normalizeGroupMetadata = async (metadata: GroupMetadata): Promise<GroupMetadata> => {
 		const lidMapping = signalRepository.lidMapping
 
-		// Resolve all participant LIDs in parallel for better performance on large groups
-		await Promise.all(
-			metadata.participants.map(async p => {
-				if (isLidUser(p.id)) {
-					if (p.phoneNumber) {
-						p.lid = p.id
-						p.id = p.phoneNumber
-					} else {
-						const resolved = await resolveLidToPn(p.id, lidMapping, logger)
-						if (resolved && resolved !== p.id) {
-							p.lid = p.id
-							p.id = resolved
-						}
-					}
-				}
-			})
-		)
+		await resolveParticipantLidToPn(metadata.participants)
 
 		// Normalize owner/subjectOwner if LID (parallel)
 		const [resolvedOwner, resolvedSubjectOwner] = await Promise.all([
@@ -223,6 +258,8 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 	return {
 		...sock,
 		groupMetadata,
+		/** Actively asks the server for the PN behind LIDs (throwaway broadcast list). */
+		fetchPNsForLIDs,
 		groupCreate: async (subject: string, participants: string[]) => {
 			const key = generateMessageIDV2()
 			const participantNodes = await buildPrivacyParticipantNodes(participants)

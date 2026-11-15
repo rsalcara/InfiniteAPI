@@ -157,7 +157,7 @@ describe('native android registration relay provider', () => {
 		})
 		const fromDevice = await withDevice(CONSUMER_CONTEXT)
 		// Real hardware from the device, variant version/platform from the motor.
-		expect(fromDevice.userAgent).toBe('WhatsApp/2.26.40.7 Android/16 Device/Xiaomi-25078PC3EG')
+		expect(fromDevice.userAgent).toBe('WhatsApp/2.26.45.9 Android/16 Device/Xiaomi-25078PC3EG')
 		expect(fromDevice.deviceProfile).toEqual({
 			manufacturer: 'Xiaomi',
 			model: '25078PC3EG',
@@ -181,7 +181,7 @@ describe('native android registration relay provider', () => {
 			fetch: makeFetch({}, calls)
 		})
 		const raffled = await withoutDeviceProfile(CONTEXT)
-		expect(raffled.userAgent).toBe('WhatsApp/2.26.40.73 SMBA/16 Device/samsung-SM-S948B')
+		expect(raffled.userAgent).toBe('WhatsApp/2.26.44.72 SMBA/16 Device/samsung-SM-S948B')
 
 		const bare = createNativeAndroidRegistrationRelayProvider({
 			url: 'https://api.example.com',
@@ -197,7 +197,7 @@ describe('native android registration relay provider', () => {
 			fetch: makeFetch({ json: proof => ({ ...proof, userAgent: withDeviceFields(proof).userAgent }) }, calls)
 		})
 		const lastResort = await onlyString(CONSUMER_CONTEXT)
-		expect(consumerBare.userAgent).toBe('WhatsApp/2.26.40.7 Android/16 Device/Xiaomi-25078PC3EG')
+		expect(consumerBare.userAgent).toBe('WhatsApp/2.26.45.9 Android/16 Device/Xiaomi-25078PC3EG')
 		expect(lastResort.userAgent).toBe('WhatsApp/2.26.40.73 SMBA/16 Device/Xiaomi-25078PC3EG')
 	})
 

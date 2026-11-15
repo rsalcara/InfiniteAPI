@@ -211,7 +211,12 @@ describe('native_android registration flow', () => {
 		expect(contexts[0]!.registrationType).toBeUndefined()
 
 		const verified = await flow.verifyCode({ code: '123456' })
-		expect(verified.request.body).toContain('&code=123456&')
+		// Native /v2/register (capture 2026-11-14): `code` abre o corpo.
+		expect(verified.request.body.startsWith('code=123456&')).toBe(true)
+		// O register nativo carrega o envelope WASafe como o /v2/code.
+		expect(verified.request.body).toContain('&_gg=')
+		expect(verified.request.body).toContain('&_gi=')
+		expect(verified.request.body).toContain('&_gs=')
 		// The /v2/code auth challenge is echoed as auth_response, 1:1 with the APK.
 		expect(verified.request.body).toContain('&auth_response=Cgs')
 		expect(contexts[1]).toMatchObject({ endpoint: '/v2/register', body: verified.request.body })
@@ -333,11 +338,16 @@ describe('native_android registration flow', () => {
 			'https://registration.lab.invalid/v2/code'
 		])
 
-		// abprop = the native "common" map: rc first, in last, never `platform`.
+		// abprop = the native "common" map: rc first, `in` last in the plain
+		// query. Nenhum `platform`/`release_channel` no fio (captura ao vivo
+		// 2026-11-14, native WaMsysRequest:1: o corpo é só ENC=/H= e nenhuma
+		// rota de registro carrega esses campos; com `platform` o servidor
+		// respondeu `blocked`).
 		const abprop = calls[0]!.body
 		expect(abprop.startsWith('rc=')).toBe(true)
 		expect(abprop.endsWith(`in=${COMMON.nationalNumber}`)).toBe(true)
 		expect(abprop).not.toContain('platform=')
+		expect(abprop).not.toContain('release_channel=')
 		expect(abprop).toContain(`fdid=${COMMON.fingerprintDeviceId}`)
 		expect(abprop).toContain('lc=BR&lg=pt')
 
@@ -390,6 +400,8 @@ describe('native_android registration flow self-computed token', () => {
 		createNativeAndroidRegistrationFlow({
 			skipOnboarding: true,
 			skipFunnel: true,
+			// Perfil de referência (whalibmob): sem envelope WASafe.
+			wasafeEnvelope: 'off',
 			common: { ...COMMON, nationalNumber: '1531997072' },
 			...options,
 			attestationProvider: async context => ({ authorization: 'Native attestation', body: context.body }),
@@ -680,12 +692,12 @@ describe('native_android registration attested device identity (audit gap D)', (
 
 		const uaFor = (endpoint: string) => userAgents.filter(entry => entry.endpoint === endpoint).map(entry => entry.ua)
 		// `session_start` fires before any attestation: the persisted profile.
-		expect(uaFor('/v2/pre_pn_client_log')).toEqual(['WhatsApp/2.26.40.73 SMBA/14 Device/Xiaomi-23127PN0CC'])
+		expect(uaFor('/v2/pre_pn_client_log')).toEqual(['WhatsApp/2.26.44.72 SMBA/14 Device/Xiaomi-23127PN0CC'])
 		// Every funnel event after the first attestation names the TEE hardware.
 		const clientLogs = uaFor('/v2/client_log')
 		expect(clientLogs.length).toBeGreaterThan(0)
 		for (const ua of clientLogs) {
-			expect(ua).toBe('WhatsApp/2.26.40.73 SMBA/16 Device/Xiaomi-25078PC3EG')
+			expect(ua).toBe('WhatsApp/2.26.44.72 SMBA/16 Device/Xiaomi-25078PC3EG')
 		}
 	})
 })
@@ -931,6 +943,8 @@ describe('native_android registration unattested profile (whalibmob default)', (
 		createNativeAndroidRegistrationFlow({
 			attestationProfile: 'unattested',
 			skipFunnel: true,
+			// Perfil de referência (whalibmob): sem envelope WASafe.
+			wasafeEnvelope: 'off',
 			common: COMMON,
 			nativeIdentity: { device: DEVICE },
 			http: { baseUrl: 'https://registration.lab.invalid', fetch: wireRecording(calls) },

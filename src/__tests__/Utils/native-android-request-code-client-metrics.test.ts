@@ -88,7 +88,11 @@ describe('/v2/code client_metrics no fio', () => {
 		const second = makeFlow()
 		await first.flow.requestCode({ method: 'sms', token: 'fixture-token' })
 		await second.flow.requestCode({ method: 'sms', token: 'fixture-token', attempts: 5 })
-		const mask = (body: string | undefined) => body?.replace(/client_metrics=[^&]*/, 'client_metrics=X')
+		// O envelope WASafe (_gs/_gp/_gg/_gi) e o _ga carregam aleatoriedade por
+		// requisição (KEM efêmero), então diferem entre dois flows mesmo sem mudar
+		// a tentativa; mascaramos junto com client_metrics para isolar que SÓ o
+		// valor de client_metrics muda — e o resto do corpo fica na mesma posição.
+		const mask = (body: string | undefined) => body?.replace(/(client_metrics|_gs|_gp|_gg|_gi|_ga)=[^&]*/g, '$1=X')
 		expect(mask(second.bodies[0])).toBe(mask(first.bodies[0]))
 		expect(JSON.parse(wireMetrics(second.bodies[0])!).attempts).toBe(5)
 	})

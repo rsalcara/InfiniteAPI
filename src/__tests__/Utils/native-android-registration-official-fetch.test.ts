@@ -52,7 +52,7 @@ describe('native android registration official fetch (proxy agent)', () => {
 		const officialFetch = createNativeAndroidRegistrationOfficialFetch({ agent })
 		const response = await officialFetch(`${baseUrl}/v2/code`, {
 			method: 'POST',
-			headers: { 'user-agent': 'WhatsApp/2.26.40.73 SMBA/14 Device/test-test' },
+			headers: { 'user-agent': 'WhatsApp/2.26.44.72 SMBA/14 Device/test-test' },
 			body: 'cc=55&in=9999999999'
 		})
 		expect(response.status).toBe(200)

@@ -39,6 +39,16 @@ export type {
 } from './native-android-registration-bridge-provider'
 export { createNativeAndroidRegistrationRelayProvider } from './native-android-registration-relay-provider'
 export type { NativeAndroidRegistrationRelayProviderConfig } from './native-android-registration-relay-provider'
+export { createNativeAndroidRegistrationDeviceAttestationProvider } from './native-android-registration-device-attestation'
+export type {
+	NativeAndroidRegistrationDeviceAttestationOptions,
+	NativeAndroidRegistrationDeviceSigner
+} from './native-android-registration-device-attestation'
+export { createNativeAndroidRegistrationSoftwareSigner } from './native-android-registration-software-signer'
+export type {
+	NativeAndroidSoftwareSigner,
+	NativeAndroidSoftwareSignerOptions
+} from './native-android-registration-software-signer'
 export * from './native-android-registration-keys'
 export * from './native-android-registration-protocol'
 export {
