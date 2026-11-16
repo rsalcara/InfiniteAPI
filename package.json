@@ -91,7 +91,7 @@
 		"tsx": "^4.23.15",
 		"typedoc": "^0.28.20",
 		"typedoc-plugin-markdown": "^4.14.1",
-		"typescript": "^5.9.3"
+		"typescript": "^6.0.3"
 	},
 	"peerDependencies": {
 		"@roamhq/wrtc": ">=0.8.0 <0.11.0",
