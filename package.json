@@ -43,7 +43,7 @@
 		"update:version": "tsx ./scripts/update-version.ts"
 	},
 	"dependencies": {
-		"@cacheable/node-cache": "^2.0.1",
+		"@cacheable/node-cache": "^3.1.1",
 		"@hapi/boom": "^10.0.1",
 		"async-mutex": "^0.5.0",
 		"fflate": "^0.8.3",

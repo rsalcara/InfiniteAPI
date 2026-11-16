@@ -400,18 +400,18 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@cacheable/node-cache@npm:^2.0.1":
-  version: 2.0.1
-  resolution: "@cacheable/node-cache@npm:2.0.1"
+"@cacheable/node-cache@npm:^3.1.1":
+  version: 3.1.1
+  resolution: "@cacheable/node-cache@npm:3.1.1"
   dependencies:
-    "@cacheable/utils": "npm:^2.3.3"
-    hookified: "npm:^1.15.0"
-    keyv: "npm:^5.5.5"
-  checksum: 10c0/cf976ecbadabbf03b2a21dc80542c3437f557077f6db6a7982c7096b2a8b4d2c40564faad2f9b9be4f5e07ab8843769233f28235f5c383fd2da95f7efb7e96da
+    "@cacheable/utils": "npm:^2.5.0"
+    hookified: "npm:^2.1.0"
+    keyv: "npm:^5.6.0"
+  checksum: 10c0/34000715d13f97a0146b3e3acd52b3c068646e85aa8e56e4a5d200e08c0aca537f4219c5ce94b3723a5ed7fbe9f7ac5e8015acf32fc38e6b03a4a1bb7cb5b093
   languageName: node
   linkType: hard
 
-"@cacheable/utils@npm:^2.3.3, @cacheable/utils@npm:^2.5.0":
+"@cacheable/utils@npm:^2.5.0":
   version: 2.5.0
   resolution: "@cacheable/utils@npm:2.5.0"
   dependencies:
@@ -3062,7 +3062,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "baileys@workspace:."
   dependencies:
-    "@cacheable/node-cache": "npm:^2.0.1"
+    "@cacheable/node-cache": "npm:^3.1.1"
     "@eslint/eslintrc": "npm:^3.3.7"
     "@eslint/js": "npm:^10.0.1"
     "@hapi/boom": "npm:^10.0.1"
@@ -4820,7 +4820,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"hookified@npm:^2.1.1":
+"hookified@npm:^2.1.0, hookified@npm:^2.1.1":
   version: 2.2.0
   resolution: "hookified@npm:2.2.0"
   checksum: 10c0/7017d2b66945490293a5aba239e7b39f39071dd940fa019348c7ffea92b91b8c267853c4c51680ed0f3687b33352582fa4d2cff6dd4c5a1c5c44b037276f07aa
@@ -5832,7 +5832,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"keyv@npm:^5.5.5, keyv@npm:^5.6.0":
+"keyv@npm:^5.6.0":
   version: 5.6.0
   resolution: "keyv@npm:5.6.0"
   dependencies:
