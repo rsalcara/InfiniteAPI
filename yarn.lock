@@ -3087,7 +3087,7 @@ __metadata:
     jiti: "npm:^2.7.0"
     json: "npm:^11.0.0"
     libsignal: "npm:^6.0.0"
-    link-preview-js: "npm:^4.0.0"
+    link-preview-js: "npm:^6.0.0"
     lru-cache: "npm:^11.5.3"
     music-metadata: "npm:^12.5.0"
     open: "npm:^11.0.4"
@@ -3113,7 +3113,7 @@ __metadata:
     audio-decode: ^2.2.3
     better-sqlite3: ^11.0.0 || ^12.0.0 || ^13.0.0
     jimp: ^1.6.0
-    link-preview-js: ^4.0.0
+    link-preview-js: ^6.0.0
     qrcode-terminal: ^0.12.0
     sharp: "*"
   peerDependenciesMeta:
@@ -5884,12 +5884,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"link-preview-js@npm:^4.0.0":
-  version: 4.0.0
-  resolution: "link-preview-js@npm:4.0.0"
+"link-preview-js@npm:^6.0.0":
+  version: 6.0.0
+  resolution: "link-preview-js@npm:6.0.0"
   dependencies:
     cheerio: "npm:1.0.0-rc.11"
-  checksum: 10c0/075435763245cff2d185dc526f09028c98e4d9e0b822a45975f12c670e3465bdb34701f33b059fd2e9a312edfd3336c36a1378f1765232677b11dc354f58a60d
+    undici: "npm:^8.6.0"
+  checksum: 10c0/872d77d0d5bc92b03b6b38322466ceccbe2e871b0bafd708734bed64a50001394d8acb7bca3fef89dcd0b4de17dc1e51358eb57f69b209bc5883222d51b7c431
   languageName: node
   linkType: hard
 
@@ -7987,7 +7988,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"undici@npm:^8.4.1":
+"undici@npm:^8.4.1, undici@npm:^8.6.0":
   version: 8.12.4
   resolution: "undici@npm:8.12.4"
   checksum: 10c0/2a83590ce3347ca4e8fb83917bd7ad1d0bcb72ecb6d1a5066f01a89b4941becac569412aa27d7318119ea1a20d217018cce535f8eeed3c1b307d87426f96cfe3
