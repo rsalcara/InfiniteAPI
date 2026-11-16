@@ -422,9 +422,12 @@ class NodeSqliteDatabaseAdapter implements SqliteDatabase {
 		// throw ERR_OUT_OF_RANGE, while better-sqlite3 returns an imprecise
 		// number. Reading every integer as BigInt costs an allocation per
 		// column, so BigInt mode is enabled per statement only after the first
-		// out-of-range read, and that read is repeated. Only reads are ever
-		// repeated: run() never reads a column, and node:sqlite returns an
-		// imprecise lastInsertRowid instead of throwing.
+		// out-of-range read, and that read is repeated. run() never reads a
+		// column, but node:sqlite >= 26 throws the same ERR_OUT_OF_RANGE when
+		// materialising a lastInsertRowid beyond MAX_SAFE_INTEGER (earlier
+		// releases returned it imprecisely); because the write has already been
+		// applied by then, run() recovers the counters from the connection
+		// instead of repeating itself.
 		let readsBigInts = false
 		const enableBigIntReads = (): void => {
 			if (readsBigInts || !statement.setReadBigInts) return
@@ -497,6 +500,29 @@ class NodeSqliteDatabaseAdapter implements SqliteDatabase {
 					lastInsertRowid: Number(result.lastInsertRowid)
 				}
 			} catch (error) {
+				// node:sqlite >= 26 throws ERR_OUT_OF_RANGE from run() once the
+				// affected lastInsertRowid exceeds Number.MAX_SAFE_INTEGER, after
+				// the write has already been applied. Re-running would apply it
+				// twice, so read the counters back from the connection as BigInt
+				// and switch this statement to BigInt reads for later run() calls.
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				if (!readsBigInts && statement.setReadBigInts && (error as any)?.code === 'ERR_OUT_OF_RANGE') {
+					enableBigIntReads()
+					try {
+						const counters = this.database.prepare(
+							'SELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid'
+						)
+						counters.setReadBigInts?.(true)
+						const row = counters.get() as { changes: bigint; lastInsertRowid: bigint }
+						return {
+							changes: Number(row.changes),
+							lastInsertRowid: Number(row.lastInsertRowid)
+						}
+					} catch (recoveryError) {
+						throw translateSqliteError(recoveryError)
+					}
+				}
+
 				throw translateSqliteError(error)
 			}
 		}

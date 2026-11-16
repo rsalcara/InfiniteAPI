@@ -16,7 +16,7 @@ import * as os from 'os'
 import * as path from 'path'
 import { fileURLToPath } from 'url'
 import * as vm from 'vm'
-import { parentPort, type TransferListItem, workerData } from 'worker_threads'
+import { parentPort, type Transferable, workerData } from 'worker_threads'
 
 // NOTE: tsc-esm-fix runs a global `replace(/_wbFilename/g, ...)` and
 // `replace(/_wbDirname/g, ...)` on the compiled .js, intending to translate
@@ -199,7 +199,7 @@ interface WorkerGlobal {
 	__d: (name: string, deps: string[] | Function, factory?: Function, flags?: unknown) => void
 	__r: (name: string) => ModuleExports
 	importScripts: (...urls: string[]) => void
-	postMessage: (data: unknown, transfer?: readonly TransferListItem[]) => void
+	postMessage: (data: unknown, transfer?: readonly Transferable[]) => void
 	addEventListener: (type: string, handler: WorkerMessageEventHandler) => void
 	self: WorkerGlobal
 	window?: unknown
@@ -684,8 +684,11 @@ if (typeof global.location === 'undefined') {
 	}
 }
 
-global.postMessage = function (data: unknown, transfer?: readonly TransferListItem[]): void {
-	if (parentPort) parentPort.postMessage(data, transfer)
+global.postMessage = function (data: unknown, transfer?: readonly Transferable[]): void {
+	if (parentPort) {
+		if (transfer) parentPort.postMessage(data, [...transfer])
+		else parentPort.postMessage(data)
+	}
 }
 
 const messageListeners: Array<WorkerMessageEventHandler> = []
@@ -769,10 +772,10 @@ class WorkerSyncedMessagePort {
 		}
 	}
 
-	postMessage(data: unknown, transfer?: readonly TransferListItem[]): void {
+	postMessage(data: unknown, transfer?: readonly Transferable[]): void {
 		this.onPostMessage.call(data)
 		if (parentPort) {
-			if (transfer) parentPort.postMessage(data, transfer)
+			if (transfer) parentPort.postMessage(data, [...transfer])
 			else parentPort.postMessage(data)
 		}
 	}

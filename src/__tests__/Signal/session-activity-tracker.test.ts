@@ -102,7 +102,7 @@ describe('SessionActivityTracker', () => {
 			const diskTimestamp = Date.now() - 10000
 
 			// @ts-ignore
-			mockKeys.get.mockResolvedValue({
+			;(mockKeys.get as any).mockResolvedValue({
 				'session-activity:5511999999999@s.whatsapp.net': {
 					lastActivityAt: diskTimestamp,
 					createdAt: diskTimestamp
@@ -119,7 +119,7 @@ describe('SessionActivityTracker', () => {
 			const tracker = makeSessionActivityTracker(mockKeys, logger, config)
 
 			// @ts-ignore
-			mockKeys.get.mockResolvedValue({})
+			;(mockKeys.get as any).mockResolvedValue({})
 
 			const lastActivity = await tracker.getLastActivity('nonexistent@s.whatsapp.net')
 			expect(lastActivity).toBeUndefined()
@@ -154,7 +154,7 @@ describe('SessionActivityTracker', () => {
 
 			// Simulate disk data
 			// @ts-ignore
-			mockKeys.get.mockResolvedValue({
+			;(mockKeys.get as any).mockResolvedValue({
 				'session-activity:5511999999999@s.whatsapp.net': {
 					lastActivityAt: now - 10000,
 					createdAt: now - 20000
@@ -185,7 +185,7 @@ describe('SessionActivityTracker', () => {
 
 			// Simulate old disk data
 			// @ts-ignore
-			mockKeys.get.mockResolvedValue({
+			;(mockKeys.get as any).mockResolvedValue({
 				[`session-activity:${jid}`]: {
 					lastActivityAt: diskTimestamp,
 					createdAt: diskTimestamp

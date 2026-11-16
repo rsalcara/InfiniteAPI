@@ -71,7 +71,7 @@ const endpointKey = (endpoint: NativeConnectionCandidate) =>
 	`${endpoint.sequenceStep || 0}|${endpoint.source || 'configured'}|${(endpoint.connectHosts || [endpoint.connectHost]).join(',').toLowerCase()}|${endpoint.host.toLowerCase()}|${endpoint.port}`
 
 const normalizeUnique = (seen: Set<string>, endpoint: NativeConnectionCandidate | undefined) => {
-	if (!endpoint || !endpoint.host || !endpoint.connectHost || !validPort(endpoint.port)) return
+	if (!endpoint?.host || !endpoint.connectHost || !validPort(endpoint.port)) return
 	const normalized = {
 		...endpoint,
 		host: normalizeHost(endpoint.host),

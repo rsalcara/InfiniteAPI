@@ -12,7 +12,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as vm from 'node:vm'
-import { type TransferListItem, Worker } from 'node:worker_threads'
+import { type Transferable, Worker } from 'node:worker_threads'
 
 const voipStorageDir = (): string => path.join(os.tmpdir(), 'voip')
 
@@ -275,7 +275,7 @@ type ErrorLike = { name?: string; message?: string } | null | undefined
 
 /** Subset of a Node `Worker` (or a web-style worker) wrapped by the port. */
 type PortWorker = {
-	postMessage(message: unknown, transferList?: readonly TransferListItem[]): void
+	postMessage(message: unknown, transferList?: readonly Transferable[]): void
 	terminate(): Promise<number> | void
 	on?(event: 'message' | 'error', listener: (data: WorkerMessage) => void): unknown
 	addEventListener?(event: 'message', listener: (event: { data?: WorkerMessage } | null | undefined) => void): unknown
@@ -381,7 +381,7 @@ class NodeWorkerMessagePort {
 		}
 	}
 
-	postMessage = (msg: WorkerMessage | null | undefined, transferList?: readonly TransferListItem[]): void => {
+	postMessage = (msg: WorkerMessage | null | undefined, transferList?: readonly Transferable[]): void => {
 		const out = msg && typeof msg === 'object' && msg.cmd && !msg.type ? { ...msg, type: 'cmd' } : msg
 		this.#worker.postMessage(out, transferList)
 	}

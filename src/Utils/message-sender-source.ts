@@ -81,7 +81,7 @@ export const classifyProtocolMessageSenderSource = ({
 	currentTransportProfile
 }: ClassifyProtocolSenderOptions): MessageSenderSource => {
 	const author = jidDecode(authorJid)
-	if (!author || !author.user || !USER_JID_SERVERS.has(author.server)) return unknownSenderSource()
+	if (!author?.user || !USER_JID_SERVERS.has(author.server)) return unknownSenderSource()
 	if (author.user === 'server' || author.user === '0') return unknownSenderSource()
 
 	const deviceId = explicitDeviceId(authorJid)

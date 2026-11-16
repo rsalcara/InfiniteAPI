@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - node-version: 20.x
+          - node-version: 24.x
             sqlite-driver: better-sqlite3
           - node-version: 22.x
             sqlite-driver: node
@@ -28,8 +28,8 @@ jobs:
     # Measured on PR #53 (a74e083797): the 22.x node job took 9m37s (Jest
     # 553 s, 265 suites) and the 22.x better-sqlite3 job was cancelled at the
     # old 10-minute limit with 229 of 268 suites done and none failed (about
-    # 11 minutes projected); the 20.x job took 6m28s. 20 minutes leaves about
-    # 80% over the slowest job instead of none.
+    # 11 minutes projected). The 20.x leg was since replaced by 24.x; 20
+    # minutes leaves about 80% over the slowest (22.x better-sqlite3) job.
     timeout-minutes: 20
 
     steps:

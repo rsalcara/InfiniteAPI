@@ -934,7 +934,7 @@ describe('TcpSocketClient', () => {
 
 	it('carries arbitrary binary chunks without WebSocket framing', async () => {
 		const server = net.createServer(socket => {
-			socket.once('data', data => socket.write(Buffer.concat([Buffer.from([0xaa]), data])))
+			socket.once('data', data => socket.write(Buffer.concat([Buffer.from([0xaa]), data as unknown as Uint8Array])))
 		})
 		await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
 		const address = server.address()

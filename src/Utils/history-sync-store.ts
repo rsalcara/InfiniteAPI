@@ -369,7 +369,7 @@ export class FileHistorySyncStore implements HistorySyncStore {
 	async markPostCommitCompleted(messageId: string, completedAt = Date.now()): Promise<void> {
 		await this.mutate(() => {
 			const job = this.state.jobs[messageId]
-			if (!job || job.state !== 'committed') {
+			if (job?.state !== 'committed') {
 				throw new Error(`history sync committed job not found: ${messageId}`)
 			}
 
