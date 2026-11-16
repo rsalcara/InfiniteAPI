@@ -120,8 +120,7 @@ describe('wa.db migration v1 — wa_contacts.username', () => {
 		)
 
 		const byUsername = db.prepare('SELECT jid FROM wa_contacts WHERE username = ?').get('tuoli') as
-			| { jid: string }
-			| undefined
+			{ jid: string } | undefined
 		expect(byUsername?.jid).toBe('5511999999991@s.whatsapp.net')
 
 		const nullRow = db

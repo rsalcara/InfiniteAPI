@@ -99,8 +99,7 @@ const fixture = async (driver: SqliteDriverName, multi: boolean) => {
 	const guardOf = (key: string) =>
 		(
 			db.prepare('SELECT guard_released FROM inbound_decrypt_journal WHERE journal_key = ?').get(key) as
-				| { guard_released: number | bigint }
-				| undefined
+				{ guard_released: number | bigint } | undefined
 		)?.guard_released
 	const rows = () =>
 		Number((db.prepare('SELECT COUNT(*) AS n FROM inbound_decrypt_journal').get() as { n: number | bigint }).n)

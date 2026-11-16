@@ -34,8 +34,7 @@ import processMessage, * as processMessageModule from '../../Utils/process-messa
 const { LocationBackend } = locationModule
 /** Present once deletions reach location.db (R13-R3-04); looked up so the file also runs on earlier revisions. */
 const linkLocationToDeletes = (locationModule as Record<string, unknown>).endLocationSharesOnMessageDelete as
-	| ((store: MessageStoreBackend, locations: InstanceType<typeof LocationBackend>) => () => void)
-	| undefined
+	((store: MessageStoreBackend, locations: InstanceType<typeof LocationBackend>) => () => void) | undefined
 /** Present once the send side picks edit="8" by the admin-revoke chats (R15-R3-03); looked up like the hook above. */
 const getRevokeStanzaEdit = (processMessageModule as Record<string, unknown>).getRevokeStanzaEdit as (
 	key: WAMessageKey

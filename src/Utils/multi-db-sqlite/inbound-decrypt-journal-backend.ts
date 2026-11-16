@@ -773,8 +773,7 @@ export class InboundDecryptJournalBackend implements InboundDecryptJournal {
 	): Uint8Array | undefined {
 		const account = accountKey === undefined ? this.boundAccountKey : accountKey
 		const row = (forAccount && account !== undefined ? forAccount.get(key, account) : any.get(key)) as
-			| { plaintext: Uint8Array }
-			| undefined
+			{ plaintext: Uint8Array } | undefined
 		return row ? new Uint8Array(row.plaintext) : undefined
 	}
 
@@ -801,8 +800,7 @@ export class InboundDecryptJournalBackend implements InboundDecryptJournal {
 	oldestPendingSequenceForChat(chatJid: string, excludeKeys: readonly string[]): number | undefined {
 		if (excludeKeys.length > MAX_EXCLUDED_KEYS) throw new Error('inbound journal chat lookup bound exceeded')
 		const row = this.stmts.oldestChat.get(chatJid, JSON.stringify([...new Set(excludeKeys)])) as
-			| { sequence: number | bigint | null }
-			| undefined
+			{ sequence: number | bigint | null } | undefined
 		return row?.sequence === null || row?.sequence === undefined ? undefined : Number(row.sequence)
 	}
 

@@ -81,8 +81,7 @@ export class ChatSettingsBackend {
 
 	getSettings(jid: string): ChatSettingsRow | null {
 		const r = this.stmts.getSettings.get(jid) as
-			| { jid: string; mute_end: number | null; pinned: number | null; pinned_time: number | null }
-			| undefined
+			{ jid: string; mute_end: number | null; pinned: number | null; pinned_time: number | null } | undefined
 		if (!r) return null
 		return { jid: r.jid, muteEnd: r.mute_end, pinned: r.pinned, pinnedTime: r.pinned_time }
 	}

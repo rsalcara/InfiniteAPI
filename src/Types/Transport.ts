@@ -128,12 +128,7 @@ export type NativeAndroidIntegrityChallengeKind = 'gpia' | 'safetynet'
 export type NativeAndroidIntegrityPolicy = 'audit' | 'enforce'
 
 export type NativeAndroidIntegrityChallengeStatus =
-	| 'not_requested'
-	| 'pending'
-	| 'response_sent'
-	| 'unavailable'
-	| 'failed'
-	| 'unsupported'
+	'not_requested' | 'pending' | 'response_sent' | 'unavailable' | 'failed' | 'unsupported'
 
 export type PersistedNativeAndroidIntegrityChallenge = {
 	status: Exclude<NativeAndroidIntegrityChallengeStatus, 'not_requested'>

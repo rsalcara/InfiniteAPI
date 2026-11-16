@@ -520,8 +520,7 @@ export class SignalTypedBackend {
 	/** True only when the durable typed row is present and direct-distributed. */
 	isPrekeyDirectDistribution(prekeyId: number): boolean {
 		const row = this.stmts.selectPrekeyDirectDistribution.get(prekeyId) as
-			| { direct_distribution: number | null }
-			| undefined
+			{ direct_distribution: number | null } | undefined
 		return row?.direct_distribution === 1
 	}
 
@@ -717,8 +716,7 @@ export class SignalTypedBackend {
 
 	getSenderKey(key: SignalSenderKeyKey): { record: Buffer; timestamp: number } | null {
 		const r = this.stmts.selectSenderKey.get(key.groupId, key.deviceId, key.senderAccountId, key.senderAccountType) as
-			| { record: Buffer; timestamp: number }
-			| undefined
+			{ record: Buffer; timestamp: number } | undefined
 		return r ?? null
 	}
 

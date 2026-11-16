@@ -425,9 +425,7 @@ export async function useMultiDbSqliteAuthState(opts: UseMultiDbSqliteAuthStateO
 	}
 
 	type TctokenRelationalRead =
-		| { kind: 'value'; value: SignalDataTypeMap['tctoken'] }
-		| { kind: 'tombstone' }
-		| { kind: 'miss' }
+		{ kind: 'value'; value: SignalDataTypeMap['tctoken'] } | { kind: 'tombstone' } | { kind: 'miss' }
 
 	// A tombstone is a deliberate authoritative absence and must NOT fall back.
 	const readTctokenRelational = (id: string): TctokenRelationalRead => {

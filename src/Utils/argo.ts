@@ -225,7 +225,7 @@ const readDesc = (message: ArgoMessage): unknown => {
 const resolvePath = (root: ArgoWireType, indexes: number[]): Array<string | number> => {
 	const out: Array<string | number> = []
 	let type: ArgoWireType = root
-	for (let i = 0; i < indexes.length; ) {
+	for (let i = 0; i < indexes.length;) {
 		if (type.t === 'Nullable') {
 			type = type.of
 		} else if (type.t === 'Array') {

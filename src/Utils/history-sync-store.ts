@@ -803,14 +803,12 @@ export class SqliteHistorySyncStore implements HistorySyncStore {
 	}
 
 	async exportState(): Promise<HistorySyncStoreSnapshot> {
-		const readSnapshot = this.db.transaction(
-			(): HistorySyncStoreSnapshot => ({
-				jobs: (this.stmts.list.all() as JobRow[]).map(rowToJob),
-				checkpoints: (this.stmts.listCheckpoints.all() as CheckpointRow[]).map(rowToCheckpoint),
-				compatibilityBaselineConsumed:
-					(this.stmts.getMetadata.get(COMPATIBILITY_BASELINE_KEY) as { value: string } | undefined)?.value === 'true'
-			})
-		)
+		const readSnapshot = this.db.transaction((): HistorySyncStoreSnapshot => ({
+			jobs: (this.stmts.list.all() as JobRow[]).map(rowToJob),
+			checkpoints: (this.stmts.listCheckpoints.all() as CheckpointRow[]).map(rowToCheckpoint),
+			compatibilityBaselineConsumed:
+				(this.stmts.getMetadata.get(COMPATIBILITY_BASELINE_KEY) as { value: string } | undefined)?.value === 'true'
+		}))
 		return readSnapshot()
 	}
 

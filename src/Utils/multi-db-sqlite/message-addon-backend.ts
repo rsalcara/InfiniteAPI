@@ -305,8 +305,7 @@ export class MessageAddOnBackend {
 			input.addOnType ?? null
 		)
 		const row = this.stmts.getAddOnRowId.get(chatRowId, input.fromMe ? 1 : 0, input.keyId, senderRowId) as
-			| { _id: number }
-			| undefined
+			{ _id: number } | undefined
 		if (!row) throw new Error(`MessageAddOnBackend: failed to materialize message_add_on row for key_id ${input.keyId}`)
 		return row._id
 	}
@@ -379,14 +378,12 @@ export class MessageAddOnBackend {
 	recordPollOption(input: RecordPollOptionInput): number {
 		return this.db.transaction((): number => {
 			const existing = this.stmts.getPollOptionRowId.get(input.messageRowId, input.optionSha256) as
-				| { _id: number }
-				| undefined
+				{ _id: number } | undefined
 			if (existing) return existing._id
 
 			this.stmts.insertPollOption.run(input.messageRowId, input.optionSha256, input.optionName)
 			const row = this.stmts.getPollOptionRowId.get(input.messageRowId, input.optionSha256) as
-				| { _id: number }
-				| undefined
+				{ _id: number } | undefined
 			if (!row) throw new Error('MessageAddOnBackend: failed to materialize message_poll_option row')
 			return row._id
 		})()

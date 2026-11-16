@@ -342,8 +342,7 @@ export class GroupReceiptAggregateStore {
 		return (
 			(
 				this.statement("SELECT value FROM engine_group_aggregate_meta WHERE name='alias_republished_version'").get() as
-					| { value: number }
-					| undefined
+					{ value: number } | undefined
 			)?.value || 0
 		)
 	}
@@ -511,8 +510,7 @@ export class GroupReceiptAggregateStore {
 		return (
 			(
 				this.statement(`SELECT value FROM engine_group_aggregate_meta WHERE name='${TARGETED_SEQUENCE}'`).get() as
-					| { value: number }
-					| undefined
+					{ value: number } | undefined
 			)?.value || 0
 		)
 	}
@@ -551,8 +549,7 @@ export class GroupReceiptAggregateStore {
 				if (!this.db)
 					return [lid, this.conflictingAliases.has(lid) ? '' : this.aliases.get(lid), this.evictedAliases.has(lid)]
 				const alias = this.statement('SELECT pn FROM engine_group_receipt_alias WHERE lid=?').get(lid) as
-					| { pn: string }
-					| undefined
+					{ pn: string } | undefined
 				return [lid, alias?.pn, !!this.statement('SELECT 1 FROM engine_group_alias_evicted WHERE lid=?').get(lid)]
 			})
 		)
@@ -1083,8 +1080,7 @@ export class GroupReceiptAggregateStore {
 					const before = this.aliasStates([...updates.keys()])
 					for (const [lid, pn] of updates) {
 						const history = this.statement('SELECT pn FROM engine_group_alias_history WHERE lid=?').get(lid) as
-							| { pn: string }
-							| undefined
+							{ pn: string } | undefined
 						if (!history) continue
 						if (history.pn !== pn) updates.set(lid, '')
 						this.statement('DELETE FROM engine_group_alias_evicted WHERE lid=?').run(lid)
@@ -1320,8 +1316,7 @@ export class GroupReceiptAggregateStore {
 				dependencies.length > 0 &&
 				!!(
 					this.statement("SELECT value FROM engine_group_aggregate_meta WHERE name='alias_history_lost'").get() as
-						| { value: number }
-						| undefined
+						{ value: number } | undefined
 				)?.value
 			this.aliases.clear()
 			this.conflictingAliases.clear()

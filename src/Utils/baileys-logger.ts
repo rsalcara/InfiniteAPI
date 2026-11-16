@@ -646,12 +646,7 @@ function formatLogData(data: Record<string, unknown>, singleLine = true): string
  * Event buffer logging types
  */
 export type EventBufferLogType =
-	| 'buffer_start'
-	| 'buffer_flush'
-	| 'buffer_overflow'
-	| 'buffer_timeout'
-	| 'cache_cleanup'
-	| 'adaptive_mode'
+	'buffer_start' | 'buffer_flush' | 'buffer_overflow' | 'buffer_timeout' | 'cache_cleanup' | 'adaptive_mode'
 
 /**
  * Log event buffer operations with emoji and [BAILEYS] prefix

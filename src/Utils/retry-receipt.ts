@@ -18,10 +18,7 @@ const isValidRetryRelayRoute = (jid: string): boolean => {
 }
 
 export type RetryReceiptRouteSource =
-	| 'recent-message-cache'
-	| 'recipient-attribute'
-	| 'stanza-remote-context'
-	| 'unresolved'
+	'recent-message-cache' | 'recipient-attribute' | 'stanza-remote-context' | 'unresolved'
 
 export interface RetryReceiptRouteInput {
 	stanzaFrom: string

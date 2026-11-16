@@ -1,13 +1,7 @@
 import type { WAMessageKey } from './Message'
 
 export type HistorySyncJobState =
-	| 'received'
-	| 'downloading'
-	| 'decoded'
-	| 'applying'
-	| 'committed'
-	| 'failed'
-	| 'reupload_pending'
+	'received' | 'downloading' | 'decoded' | 'applying' | 'committed' | 'failed' | 'reupload_pending'
 
 export type HistorySyncCheckpointPhase = 'INITIAL' | 'RECENT' | 'FULL'
 

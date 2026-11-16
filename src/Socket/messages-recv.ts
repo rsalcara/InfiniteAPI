@@ -968,8 +968,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 
 	const handleReachoutTimelockNotification = (data: Record<string, unknown>) => {
 		const payload = data.xwa2_notify_account_reachout_timelock as
-			| { is_active?: boolean; enforcement_type?: string; time_enforcement_ends?: string }
-			| undefined
+			{ is_active?: boolean; enforcement_type?: string; time_enforcement_ends?: string } | undefined
 
 		if (!payload) {
 			logger.warn('reachout timelock notification missing payload')

@@ -82,9 +82,7 @@ export const buildBlocklistGetNode = (dhash: string | undefined): BinaryNode => 
 })
 
 export type BlocklistGetOutcome =
-	| { type: 'unchanged' }
-	| { type: 'full'; jids: string[]; dhash?: string }
-	| { type: 'ambiguous'; reason: string }
+	{ type: 'unchanged' } | { type: 'full'; jids: string[]; dhash?: string } | { type: 'ambiguous'; reason: string }
 
 /**
  * Reads a blocklist GET result. No `<list>` is "unchanged" (`X/C39061o3.java:80-87`);

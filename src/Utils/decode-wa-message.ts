@@ -55,9 +55,7 @@ const EMPTY_UINT8_ARRAY = new Uint8Array(0)
 const SELF_SYNC_FIX_LOG_PREFIX = '[InfiniteAPI:SELF-SYNC-FIX]'
 
 export type UnavailableFanoutType =
-	| 'bot_unavailable_fanout'
-	| 'hosted_unavailable_fanout'
-	| 'view_once_unavailable_fanout'
+	'bot_unavailable_fanout' | 'hosted_unavailable_fanout' | 'view_once_unavailable_fanout'
 
 /**
  * Classify a stanza whose content is an `<unavailable>` placeholder.
@@ -393,13 +391,7 @@ export const SERVER_ERROR_CODES = {
 }
 
 type MessageType =
-	| 'chat'
-	| 'peer_broadcast'
-	| 'other_broadcast'
-	| 'group'
-	| 'direct_peer_status'
-	| 'other_status'
-	| 'newsletter'
+	'chat' | 'peer_broadcast' | 'other_broadcast' | 'group' | 'direct_peer_status' | 'other_status' | 'newsletter'
 
 /** `<meta sender_account_kind="guest">` — see the guest note in extractAddressingContext. */
 // W4B LidMessageStanzaParser (X/C220369mv.java:10-39) reads every PN/LID hint as

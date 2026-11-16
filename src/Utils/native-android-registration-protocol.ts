@@ -158,13 +158,7 @@ export type NativeAndroidRequestCodeEnvironment = {
  * three coupled flags below; landline ("fixo") works over `voice`.
  */
 export type NativeAndroidRegistrationCodeMethod =
-	| 'sms'
-	| 'voice'
-	| 'flash'
-	| 'wa_old'
-	| 'email_otp'
-	| 'send_sms'
-	| 'silent_auth'
+	'sms' | 'voice' | 'flash' | 'wa_old' | 'email_otp' | 'send_sms' | 'silent_auth'
 
 /**
  * Compõe `client_metrics` preservando o JSON de base do ambiente e

@@ -30,9 +30,7 @@ export const BAILEYS_BROWSER_WINDOWS_SELECTORS = ['windows', 'win_hybrid', 'desk
 export const BAILEYS_BROWSER_MACOS_SELECTORS = ['chrome', 'macos'] as const
 
 export type BaileysBrowserSelection =
-	| { family: 'windows' }
-	| { family: 'macos' }
-	| { family: 'android'; apiLevel: string }
+	{ family: 'windows' } | { family: 'macos' } | { family: 'android'; apiLevel: string }
 
 /** Canonical parser shared by defaults and legacy-session migration. */
 export const parseBaileysBrowserSelection = (value: string | undefined): BaileysBrowserSelection | undefined => {

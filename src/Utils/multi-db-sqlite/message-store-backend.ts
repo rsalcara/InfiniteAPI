@@ -1074,8 +1074,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 			const cursor =
 				(
 					this.rangeStatement('SELECT last_message_row_id FROM engine_revoked_content_sweep WHERE id = 1').get() as
-						| { last_message_row_id: number }
-						| undefined
+						{ last_message_row_id: number } | undefined
 				)?.last_message_row_id ?? 0
 			const scanned = this.rangeStatement(
 				'SELECT r.message_row_id AS id, m.message_type FROM message_revoked r LEFT JOIN message m ON m._id = r.message_row_id ' +
@@ -1391,8 +1390,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 		)
 
 		const row = this.stmts.getMessageByNaturalKey.get(chatRowId, input.fromMe ? 1 : 0, input.keyId, senderRowId) as
-			| MessageRow
-			| undefined
+			MessageRow | undefined
 		if (!row) throw new Error(`MessageStoreBackend: failed to materialize message row for key_id ${input.keyId}`)
 
 		this.rangeStatement('DELETE FROM engine_message_ack_orphan WHERE chat_jid = ? AND from_me = ? AND key_id = ?').run(
@@ -1594,8 +1592,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 	 */
 	private takeCompanionHistorySortId(): number {
 		const stored = this.rangeStatement('SELECT value FROM props WHERE key = ?').get(COMPANION_HISTORY_SORT_ID_PROP) as
-			| { value: string | null }
-			| undefined
+			{ value: string | null } | undefined
 		const value = stored?.value ?? null
 		const sortId = value === null ? -2 : Number(value)
 		if (value !== null && (!/^-?\d+$/.test(value) || !Number.isSafeInteger(sortId))) {
@@ -1634,8 +1631,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 		if (!row) return undefined
 		if (row.sender_jid_row_id === null) return null
 		const jid = this.rangeStatement('SELECT raw_string FROM jid WHERE _id = ?').get(row.sender_jid_row_id) as
-			| { raw_string: string | null }
-			| undefined
+			{ raw_string: string | null } | undefined
 		return jid?.raw_string ?? null
 	}
 
@@ -2280,8 +2276,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 	/** Parked facts outside the newest {@link STAR_FACT_PARK_MAX_ROWS} star-fact rowids (constant cost). */
 	private parkedStarFactsBeyondCap(budget: number): KeyTuple[] {
 		const newest = this.rangeStatement('SELECT MAX(rowid) AS max FROM engine_message_star_fact').get() as
-			| { max: number | null }
-			| undefined
+			{ max: number | null } | undefined
 		const threshold = (newest?.max ?? 0) - STAR_FACT_PARK_MAX_ROWS
 		if (threshold <= 0) return []
 		// Pinned: the partial (parked) rowid index serves both the range and the order.
@@ -2392,8 +2387,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 					'INDEXED BY engine_message_delete_tombstone_age_idx WHERE observed_at < ? ORDER BY observed_at LIMIT ?)'
 			).run(nowMs - DELETE_TOMBSTONE_RETENTION_MS, budget).changes
 			const newest = this.rangeStatement('SELECT MAX(rowid) AS max FROM engine_message_delete_tombstone').get() as
-				| { max: number | null }
-				| undefined
+				{ max: number | null } | undefined
 			const threshold = (newest?.max ?? 0) - DELETE_TOMBSTONE_MAX_ROWS
 			const overflow =
 				threshold > 0
@@ -2419,8 +2413,7 @@ export class MessageStoreBackend implements ChatRowResolver {
 					'INDEXED BY engine_unmatched_revoke_age_idx WHERE observed_at < ? ORDER BY observed_at LIMIT ?)'
 			).run(nowMs - UNMATCHED_REVOKE_RETENTION_MS, budget).changes
 			const newest = this.rangeStatement('SELECT MAX(rowid) AS max FROM engine_unmatched_revoke').get() as
-				| { max: number | null }
-				| undefined
+				{ max: number | null } | undefined
 			const threshold = (newest?.max ?? 0) - UNMATCHED_REVOKE_MAX_ROWS
 			const overflow =
 				threshold > 0

@@ -596,18 +596,15 @@ describe('history-sync message mirror', () => {
 	it('persists large histories in bounded pages and yields between them', async () => {
 		const recordMessages = jest.fn((rows: unknown[]) => rows.map((_, index) => index + 1))
 		const backend = { recordMessages } as unknown as MessageStoreBackend
-		const messages = Array.from(
-			{ length: 300 },
-			(_, index): WAMessage => ({
-				key: {
-					remoteJid: '5511999999999@s.whatsapp.net',
-					fromMe: false,
-					id: `HISTORY-${index}`
-				},
-				messageTimestamp: index + 1,
-				message: { conversation: `message ${index}` }
-			})
-		)
+		const messages = Array.from({ length: 300 }, (_, index): WAMessage => ({
+			key: {
+				remoteJid: '5511999999999@s.whatsapp.net',
+				fromMe: false,
+				id: `HISTORY-${index}`
+			},
+			messageTimestamp: index + 1,
+			message: { conversation: `message ${index}` }
+		}))
 
 		await expect(mirrorHistoryMessagesToStore(messages, backend)).resolves.toEqual({
 			stored: 300,

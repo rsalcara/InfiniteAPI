@@ -537,8 +537,7 @@ describe('useMultiDbSqliteAuthState', () => {
 		})
 
 		const row = store.handle('axolotl.db').prepare('SELECT record FROM prekeys WHERE prekey_id = ?').get(42) as
-			| { record: Buffer }
-			| undefined
+			{ record: Buffer } | undefined
 		expect(row).toBeDefined()
 		expect(Buffer.from(row!.record).toString('hex')).toBe('cc')
 
@@ -601,8 +600,7 @@ describe('useMultiDbSqliteAuthState', () => {
 			const readDd = (id: number) =>
 				(
 					store.handle('axolotl.db').prepare('SELECT direct_distribution FROM prekeys WHERE prekey_id = ?').get(id) as
-						| { direct_distribution?: number }
-						| undefined
+						{ direct_distribution?: number } | undefined
 				)?.direct_distribution
 
 			await keys.transaction(async () => {

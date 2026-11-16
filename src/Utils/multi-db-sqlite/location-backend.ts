@@ -188,8 +188,7 @@ export class LocationBackend {
 		messageId: string
 	): LocationSharerRow | null {
 		const r = this.stmts.getLocationSharer.get(remoteJid, fromMe, remoteResource, messageId) as
-			| { remote_jid: string; from_me: number; remote_resource: string; expires: number; message_id: string }
-			| undefined
+			{ remote_jid: string; from_me: number; remote_resource: string; expires: number; message_id: string } | undefined
 		return r ? this.mapSharer(r) : null
 	}
 

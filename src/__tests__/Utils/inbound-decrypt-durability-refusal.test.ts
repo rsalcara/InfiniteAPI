@@ -411,8 +411,7 @@ for (const multi of [false, true])
 
 				const startedAt = Date.now()
 				const error = (await settle(() => decode().decrypt())) as
-					| { name?: unknown; operation?: unknown; cause?: unknown }
-					| undefined
+					{ name?: unknown; operation?: unknown; cause?: unknown } | undefined
 				const elapsedMs = Date.now() - startedAt
 				expect({
 					name: error?.name,
@@ -578,8 +577,7 @@ describe('durability refusal while receiving', () => {
 			await until(() => acks(client).length > 0, 40_000)
 			const elapsedMs = Date.now() - startedAt
 			const handlingError = logger.error.mock.calls.find(call => call[1] === 'error in handling message')?.[0] as
-				| { error?: { name?: unknown; cause?: unknown } }
-				| undefined
+				{ error?: { name?: unknown; cause?: unknown } } | undefined
 			expect({
 				acks: acks(client),
 				receipts: client.sentNodes.filter(node => node.tag === 'receipt').length,

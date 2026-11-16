@@ -65,14 +65,7 @@ export type MetaAiPromptRequest = {
 	personaId?: string
 	invokerJid?: string
 	entryPoint?:
-		| 'chat_shortcut'
-		| 'context_menu'
-		| 'invoke_1on1'
-		| 'invoke_group'
-		| 'forward'
-		| 'ai_tab'
-		| 'ai_home'
-		| 'deeplink'
+		'chat_shortcut' | 'context_menu' | 'invoke_1on1' | 'invoke_group' | 'forward' | 'ai_tab' | 'ai_home' | 'deeplink'
 	threadEntryPoint?:
 		| 'ai_tab_thread'
 		| 'ai_home_thread'
@@ -339,14 +332,7 @@ export type MessageWithContextInfo =
 export type DownloadableMessage = { mediaKey?: Uint8Array | null; directPath?: string | null; url?: string | null }
 
 export type MessageReceiptType =
-	| 'read'
-	| 'read-self'
-	| 'hist_sync'
-	| 'peer_msg'
-	| 'sender'
-	| 'inactive'
-	| 'played'
-	| undefined
+	'read' | 'read-self' | 'hist_sync' | 'peer_msg' | 'sender' | 'inactive' | 'played' | undefined
 
 export type MediaConnInfo = {
 	auth: string

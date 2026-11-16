@@ -334,8 +334,7 @@ describe('useMultiDbSqliteAuthState — signalSourceOfTruth', () => {
 		// serialized full KeyPair — proving the kill switch bypassed the source
 		// store. (Authoritative mode would store the JSON of both halves.)
 		const row = store.handle('axolotl.db').prepare('SELECT record FROM prekeys WHERE prekey_id = ?').get(9) as
-			| { record: Buffer }
-			| undefined
+			{ record: Buffer } | undefined
 		expect(row).toBeDefined()
 		expect(Buffer.from(row!.record).toString('hex')).toBe('ab')
 

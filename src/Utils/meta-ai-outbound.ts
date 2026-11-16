@@ -31,14 +31,7 @@ export type MetaAiThreadType = 'default' | 'incognito' | 'side_chat'
 export type MetaAiPersonaType = '1p' | 'ugc' | '3p'
 
 export type MetaAiEntryPoint =
-	| 'chat_shortcut'
-	| 'context_menu'
-	| 'invoke_1on1'
-	| 'invoke_group'
-	| 'forward'
-	| 'ai_tab'
-	| 'ai_home'
-	| 'deeplink'
+	'chat_shortcut' | 'context_menu' | 'invoke_1on1' | 'invoke_group' | 'forward' | 'ai_tab' | 'ai_home' | 'deeplink'
 
 export type MetaAiThreadEntryPoint =
 	| 'ai_tab_thread'

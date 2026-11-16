@@ -68,13 +68,7 @@ export type UsernameState = 'RESERVED' | 'ACTIVE' | 'DELETED' | 'NONE'
  * union here.
  */
 export type UsernameResult =
-	| 'SUCCESS'
-	| 'AVAILABLE'
-	| 'TAKEN'
-	| 'INVALID'
-	| 'INVALID_PIN'
-	| 'INCORRECT_PIN'
-	| 'RESERVED_ONLY_PHASE'
+	'SUCCESS' | 'AVAILABLE' | 'TAKEN' | 'INVALID' | 'INVALID_PIN' | 'INCORRECT_PIN' | 'RESERVED_ONLY_PHASE'
 
 /**
  * `doc_id` (query_id) values for the four MEX GraphQL operations.

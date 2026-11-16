@@ -4,8 +4,7 @@ export const APP_STATE_SYNC_KEY_SHARE_MESSAGE_TYPE = 38 as const
 export const APP_STATE_SYNC_KEY_REQUEST_MESSAGE_TYPE = 39 as const
 
 export type AppStateSyncPeerMessageType =
-	| typeof APP_STATE_SYNC_KEY_SHARE_MESSAGE_TYPE
-	| typeof APP_STATE_SYNC_KEY_REQUEST_MESSAGE_TYPE
+	typeof APP_STATE_SYNC_KEY_SHARE_MESSAGE_TYPE | typeof APP_STATE_SYNC_KEY_REQUEST_MESSAGE_TYPE
 
 export type AppStateSyncPeerMessageInput = {
 	messageType: AppStateSyncPeerMessageType

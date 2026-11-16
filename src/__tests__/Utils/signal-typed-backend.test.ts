@@ -301,8 +301,7 @@ describe('SignalTypedBackend', () => {
 		const axolotl = store.handle('axolotl.db')
 		const row = (id: string) =>
 			axolotl.prepare('SELECT process_count, stanza_id FROM unordered_stanza_queue WHERE stanza_id = ?').get(id) as
-				| { process_count: number; stanza_id: string }
-				| undefined
+				{ process_count: number; stanza_id: string } | undefined
 
 		backend.enqueueUnorderedStanza({
 			stanzaId: 'MSG-U-1',

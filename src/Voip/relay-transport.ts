@@ -88,9 +88,7 @@ type RelayStatsEntry =
 
 /** `getStats()` result: a Map-like `RTCStatsReport`, an array or a plain object. */
 type RelayStatsReport =
-	| { values: () => Iterable<RelayStatsEntry> }
-	| RelayStatsEntry[]
-	| Record<string, RelayStatsEntry>
+	{ values: () => Iterable<RelayStatsEntry> } | RelayStatsEntry[] | Record<string, RelayStatsEntry>
 
 type RelayDataChannel = {
 	readyState: string
@@ -673,8 +671,7 @@ export class RelayRtcTransport {
 			void (async () => {
 				try {
 					const stats = (await pc.getStats()) as unknown as
-						| { values?: () => Iterable<Record<string, unknown>> }
-						| Record<string, Record<string, unknown>>
+						{ values?: () => Iterable<Record<string, unknown>> } | Record<string, Record<string, unknown>>
 					const entries = typeof stats?.values === 'function' ? [...stats.values()] : Object.values(stats ?? {})
 					const pairs = entries
 						.filter(e => String(e.type) === 'candidate-pair')

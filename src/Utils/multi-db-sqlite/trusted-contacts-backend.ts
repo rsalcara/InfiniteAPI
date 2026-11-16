@@ -153,8 +153,7 @@ export class TrustedContactsBackend {
 	/** Returns the incoming TC token + timestamp for a JID, or null. */
 	getIncoming(jid: string): { token: Buffer; timestamp: number } | null {
 		const row = this.stmts.selectIncoming.get(jid) as
-			| { incoming_tc_token: Buffer; incoming_tc_token_timestamp: number }
-			| undefined
+			{ incoming_tc_token: Buffer; incoming_tc_token_timestamp: number } | undefined
 		if (!row) return null
 		return { token: row.incoming_tc_token, timestamp: row.incoming_tc_token_timestamp }
 	}
@@ -172,8 +171,7 @@ export class TrustedContactsBackend {
 	/** Returns the outbound TC token timestamps for a JID, or null. */
 	getSent(jid: string): { sentTimestamp: number; realIssueTimestamp: number | null } | null {
 		const row = this.stmts.selectSent.get(jid) as
-			| { sent_tc_token_timestamp: number; real_issue_timestamp: number | null }
-			| undefined
+			{ sent_tc_token_timestamp: number; real_issue_timestamp: number | null } | undefined
 		if (!row) return null
 		return {
 			sentTimestamp: row.sent_tc_token_timestamp,

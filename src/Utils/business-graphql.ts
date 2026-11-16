@@ -34,13 +34,7 @@ import type { ILogger } from './logger'
 
 /** The catalog reads of the app (GraphqlRequestBase, `X/G11`–`X/G16`, `X/C36621G0y`). */
 export type CatalogGraphqlReadOperation =
-	| 'catalog'
-	| 'collections'
-	| 'collection'
-	| 'product'
-	| 'productList'
-	| 'categories'
-	| 'promotions'
+	'catalog' | 'collections' | 'collection' | 'product' | 'productList' | 'categories' | 'promotions'
 
 /** The catalog mutations of the app (Pando persisted operations). */
 export type CatalogGraphqlMutation =
@@ -60,9 +54,7 @@ export type CatalogGraphqlMutation =
 export type CatalogGraphqlPersistedQuery = 'linkedCatalogEligibility'
 
 export type CatalogGraphqlOperation =
-	| CatalogGraphqlReadOperation
-	| CatalogGraphqlMutation
-	| CatalogGraphqlPersistedQuery
+	CatalogGraphqlReadOperation | CatalogGraphqlMutation | CatalogGraphqlPersistedQuery
 
 /**
  * Every catalog persisted operation the app registers, by its name, with its

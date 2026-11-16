@@ -828,8 +828,7 @@ const bareDm = (id: string, from: string): BinaryNode => ({
 
 const retryOf = (db: Db, id: string) =>
 	db.prepare('SELECT retry_attempts, guard_released FROM inbound_decrypt_journal WHERE stanza_id = ?').get(id) as
-		| { retry_attempts: number; guard_released: number }
-		| undefined
+		{ retry_attempts: number; guard_released: number } | undefined
 
 /**
  * A logger counting the claimed rows a recovery pass leaves unattempted: held for
@@ -1214,8 +1213,7 @@ const rawDm = (id: string, attrs: Record<string, string>): BinaryNode => ({
 const conversationOf = (db: Db, id: string) =>
 	(
 		db.prepare('SELECT conversation_jid FROM inbound_decrypt_journal WHERE stanza_id = ?').get(id) as
-			| { conversation_jid: string | null }
-			| undefined
+			{ conversation_jid: string | null } | undefined
 	)?.conversation_jid
 
 const H_PN = '5511777000001:99@hosted'

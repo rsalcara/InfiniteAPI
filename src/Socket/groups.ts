@@ -769,9 +769,7 @@ export const extractGroupMetadata = (result: BinaryNode) => {
 		limitSharingEnabled: triState(group, 'limit_sharing_enabled', 'limit_sharing_disabled'),
 		growthLocked: triState(group, 'growth_locked', 'growth_unlocked'),
 		memberShareHistoryMode: getBinaryNodeChildString(group, 'member_share_group_history_mode') as
-			| 'retained'
-			| 'unavailable'
-			| undefined,
+			'retained' | 'unavailable' | undefined,
 		participants: getBinaryNodeChildren(group, 'participant').map(({ attrs }) => {
 			// TODO: Store LID MAPPINGS
 			return {

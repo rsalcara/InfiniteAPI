@@ -79,10 +79,7 @@ export type StartChatTrustSignals = {
 }
 
 export type StartChatTrustSignalsError =
-	| 'provider-timeout'
-	| 'provider-invalid-response'
-	| 'provider-unavailable'
-	| 'observer-timeout-or-error'
+	'provider-timeout' | 'provider-invalid-response' | 'provider-unavailable' | 'observer-timeout-or-error'
 
 export type StartChatTrustSignalsState = {
 	/** Full recipient JID requested by the caller; emitted for consumer-controlled telemetry. */

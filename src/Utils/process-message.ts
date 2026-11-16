@@ -494,7 +494,7 @@ export const mirrorHistoryMessagesToStore = async (
 		}
 	}
 
-	for (let offset = 0; offset < inputs.length; ) {
+	for (let offset = 0; offset < inputs.length;) {
 		assertHistoryApplyActive(signal)
 		const batchSize = batchController.current()
 		const startedAt = Date.now()

@@ -31,11 +31,7 @@ let installed = false
 let suppressOutput = true
 
 export type LibsignalFailureKind =
-	| 'bad-mac'
-	| 'message-counter'
-	| 'key-already-used'
-	| 'decrypt-failed'
-	| 'session-error'
+	'bad-mac' | 'message-counter' | 'key-already-used' | 'decrypt-failed' | 'session-error'
 
 export interface LibsignalFailureDiagnostic {
 	kind: LibsignalFailureKind

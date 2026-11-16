@@ -174,7 +174,7 @@ const readDerObjectLength = (input: Uint8Array, offset: number) => {
 
 export const splitConcatenatedDerCertificates = (input: Uint8Array) => {
 	const certificates: Buffer[] = []
-	for (let offset = 0; offset < input.length; ) {
+	for (let offset = 0; offset < input.length;) {
 		const length = readDerObjectLength(input, offset)
 		if (offset + length > input.length) throw new Error('truncated DER certificate')
 		certificates.push(Buffer.from(input.subarray(offset, offset + length)))
